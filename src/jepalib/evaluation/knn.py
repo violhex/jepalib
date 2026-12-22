@@ -1,0 +1,185 @@
+"""Weighted k-nearest-neighbor classification on frozen features.
+
+Follows the k-NN evaluation of PyTorch-Adventures and DINO (https://arxiv.org/abs/2104.14294).
+"""
+
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+from torch.utils.data import DataLoader, Subset
+from torchvision.datasets import ImageFolder
+
+from jepalib.base import ImageTransform, JEPAModel
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class KNNConfig:
+    """Data and voting of a k-NN evaluation. The command line turns every field into a flag."""
+
+    k: int = field(default=20, metadata={"help": "Number of neighbors that vote"})
+    temperature: float = field(
+        default=0.07, metadata={"help": "Softmax temperature of the vote weights"}
+    )
+    val_split: str = field(default="val", metadata={"help": "Folder with the validation images"})
+    train_images_per_class: int = field(
+        default=100, metadata={"help": "Labelled training images per class"}
+    )
+    val_images_per_class: int = field(default=50, metadata={"help": "Validation images per class"})
+    eval_batch_size: int = field(default=256, metadata={"help": "Images per evaluation batch"})
+
+    def __post_init__(self) -> None:
+        """Validate the counts."""
+        if min(self.k, self.train_images_per_class, self.val_images_per_class) < 1:
+            raise ValueError("k and the images per class must be positive")
+        if self.temperature <= 0:
+            raise ValueError(f"temperature must be positive, got {self.temperature}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class KNNResult:
+    """Accuracy of a k-NN evaluation.
+
+    Attributes:
+        top1: Fraction of images whose best class is correct.
+        top5: Fraction of images with the correct class among the best five.
+    """
+
+    top1: float
+    top5: float
+
+
+@torch.no_grad()
+def extract_features(model: JEPAModel, loader: DataLoader[tuple[Tensor, Tensor]]) -> Tensor:
+    """Encode images and average their tokens.
+
+    Args:
+        model: Model to evaluate.
+        loader: Loader of image and label batches.
+
+    Returns:
+        One feature vector per image with shape (N, D), on the CPU.
+    """
+    device = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    features = [model.encode(images.to(device)).float().mean(1).cpu() for images, _ in loader]
+    model.train(was_training)
+    return torch.cat(features)
+
+
+def score_knn(
+    train_features: Tensor,
+    train_labels: Tensor,
+    val_features: Tensor,
+    val_labels: Tensor,
+    *,
+    k: int = 20,
+    temperature: float = 0.07,
+    chunk_size: int = 512,
+) -> KNNResult:
+    """Classify features by a similarity-weighted vote of their nearest neighbors.
+
+    Args:
+        train_features: Labelled features with shape (N, D).
+        train_labels: Classes with shape (N,).
+        val_features: Features to classify with shape (M, D).
+        val_labels: Correct classes with shape (M,).
+        k: Number of neighbors that vote.
+        temperature: Softmax temperature of the vote weights.
+        chunk_size: Number of features classified at once.
+
+    Returns:
+        The accuracy.
+    """
+    bank = F.normalize(train_features, dim=1)
+    queries = F.normalize(val_features, dim=1)
+    num_classes = int(train_labels.max().item()) + 1
+
+    predictions = []
+    for chunk in queries.split(chunk_size):
+        similarity, neighbors = (chunk @ bank.T).topk(min(k, len(bank)), dim=1)
+        votes = torch.zeros(len(chunk), num_classes, device=chunk.device)
+        votes.scatter_add_(1, train_labels[neighbors], (similarity / temperature).exp())
+        predictions.append(votes.topk(min(5, num_classes), dim=1).indices)
+
+    correct = torch.cat(predictions) == val_labels[:, None]
+    return KNNResult(
+        top1=correct[:, 0].float().mean().item(),
+        top5=correct.any(dim=1).float().mean().item(),
+    )
+
+
+def evaluate_knn(
+    model: JEPAModel,
+    transform: ImageTransform,
+    path_to_data: Path,
+    config: KNNConfig | None = None,
+    num_workers: int = 0,
+) -> KNNResult:
+    """Measure how well frozen features separate the classes of an image folder.
+
+    Args:
+        model: Model to evaluate.
+        transform: Deterministic image transform.
+        path_to_data: Folder with train and validation folders that hold one subfolder per class.
+        config: Data and voting, or None for the defaults.
+        num_workers: Number of data loading processes.
+
+    Returns:
+        The accuracy on the validation images.
+
+    Raises:
+        ValueError: If the two folders do not hold the same classes.
+    """
+    config = config if config is not None else KNNConfig()
+    train_set = ImageFolder(path_to_data / "train", transform=transform)
+    val_set = ImageFolder(path_to_data / config.val_split, transform=transform)
+    if train_set.classes != val_set.classes:
+        raise ValueError(f"train and {config.val_split} must hold the same class folders")
+
+    features: list[Tensor] = []
+    labels: list[Tensor] = []
+    for dataset, limit in (
+        (train_set, config.train_images_per_class),
+        (val_set, config.val_images_per_class),
+    ):
+        indices = _first_per_class(dataset.targets, limit)
+        loader: DataLoader[tuple[Tensor, Tensor]] = DataLoader(
+            Subset(dataset, indices),
+            batch_size=config.eval_batch_size,
+            num_workers=num_workers,
+        )
+        features.append(extract_features(model, loader))
+        labels.append(torch.tensor(dataset.targets)[indices])
+
+    return score_knn(
+        features[0],
+        labels[0],
+        features[1],
+        labels[1],
+        k=config.k,
+        temperature=config.temperature,
+    )
+
+
+def _first_per_class(targets: list[int], limit: int) -> list[int]:
+    """Select the first images of every class.
+
+    Args:
+        targets: Class of each image.
+        limit: Largest number of images per class.
+
+    Returns:
+        Indices of the selected images.
+    """
+    seen: Counter[int] = Counter()
+    indices = []
+    for index, target in enumerate(targets):
+        if seen[target] < limit:
+            seen[target] += 1
+            indices.append(index)
+    return indices

@@ -1,0 +1,73 @@
+"""Configuration of a training run."""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TrainingConfig:
+    """Data, optimization, and output of a training run.
+
+    The command line turns every field into a flag of the same name.
+
+    Attributes:
+        run_dir: Folder that receives the configuration and checkpoints.
+    """
+
+    experiment_name: str = field(metadata={"help": "Name of the run and of its output folder"})
+    path_to_data: Path = field(
+        metadata={"help": "Data root, with a train folder holding one subfolder per class"}
+    )
+    working_directory: Path = field(metadata={"help": "Folder that holds all runs"})
+
+    epochs: int = field(default=300, metadata={"help": "Number of epochs"})
+    warmup_epochs: int = field(default=15, metadata={"help": "Epochs of linear LR warmup"})
+    per_gpu_batch_size: int = field(
+        default=512, metadata={"help": "Images per process and optimizer step"}
+    )
+    gradient_accumulation_steps: int = field(
+        default=1, metadata={"help": "Batches that each optimizer step is split into"}
+    )
+    start_lr: float = field(default=1e-4, metadata={"help": "LR at the start of warmup"})
+    learning_rate: float = field(default=1e-3, metadata={"help": "Peak LR at the end of warmup"})
+    final_lr: float = field(default=1e-6, metadata={"help": "LR at the end of cosine decay"})
+    start_weight_decay: float = field(
+        default=0.04, metadata={"help": "Weight decay at the start of training"}
+    )
+    final_weight_decay: float = field(
+        default=0.4, metadata={"help": "Weight decay at the end of training"}
+    )
+    max_grad_norm: float = field(default=1.0, metadata={"help": "Gradient norm limit"})
+
+    save_checkpoint_interval: int = field(
+        default=10, metadata={"help": "Epochs between checkpoints"}
+    )
+    resume_from_checkpoint: str | None = field(
+        default=None, metadata={"help": "Checkpoint of this run to continue from: checkpoint_9"}
+    )
+    num_workers: int = field(default=16, metadata={"help": "Data loading processes"})
+    seed: int | None = field(default=None, metadata={"help": "Random seed, unset by default"})
+
+    log_wandb: bool = field(default=False, metadata={"help": "Track the run in Weights & Biases"})
+    log_mlflow: bool = field(default=False, metadata={"help": "Track the run in MLflow"})
+    wandb_run_name: str | None = field(
+        default=None, metadata={"help": "Weights & Biases run name, the experiment name by default"}
+    )
+
+    def __post_init__(self) -> None:
+        """Validate the step counts."""
+        for name in ("epochs", "gradient_accumulation_steps", "save_checkpoint_interval"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if self.warmup_epochs < 0:
+            raise ValueError(f"warmup_epochs must not be negative, got {self.warmup_epochs}")
+        if self.per_gpu_batch_size < self.gradient_accumulation_steps:
+            raise ValueError(
+                f"per_gpu_batch_size ({self.per_gpu_batch_size}) must be at least "
+                f"gradient_accumulation_steps ({self.gradient_accumulation_steps})"
+            )
+
+    @property
+    def run_dir(self) -> Path:
+        """Folder that receives the configuration and checkpoints."""
+        return self.working_directory / self.experiment_name

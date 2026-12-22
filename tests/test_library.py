@@ -1,0 +1,80 @@
+import logging
+import subprocess
+import sys
+
+import pytest
+
+import jepalib
+from jepalib.cli import build_parser, config_from_args
+from jepalib.logs import SpdlogFormatter
+from jepalib.training import TrainingConfig, learning_rate_at, weight_decay_at
+
+
+def test_registry_lists_and_rejects() -> None:
+    assert "ijepa" in jepalib.list_variants()
+    with pytest.raises(ValueError, match="already registered"):
+        jepalib.register(jepalib.get_recipe("ijepa"))
+    with pytest.raises(ValueError, match="available: ijepa"):
+        jepalib.create("unknown")
+
+
+def test_learning_rate_schedule() -> None:
+    def at(step: int) -> float:
+        return learning_rate_at(
+            step, warmup_steps=10, total_steps=110, start_lr=0.1, peak_lr=1.0, final_lr=0.01
+        )
+
+    assert at(0) == pytest.approx(0.1)
+    assert at(10) == pytest.approx(1.0)
+    assert at(60) == pytest.approx((1.0 + 0.01) / 2)
+    assert at(110) == pytest.approx(0.01)
+
+
+def test_weight_decay_schedule() -> None:
+    assert weight_decay_at(5, total_steps=10, start=0.0, final=0.4) == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("variant", ["ijepa", "lejepa"])
+def test_flag_defaults_match_the_config(variant: str) -> None:
+    args = build_parser().parse_args(
+        [
+            "train",
+            variant,
+            "--experiment_name",
+            "a",
+            "--path_to_data",
+            "b",
+            "--working_directory",
+            "c",
+        ]
+    )
+    recipe = jepalib.get_recipe(variant)
+    config = config_from_args(TrainingConfig, args)
+
+    assert config == TrainingConfig(
+        experiment_name="a",
+        path_to_data=config.path_to_data,
+        working_directory=config.run_dir.parent,
+        **recipe.training_defaults,
+    )
+    assert recipe.config_from_args(args) == recipe.config_type()
+
+
+def test_flags_override_the_defaults_of_a_variant() -> None:
+    required = ["--experiment_name", "a", "--path_to_data", "b", "--working_directory", "c"]
+    args = build_parser().parse_args(["train", "lejepa", *required, "--learning_rate", "0.01"])
+    assert args.learning_rate == 0.01
+    assert args.final_weight_decay == 0.05
+
+
+def test_log_lines_look_like_spdlog() -> None:
+    record = logging.LogRecord(
+        "jepalib.training.trainer", logging.INFO, "", 0, "epoch=%d", (3,), None
+    )
+    line = SpdlogFormatter().format(record)
+    assert line.endswith("] [info] [training] epoch=3")
+
+
+def test_import_leaves_logging_alone() -> None:
+    code = "import logging, jepalib; assert not logging.getLogger().handlers"
+    subprocess.run([sys.executable, "-c", code], check=True)

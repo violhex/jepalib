@@ -1,0 +1,143 @@
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import torch
+from accelerate.state import AcceleratorState, GradientState
+from PIL import Image
+
+import jepalib
+from jepalib.training import TrainingConfig, load_model
+from jepalib.variants.lejepa import (
+    LeJEPA,
+    LeJEPABatch,
+    LeJEPAConfig,
+    MultiCrop,
+    ViewConfig,
+    collate_views,
+)
+
+
+def make_batch(config: LeJEPAConfig, batch_size: int = 4) -> LeJEPABatch:
+    views = config.views
+    return LeJEPABatch(
+        torch.randn(batch_size, views.num_large, 3, config.image_size, config.image_size),
+        torch.randn(batch_size, views.num_small, 3, views.small_size, views.small_size),
+    )
+
+
+def test_views_are_collated_by_size() -> None:
+    image = Image.new("RGB", (50, 40), (200, 30, 60))
+    crop = MultiCrop(32, ViewConfig(num_small=3, small_size=16))
+    batch = collate_views([(crop(image), 0), (crop(image), 1)])
+    assert batch.large.shape == (2, 2, 3, 32, 32)
+    assert batch.small is not None
+    assert batch.small.shape == (2, 3, 3, 16, 16)
+
+
+def test_loss_follows_algorithm_2(tiny_lejepa_config: LeJEPAConfig) -> None:
+    model = LeJEPA(tiny_lejepa_config).eval()
+    batch = make_batch(tiny_lejepa_config)
+    embeddings = model.embed(batch)
+    assert embeddings.shape == (5, 4, 8)
+
+    target = (embeddings[0] + embeddings[1]) / 2
+    prediction = torch.stack([(target - view).square().mean() for view in embeddings]).mean()
+    penalty = torch.stack([model.config.sigreg(view, seed=0) for view in embeddings]).mean()
+    torch.testing.assert_close(model(batch), 0.95 * prediction + 0.05 * penalty)
+
+
+def test_embeddings_stay_with_their_image(tiny_lejepa_config: LeJEPAConfig) -> None:
+    model = LeJEPA(tiny_lejepa_config).eval()
+    batch = make_batch(tiny_lejepa_config)
+    assert batch.small is not None
+    single = model.embed(LeJEPABatch(batch.large[2:3], batch.small[2:3]))
+    torch.testing.assert_close(model.embed(batch)[:, 2:3], single)
+
+
+def test_gradients_reach_every_trainable_parameter(tiny_lejepa_config: LeJEPAConfig) -> None:
+    model = LeJEPA(tiny_lejepa_config)
+    model(make_batch(tiny_lejepa_config)).backward()
+    trainable = {id(p) for p in model.trainable_parameters()}
+    assert trainable == {id(p) for p in model.parameters()}
+    assert all(p.grad is not None for p in model.trainable_parameters() if p.requires_grad)
+
+
+def test_works_without_small_crops(tiny_lejepa_config: LeJEPAConfig) -> None:
+    config = replace(tiny_lejepa_config, views=ViewConfig(num_small=0, small_size=16))
+    images = [(MultiCrop(32, config.views)(Image.new("RGB", (40, 40))), 0) for _ in range(4)]
+    batch = collate_views(images)
+    assert batch.small is None
+    assert LeJEPA(config)(batch).isfinite()
+
+
+def test_each_step_uses_new_directions(tiny_lejepa_config: LeJEPAConfig) -> None:
+    model = LeJEPA(tiny_lejepa_config).eval()
+    batch = make_batch(tiny_lejepa_config)
+    first = model(batch)
+    assert model(batch) == first
+
+    metrics = model.on_step_end(step=0, total_steps=10)
+
+    assert set(metrics) == {"prediction_loss", "sigreg", "embedding_std"}
+    assert model(batch) != first
+    assert model.state_dict()["direction_seed"] == 1
+
+
+def test_encode_returns_one_token_per_patch(tiny_lejepa_config: LeJEPAConfig) -> None:
+    assert LeJEPA(tiny_lejepa_config).encode(torch.randn(2, 3, 32, 32)).shape == (2, 64, 16)
+
+
+def test_training_can_resume(
+    tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path
+) -> None:
+    def run(name: str, resume: str | None = None) -> LeJEPA:
+        AcceleratorState._reset_state(True)
+        GradientState._reset_state()
+        config = TrainingConfig(
+            experiment_name=name,
+            path_to_data=image_folder,
+            working_directory=tmp_path,
+            epochs=3,
+            warmup_epochs=0,
+            per_gpu_batch_size=4,
+            save_checkpoint_interval=1,
+            resume_from_checkpoint=resume,
+            num_workers=0,
+            seed=0,
+        )
+        model = jepalib.train(jepalib.get_recipe("lejepa"), tiny_lejepa_config, config)
+        assert isinstance(model, LeJEPA)
+        return model.cpu()
+
+    trained = run("run")
+    assert trained.direction_seed == 6
+    resumed = run("run", resume="checkpoint_1")
+    assert resumed.direction_seed == 6
+    for name, value in trained.state_dict().items():
+        torch.testing.assert_close(resumed.state_dict()[name], value, msg=name)
+
+    loaded = load_model(tmp_path / "run" / "checkpoint_2")
+    images = torch.randn(1, 3, 32, 32)
+    assert loaded.config == tiny_lejepa_config
+    torch.testing.assert_close(loaded.encode(images), resumed.eval().encode(images))
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"views": ViewConfig(small_size=98)}, "small_size"),
+        ({"image_size": 100}, "image_size"),
+        ({"sigreg_weight": 1.5}, "sigreg_weight"),
+    ],
+)
+def test_invalid_config_raises(changes: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        jepalib.create("lejepa", **changes)
+
+
+def test_views_need_a_target_and_something_to_compare() -> None:
+    with pytest.raises(ValueError, match="large crop"):
+        ViewConfig(num_large=0)
+    with pytest.raises(ValueError, match="two crops"):
+        ViewConfig(num_large=1, num_small=0)
