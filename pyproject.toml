@@ -45,6 +45,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["benchmarks"]
 
 [tool.ruff]
 line-length = 100

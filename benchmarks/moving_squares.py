@@ -4,6 +4,10 @@ The label is one of eight directions. A single frame says nothing about it, so a
 it from motion. Every seed trains V-JEPA and a copy without its collapse guard, and compares both
 with the untrained encoder.
 
+Results and the latest checkpoint go to the working directory, so the same command continues after
+an interruption. The checkpoint is one of two archives that are overwritten in turn, which keeps an
+intact one if a write is cut off.
+
     uv run accelerate launch --mixed_precision bf16 benchmarks/moving_squares.py --time_only
     uv run accelerate launch --mixed_precision bf16 benchmarks/moving_squares.py
 """
@@ -11,11 +15,14 @@ with the untrained encoder.
 import json
 import logging
 import math
+import shutil
+import tarfile
 import time
 from argparse import ArgumentParser, BooleanOptionalAction
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, override
 
 import torch
@@ -27,6 +34,7 @@ from jepalib.evaluation import score_knn
 from jepalib.logs import configure_logging
 from jepalib.nn import EMATarget, TransformerConfig
 from jepalib.training import EpochResult, TrainingConfig, train
+from jepalib.training.checkpoints import CONFIG_NAME, checkpoint_epoch, checkpoint_name
 from jepalib.variants.vjepa import VJEPA, VJEPAConfig, VJEPARecipe
 
 logger = logging.getLogger("jepalib.moving_squares")
@@ -380,6 +388,92 @@ def time_training(preset: Preset, config: TrainingConfig, num_runs: int) -> None
         logger.info("peak GPU memory %.1f GiB", torch.cuda.max_memory_allocated() / 2**30)
 
 
+def archive_path(folder: Path, epoch: int) -> Path:
+    """Choose the archive for an epoch, alternating between two files.
+
+    Args:
+        folder: Folder that holds the archives.
+        epoch: Index of the finished epoch.
+
+    Returns:
+        The path of the archive.
+    """
+    return folder / f"latest_{epoch % 2}.tar"
+
+
+def archive_checkpoint(folder: Path, config: TrainingConfig, epoch: int) -> None:
+    """Pack the newest checkpoint of a run and drop the unpacked copy of the one before.
+
+    The configuration goes last, so an archive without it is known to be incomplete.
+
+    Args:
+        folder: Folder that holds the archives.
+        config: Configuration of the run.
+        epoch: Index of the finished epoch.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path(folder, epoch), "w") as archive:
+        for name in (checkpoint_name(epoch), CONFIG_NAME):
+            archive.add(config.run_dir / name, arcname=f"{config.experiment_name}/{name}")
+
+    previous = config.run_dir / checkpoint_name(epoch - 1)
+    if previous.is_dir():
+        shutil.rmtree(previous)
+
+
+def restore_checkpoint(folder: Path, config: TrainingConfig) -> str | None:
+    """Unpack the newest intact checkpoint of a run.
+
+    Args:
+        folder: Folder that holds the archives.
+        config: Configuration of the run.
+
+    Returns:
+        The name of the checkpoint, or None if there is none for this run.
+    """
+    found: dict[int, Path] = {}
+    for path in (archive_path(folder, 0), archive_path(folder, 1)):
+        try:
+            with tarfile.open(path) as archive:
+                names = archive.getnames()
+        except FileNotFoundError, tarfile.ReadError:
+            continue
+        if names and names[-1] == f"{config.experiment_name}/{CONFIG_NAME}":
+            found[checkpoint_epoch(names[0])] = path
+
+    if not found:
+        return None
+    epoch = max(found)
+    with tarfile.open(found[epoch]) as archive:
+        archive.extractall(config.working_directory, filter="data")
+    return checkpoint_name(epoch)
+
+
+def train_resumable(
+    folder: Path, recipe: MovingSquaresRecipe, model_config: VJEPAConfig, config: TrainingConfig
+) -> VJEPA:
+    """Train one model, continuing from its archived checkpoint if there is one.
+
+    Args:
+        folder: Folder that holds the archives.
+        recipe: Recipe of the run.
+        model_config: Configuration of V-JEPA.
+        config: Configuration of the run.
+
+    Returns:
+        The trained model.
+    """
+
+    def archive(result: EpochResult) -> None:
+        """Archive the checkpoint of the epoch that ended."""
+        archive_checkpoint(folder, config, result.epoch)
+
+    resumed = replace(config, resume_from_checkpoint=restore_checkpoint(folder, config))
+    model = train(recipe, model_config, resumed, archive)
+    assert isinstance(model, VJEPA)
+    return model
+
+
 def load_results(path: Path) -> dict[str, dict[str, ProbeResult]]:
     """Read the measurements of earlier runs.
 
@@ -414,7 +508,7 @@ def save_results(path: Path, results: dict[str, dict[str, ProbeResult]]) -> None
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Run the benchmark. Finished runs are skipped when it is started again.
+    """Run the benchmark, or continue it if it was interrupted.
 
     Args:
         argv: Arguments, or None to read them from the process.
@@ -439,50 +533,50 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error(f"--steps must be at least {NUM_EPOCHS}")
 
     folder = args.working_directory / f"moving_squares_{args.preset}_{preset.steps}"
-    config = TrainingConfig(
-        experiment_name="run",
-        path_to_data=folder,
-        working_directory=folder,
-        epochs=NUM_EPOCHS,
-        warmup_epochs=WARMUP_EPOCHS,
-        per_gpu_batch_size=args.batch_size,
-        learning_rate=preset.learning_rate,
-        final_weight_decay=preset.final_weight_decay,
-        schedule_scale=1.25,
-        save_checkpoint_interval=NUM_EPOCHS,
-        num_workers=args.num_workers,
-        seed=0,
-    )
-    if args.time_only:
-        time_training(preset, config, num_runs=2 * args.seeds)
-        return
+    with TemporaryDirectory() as scratch:
+        config = TrainingConfig(
+            experiment_name="run",
+            path_to_data=folder,
+            working_directory=Path(scratch),
+            epochs=NUM_EPOCHS,
+            warmup_epochs=WARMUP_EPOCHS,
+            per_gpu_batch_size=args.batch_size,
+            learning_rate=preset.learning_rate,
+            final_weight_decay=preset.final_weight_decay,
+            schedule_scale=1.25,
+            save_checkpoint_interval=1,
+            num_workers=args.num_workers,
+            seed=0,
+        )
+        if args.time_only:
+            time_training(preset, config, num_runs=2 * args.seeds)
+            return
 
-    clips_per_epoch = preset.steps // NUM_EPOCHS * args.batch_size
-    path = folder / "results.json"
-    results = load_results(path)
-    for seed in range(args.seeds):
-        models = results.setdefault(str(seed), {})
-        if "untrained" not in models:
-            torch.manual_seed(seed)
-            untrained = VJEPA(preset.model).to("cuda" if torch.cuda.is_available() else "cpu")
-            models["untrained"] = probe(untrained, args.num_workers)
-            save_results(path, results)
+        clips_per_epoch = preset.steps // NUM_EPOCHS * args.batch_size
+        path = folder / "results.json"
+        results = load_results(path)
+        for seed in range(args.seeds):
+            models = results.setdefault(str(seed), {})
+            if "untrained" not in models:
+                torch.manual_seed(seed)
+                untrained = VJEPA(preset.model).to("cuda" if torch.cuda.is_available() else "cpu")
+                models["untrained"] = probe(untrained, args.num_workers)
+                save_results(path, results)
 
-        for name, guarded in (("vjepa", True), ("unguarded", False)):
-            if name in models:
-                continue
-            run_config = replace(config, experiment_name=f"{name}_{seed}", seed=seed)
-            recipe = MovingSquaresRecipe(clips_per_epoch, guarded)
-            model = train(recipe, preset.model, run_config)
-            assert isinstance(model, VJEPA)
-            models[name] = probe(model, args.num_workers)
-            save_results(path, results)
+            for name, guarded in (("vjepa", True), ("unguarded", False)):
+                if name in models:
+                    continue
+                run_config = replace(config, experiment_name=f"{name}_{seed}", seed=seed)
+                recipe = MovingSquaresRecipe(clips_per_epoch, guarded)
+                model = train_resumable(folder, recipe, preset.model, run_config)
+                models[name] = probe(model, args.num_workers)
+                save_results(path, results)
 
-        for name, result in models.items():
-            logger.info("seed %d %s: %s", seed, name, result)
+            for name, result in models.items():
+                logger.info("seed %d %s: %s", seed, name, result)
 
-    for expectation, holds in judge(results).items():
-        logger.info("%s: %s", "yes" if holds else "NO", expectation)
+        for expectation, holds in judge(results).items():
+            logger.info("%s: %s", "yes" if holds else "NO", expectation)
 
 
 if __name__ == "__main__":
