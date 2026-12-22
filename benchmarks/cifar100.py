@@ -2,7 +2,7 @@
 
 The I-JEPA paper reports 87.5% for ViT-H/14 pretrained on ImageNet-1K (Table 3). Its probe trains on
 randomly cropped and flipped images, and takes the better of two feature sets. This one sees every
-image once, uncropped, and uses only the last layer, so it is expected to score somewhat lower.
+image once, uncropped, and uses only the last layer. It scored 84.5% with the same weights.
 
     uv run jepalib convert ijepa IN1K-vit.h.14-300e.pth.tar --output work_dir/ijepa_vith14
     uv run python benchmarks/cifar100.py work_dir/ijepa_vith14/official --published 0.875

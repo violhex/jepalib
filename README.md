@@ -24,7 +24,7 @@ v0.1.0. Tested on CPU only, no GPU or full ImageNet run yet, so there are no res
 - [x] Collapse metrics for every variant
 - [x] Loading the official I-JEPA weights
 - [x] Sweeps with Ray Tune + Optuna
-- [ ] Matching a published number with the official weights
+- [x] Checking the official I-JEPA weights against published values
 - [ ] First full training run
 - [ ] More variants
 
@@ -157,7 +157,18 @@ uv run jepalib convert ijepa IN1K-vit.h.14-300e.pth.tar --output work_dir/ijepa_
 uv run python benchmarks/cifar100.py work_dir/ijepa_vith14/official --published 0.875
 ```
 
-The second command checks it against the paper: 87.5% on CIFAR-100 with a linear probe (Table 3). ImageNet is the bigger test, 79.3% (Table 1), with `jepalib evaluate`.
+The second command compares it with the paper on CIFAR-100. What I got with ViT-H/14 (ImageNet-1K, 300 epochs):
+
+| Check | Published | jepalib |
+| --- | --- | --- |
+| Encoder output on one photo, from Hugging Face's converter | 9 values | same, within 0.00005 |
+| Training loss, last epoch of Meta's log | 0.1823 | 0.1825 ± 0.007 (128 Imagenette images, their recipe) |
+| CIFAR-100, linear probe (Table 3) | 87.5% | 84.5% |
+| CIFAR-100, k-NN | not reported | 72.2% |
+
+So the encoder is right, and the probe lands 3 points below the paper. Theirs trains on random crops and flips and takes the best of several heads, including one on the last 4 layers. Mine sees every image once and only uses the last layer. That is probably the gap, but I have not tested it.
+
+ImageNet is the bigger test, 79.3% (Table 1), with `jepalib evaluate`. Not run yet.
 
 The weights are non-commercial (CC BY-NC 4.0). They are not in this repo, and neither is anything converted from them.
 
