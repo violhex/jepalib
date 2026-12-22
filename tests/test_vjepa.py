@@ -138,11 +138,12 @@ def test_target_encoder_follows_the_context_encoder(tiny_vjepa_config: VJEPAConf
     torch.testing.assert_close(model.target_encoder.norm.weight, expected, check_stride=False)
     assert set(metrics) == {
         "ema_momentum",
-        "target_std",
+        "embedding_std",
+        "effective_rank",
         "short_range_hidden",
         "long_range_hidden",
     }
-    assert metrics["target_std"] > 0
+    assert metrics["embedding_std"] > 0
 
 
 def test_encode_accepts_clips_and_images(tiny_vjepa_config: VJEPAConfig) -> None:

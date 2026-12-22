@@ -3,38 +3,31 @@
 Follows the k-NN evaluation of PyTorch-Adventures and DINO (https://arxiv.org/abs/2104.14294).
 """
 
-from collections import Counter
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
-from torch.utils.data import DataLoader, Subset
 
 from jepalib.base import JEPAModel, Recipe
+from jepalib.evaluation.features import FeatureConfig, collect_features
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class KNNConfig:
-    """Data and voting of a k-NN evaluation. The command line turns every field into a flag."""
+class KNNConfig(FeatureConfig):
+    """Samples and voting of a k-NN evaluation. The command line turns every field into a flag."""
 
     k: int = field(default=20, metadata={"help": "Number of neighbors that vote"})
     temperature: float = field(
         default=0.07, metadata={"help": "Softmax temperature of the vote weights"}
     )
-    val_split: str = field(default="val", metadata={"help": "Folder with the validation samples"})
-    train_images_per_class: int = field(
-        default=100, metadata={"help": "Labelled training samples per class"}
-    )
-    val_images_per_class: int = field(default=50, metadata={"help": "Validation samples per class"})
-    eval_batch_size: int = field(default=256, metadata={"help": "Samples per evaluation batch"})
 
     def __post_init__(self) -> None:
-        """Validate the counts."""
-        if min(self.k, self.train_images_per_class, self.val_images_per_class) < 1:
-            raise ValueError("k and the samples per class must be positive")
+        """Validate the counts and the temperature."""
+        FeatureConfig.__post_init__(self)
+        if self.k < 1:
+            raise ValueError(f"k must be positive, got {self.k}")
         if self.temperature <= 0:
             raise ValueError(f"temperature must be positive, got {self.temperature}")
 
@@ -50,25 +43,6 @@ class KNNResult:
 
     top1: float
     top5: float
-
-
-@torch.no_grad()
-def extract_features(model: JEPAModel, loader: DataLoader[tuple[Tensor, Tensor]]) -> Tensor:
-    """Encode images or clips and average their tokens.
-
-    Args:
-        model: Model to evaluate.
-        loader: Loader of input and label batches.
-
-    Returns:
-        One feature vector per sample with shape (N, D), on the CPU.
-    """
-    device = next(model.parameters()).device
-    was_training = model.training
-    model.eval()
-    features = [model.encode(images.to(device)).float().mean(1).cpu() for images, _ in loader]
-    model.train(was_training)
-    return torch.cat(features)
 
 
 def score_knn(
@@ -128,7 +102,7 @@ def evaluate_knn[ConfigT](
         recipe: Recipe of the variant, which builds the labelled datasets.
         model_config: Configuration of the variant.
         path_to_data: Data root with a training and a validation split.
-        config: Data and voting, or None for the defaults.
+        config: Samples and voting, or None for the defaults.
         num_workers: Number of data loading processes.
 
     Returns:
@@ -138,50 +112,14 @@ def evaluate_knn[ConfigT](
         ValueError: If the two splits do not hold the same classes.
     """
     config = config if config is not None else KNNConfig()
-    train_set = recipe.build_eval_dataset(model_config, path_to_data, "train")
-    val_set = recipe.build_eval_dataset(model_config, path_to_data, config.val_split)
-    if train_set.classes != val_set.classes:
-        raise ValueError(f"train and {config.val_split} must hold the same classes")
-
-    features: list[Tensor] = []
-    labels: list[Tensor] = []
-    for dataset, limit in (
-        (train_set, config.train_images_per_class),
-        (val_set, config.val_images_per_class),
-    ):
-        indices = _first_per_class(dataset.targets, limit)
-        loader: DataLoader[tuple[Tensor, Tensor]] = DataLoader(
-            Subset(dataset.samples, indices),
-            batch_size=config.eval_batch_size,
-            num_workers=num_workers,
-        )
-        features.append(extract_features(model, loader))
-        labels.append(torch.tensor(dataset.targets)[indices])
-
+    features = collect_features(
+        model, recipe, model_config, path_to_data, config, num_workers=num_workers
+    )
     return score_knn(
-        features[0],
-        labels[0],
-        features[1],
-        labels[1],
+        features.train_features,
+        features.train_labels,
+        features.val_features,
+        features.val_labels,
         k=config.k,
         temperature=config.temperature,
     )
-
-
-def _first_per_class(targets: Sequence[int], limit: int) -> list[int]:
-    """Select the first samples of every class.
-
-    Args:
-        targets: Class of each sample.
-        limit: Largest number of samples per class.
-
-    Returns:
-        Indices of the selected samples.
-    """
-    seen: Counter[int] = Counter()
-    indices = []
-    for index, target in enumerate(targets):
-        if seen[target] < limit:
-            seen[target] += 1
-            indices.append(index)
-    return indices

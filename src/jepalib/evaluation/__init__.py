@@ -1,5 +1,33 @@
 """Evaluation of frozen representations."""
 
-from jepalib.evaluation.knn import KNNConfig, KNNResult, evaluate_knn, extract_features, score_knn
+from jepalib.evaluation.collapse import collapse_metrics, effective_rank
+from jepalib.evaluation.features import (
+    FeatureConfig,
+    LabelledFeatures,
+    collect_features,
+    extract_features,
+)
+from jepalib.evaluation.knn import KNNConfig, KNNResult, evaluate_knn, score_knn
+from jepalib.evaluation.linear import (
+    LinearProbeConfig,
+    LinearProbeResult,
+    evaluate_linear,
+    score_linear,
+)
 
-__all__ = ["KNNConfig", "KNNResult", "evaluate_knn", "extract_features", "score_knn"]
+__all__ = [
+    "FeatureConfig",
+    "KNNConfig",
+    "KNNResult",
+    "LabelledFeatures",
+    "LinearProbeConfig",
+    "LinearProbeResult",
+    "collapse_metrics",
+    "collect_features",
+    "effective_rank",
+    "evaluate_knn",
+    "evaluate_linear",
+    "extract_features",
+    "score_knn",
+    "score_linear",
+]

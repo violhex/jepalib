@@ -79,7 +79,7 @@ def test_each_step_uses_new_directions(tiny_lejepa_config: LeJEPAConfig) -> None
 
     metrics = model.on_step_end(step=0, total_steps=10)
 
-    assert set(metrics) == {"prediction_loss", "sigreg", "embedding_std"}
+    assert set(metrics) == {"prediction_loss", "sigreg", "embedding_std", "effective_rank"}
     assert model(batch) != first
     assert model.state_dict()["direction_seed"] == 1
 

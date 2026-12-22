@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from jepalib.base import JEPAModel
+from jepalib.evaluation import collapse_metrics
 from jepalib.nn import Predictor, VisionTransformer, gather_tokens, sincos_2d
 from jepalib.variants.ijepa.config import IJEPAConfig
 from jepalib.variants.ijepa.masking import IJEPABatch
@@ -55,6 +56,7 @@ class IJEPA(JEPAModel):
             encoder_dim=self.config.encoder.embed_dim,
             positions=sincos_2d(self.config.predictor.embed_dim, self.config.grid_size),
         )
+        self._metrics: dict[str, Tensor] = {}
 
     @override
     def train(self, mode: bool = True) -> Self:
@@ -83,7 +85,9 @@ class IJEPA(JEPAModel):
         images, context_ids, target_ids = batch
 
         with torch.no_grad():
-            targets = gather_tokens(self.target_encoder(images), target_ids)
+            representations = self.target_encoder(images)
+            targets = gather_tokens(representations, target_ids)
+        self._metrics = collapse_metrics(representations)
 
         context_tokens = self.context_encoder(images, context_ids)
         predictions = self.predictor(context_tokens, context_ids, target_ids)
@@ -119,8 +123,9 @@ class IJEPA(JEPAModel):
             total_steps: Number of optimizer steps that the schedules are stretched over.
 
         Returns:
-            The momentum that was used.
+            The momentum that was used, and the collapse metrics of the target representations.
         """
         momentum = self.config.target.momentum(step, total_steps)
         self.config.target.update(self.target_encoder, self.context_encoder, momentum)
-        return {"ema_momentum": momentum}
+        metrics = {name: value.item() for name, value in self._metrics.items()}
+        return {"ema_momentum": momentum, **metrics}

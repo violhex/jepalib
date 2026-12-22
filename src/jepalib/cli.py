@@ -1,4 +1,4 @@
-"""Command line of the package: list, train, evaluate, and sweep variants."""
+"""Command line of the package: list, train, evaluate, sweep, and convert variants."""
 
 import logging
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
@@ -10,11 +10,19 @@ from typing import Any, get_args, get_type_hints
 
 import torch
 
-from jepalib.evaluation import KNNConfig, evaluate_knn
+from jepalib.evaluation import (
+    KNNConfig,
+    LinearProbeConfig,
+    collapse_metrics,
+    collect_features,
+    score_knn,
+    score_linear,
+)
 from jepalib.logs import configure_logging
 from jepalib.registry import get_recipe, list_variants
-from jepalib.training import TrainingConfig, load_model, load_recipe, train
+from jepalib.training import TrainingConfig, load_model, load_recipe, save_model, train
 from jepalib.tuning import SweepConfig, sweep
+from jepalib.variants.ijepa import load_official_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +87,22 @@ def build_parser() -> ArgumentParser:
     commands.add_parser("list", help="List the available variants")
 
     evaluate = commands.add_parser(
-        "evaluate", parents=[logging_options], help="Score a checkpoint with k-NN accuracy"
+        "evaluate",
+        parents=[logging_options],
+        help="Score a checkpoint with k-NN and a linear probe",
     )
     evaluate.add_argument("checkpoint", type=Path, help="Checkpoint folder inside a run folder")
     evaluate.add_argument("--path_to_data", required=True, type=Path, help="Data root")
     evaluate.add_argument("--num_workers", default=16, type=int, help="Data loading processes")
     add_config_arguments(evaluate, KNNConfig)
+    add_config_arguments(evaluate, LinearProbeConfig)
+
+    convert = commands.add_parser(
+        "convert", parents=[logging_options], help="Convert official weights to a checkpoint"
+    )
+    convert.add_argument("variant", choices=("ijepa",), help="Variant of the official weights")
+    convert.add_argument("source", type=Path, help="Downloaded file, such as a .pth.tar")
+    convert.add_argument("--output", required=True, type=Path, help="New run folder to write")
 
     for command, description in (
         ("train", "Train a variant"),
@@ -123,6 +141,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "evaluate":
         _evaluate(args)
         return
+    if args.command == "convert":
+        model = load_official_checkpoint(args.source)
+        checkpoint = save_model(model, args.variant, model.config, args.output, "official")
+        logger.info("saved %s", checkpoint)
+        return
 
     recipe = get_recipe(args.variant)
     model_config = recipe.config_from_args(args)
@@ -140,7 +163,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 
 def _evaluate(args: Namespace) -> None:
-    """Score a checkpoint.
+    """Score a checkpoint with k-NN, a linear probe, and the collapse metrics.
 
     Args:
         args: Parsed flags of the evaluate command.
@@ -148,12 +171,42 @@ def _evaluate(args: Namespace) -> None:
     recipe, model_config = load_recipe(args.checkpoint)
     model = load_model(args.checkpoint)
     model.to("cuda" if torch.cuda.is_available() else "cpu")
-    result = evaluate_knn(
+    knn_config = config_from_args(KNNConfig, args)
+    features = collect_features(
         model,
         recipe,
         model_config,
         args.path_to_data,
-        config_from_args(KNNConfig, args),
+        knn_config,
         num_workers=args.num_workers,
     )
-    logger.info("k-NN top1=%.4f top5=%.4f", result.top1, result.top5)
+
+    knn = score_knn(
+        features.train_features,
+        features.train_labels,
+        features.val_features,
+        features.val_labels,
+        k=knn_config.k,
+        temperature=knn_config.temperature,
+    )
+    logger.info("k-NN top1=%.4f top5=%.4f", knn.top1, knn.top5)
+
+    collapse = {
+        name: value.item() for name, value in collapse_metrics(features.val_features).items()
+    }
+    logger.info(
+        "embedding_std=%.4f effective_rank=%.1f of %d",
+        collapse["embedding_std"],
+        collapse["effective_rank"],
+        features.val_features.shape[1],
+    )
+
+    linear = score_linear(
+        features.train_features,
+        features.train_labels,
+        features.val_features,
+        features.val_labels,
+        config_from_args(LinearProbeConfig, args),
+        device=next(model.parameters()).device,
+    )
+    logger.info("linear top1=%.4f top5=%.4f penalty=%g", linear.top1, linear.top5, linear.penalty)
