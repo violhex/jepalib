@@ -11,64 +11,11 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from jepalib.base import JEPAModel
-from jepalib.nn import (
-    VisionTransformer,
-    build_blocks,
-    gather_tokens,
-    init_weights,
-    rescale_residuals,
-    sincos_2d,
-)
+from jepalib.nn import Predictor, VisionTransformer, gather_tokens, sincos_2d
 from jepalib.variants.ijepa.config import IJEPAConfig
 from jepalib.variants.ijepa.masking import IJEPABatch
 
 type Distance = Callable[[Tensor, Tensor], Tensor]
-
-
-class Predictor(nn.Module):
-    """Narrow Vision Transformer that predicts target representations from context tokens."""
-
-    def __init__(self, config: IJEPAConfig) -> None:
-        """Initialize the projections, mask token, position embedding, and Transformer blocks.
-
-        Args:
-            config: Configuration of I-JEPA.
-        """
-        super().__init__()
-        encoder_dim = config.encoder.embed_dim
-        embed_dim = config.predictor.embed_dim
-        self.input_proj = nn.Linear(encoder_dim, embed_dim)
-        self.mask_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
-        nn.init.trunc_normal_(self.mask_token, std=0.02)
-        self.pos_embed = nn.Parameter(sincos_2d(embed_dim, config.grid_size), requires_grad=False)
-        self.blocks = build_blocks(config.predictor)
-        self.norm = nn.LayerNorm(embed_dim, eps=1e-6)
-        self.output_proj = nn.Linear(embed_dim, encoder_dim)
-
-        self.apply(init_weights)
-        rescale_residuals(self.blocks)
-
-    def forward(self, context_tokens: Tensor, context_ids: Tensor, target_ids: Tensor) -> Tensor:
-        """Predict the target encoder's representations at the target positions.
-
-        Args:
-            context_tokens: Context encoder output with shape (B, Nc, encoder_dim).
-            context_ids: Indices of the context patches with shape (B, Nc).
-            target_ids: Indices of the target patches with shape (B, Nt).
-
-        Returns:
-            Predicted representations with shape (B, Nt, encoder_dim).
-        """
-        positions = self.pos_embed.expand(context_tokens.shape[0], -1, -1)
-        context = self.input_proj(context_tokens) + gather_tokens(positions, context_ids)
-        targets = self.mask_token + gather_tokens(positions, target_ids)
-
-        tokens = torch.cat([context, targets], dim=1)
-        for block in self.blocks:
-            tokens = block(tokens)
-
-        num_context = context_ids.shape[1]
-        return self.output_proj(self.norm(tokens)[:, num_context:])
 
 
 class IJEPA(JEPAModel):
@@ -103,7 +50,11 @@ class IJEPA(JEPAModel):
             in_channels=self.config.in_channels,
         )
         self.target_encoder = self.config.target.build(self.context_encoder)
-        self.predictor = Predictor(self.config)
+        self.predictor = Predictor(
+            self.config.predictor,
+            encoder_dim=self.config.encoder.embed_dim,
+            positions=sincos_2d(self.config.predictor.embed_dim, self.config.grid_size),
+        )
 
     @override
     def train(self, mode: bool = True) -> Self:
@@ -165,7 +116,7 @@ class IJEPA(JEPAModel):
 
         Args:
             step: Index of the optimizer step that just ran.
-            total_steps: Number of optimizer steps in the whole run.
+            total_steps: Number of optimizer steps that the schedules are stretched over.
 
         Returns:
             The momentum that was used.

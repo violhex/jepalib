@@ -98,6 +98,7 @@ class Trainer[ConfigT]:
 
         self.steps_per_epoch = math.ceil(len(self.loader) / config.gradient_accumulation_steps)
         self.total_steps = self.steps_per_epoch * config.epochs
+        self.schedule_steps = round(self.total_steps * config.schedule_scale)
         self.warmup_steps = self.steps_per_epoch * config.warmup_epochs
         self.step = 0
 
@@ -210,7 +211,7 @@ class Trainer[ConfigT]:
                     metrics = self._optimizer_step()
 
                 if self.accelerator.sync_gradients:
-                    metrics |= self.model.on_step_end(self.step, self.total_steps)
+                    metrics |= self.model.on_step_end(self.step, self.schedule_steps)
                     mean_loss = self.accelerator.gather_for_metrics(step_loss).mean().item()
                     losses.append(mean_loss)
                     step_loss = 0.0
@@ -236,14 +237,14 @@ class Trainer[ConfigT]:
         learning_rate = learning_rate_at(
             self.step,
             warmup_steps=self.warmup_steps,
-            total_steps=self.total_steps,
+            total_steps=self.schedule_steps,
             start_lr=self.config.start_lr,
             peak_lr=self.config.learning_rate,
             final_lr=self.config.final_lr,
         )
         weight_decay = weight_decay_at(
             self.step,
-            total_steps=self.total_steps,
+            total_steps=self.schedule_steps,
             start=self.config.start_weight_decay,
             final=self.config.final_weight_decay,
         )

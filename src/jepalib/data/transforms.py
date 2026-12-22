@@ -4,7 +4,9 @@ from typing import Any
 
 import torch
 from PIL import Image, ImageFilter
+from torch import Tensor
 from torchvision import transforms
+from torchvision.transforms import v2
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -123,3 +125,73 @@ def eval_transform(
             transforms.Normalize(mean, std),
         ]
     )
+
+
+def clip_train_transform(
+    image_size: int = 224,
+    crop_scale: tuple[float, float] = (0.3, 1.0),
+    aspect_ratio: tuple[float, float] = (0.75, 1.35),
+    mean: tuple[float, float, float] = IMAGENET_MEAN,
+    std: tuple[float, float, float] = IMAGENET_STD,
+) -> v2.Compose:
+    """Build the training transform of video clips.
+
+    Every frame gets the same crop and flip, so that the augmentation adds no motion.
+
+    Args:
+        image_size: Height and width of the random resized crop in pixels.
+        crop_scale: Range of the frame fraction covered by the crop.
+        aspect_ratio: Range of crop aspect ratios (width / height).
+        mean: Per-channel mean for normalization.
+        std: Per-channel standard deviation for normalization.
+
+    Returns:
+        A transform from frames with shape (T, C, H, W) to a clip with shape (C, T, H, W).
+    """
+    return v2.Compose(
+        [
+            v2.RandomResizedCrop(image_size, crop_scale, aspect_ratio, antialias=True),
+            v2.RandomHorizontalFlip(),
+            v2.ToDtype(torch.float32, scale=True),
+            v2.Normalize(mean, std),
+            channels_first,
+        ]
+    )
+
+
+def clip_eval_transform(
+    image_size: int = 224,
+    mean: tuple[float, float, float] = IMAGENET_MEAN,
+    std: tuple[float, float, float] = IMAGENET_STD,
+) -> v2.Compose:
+    """Build the deterministic evaluation transform of video clips.
+
+    Args:
+        image_size: Height and width of the center crop in pixels.
+        mean: Per-channel mean for normalization.
+        std: Per-channel standard deviation for normalization.
+
+    Returns:
+        A transform from frames with shape (T, C, H, W) to a clip with shape (C, T, H, W).
+    """
+    return v2.Compose(
+        [
+            v2.Resize(image_size * 8 // 7, antialias=True),
+            v2.CenterCrop(image_size),
+            v2.ToDtype(torch.float32, scale=True),
+            v2.Normalize(mean, std),
+            channels_first,
+        ]
+    )
+
+
+def channels_first(frames: Tensor) -> Tensor:
+    """Turn a sequence of frames into the clip layout that models expect.
+
+    Args:
+        frames: Frames with shape (T, C, H, W).
+
+    Returns:
+        The clip with shape (C, T, H, W).
+    """
+    return frames.transpose(0, 1)

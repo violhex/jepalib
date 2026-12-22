@@ -134,7 +134,7 @@ class LeJEPA(JEPAModel):
 
         Args:
             step: Index of the optimizer step that just ran.
-            total_steps: Number of optimizer steps in the whole run.
+            total_steps: Number of optimizer steps that the schedules are stretched over.
 
         Returns:
             Both loss terms, and the standard deviation of the embeddings over the batch. SIGReg

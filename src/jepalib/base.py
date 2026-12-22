@@ -37,6 +37,21 @@ class SearchRange:
             raise ValueError(f"a logarithmic range must be positive, got low={self.low}")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LabelledDataset:
+    """Dataset whose classes are known without loading a sample.
+
+    Attributes:
+        samples: Pairs of model input and class index.
+        targets: Class index of every sample.
+        classes: Names of the classes.
+    """
+
+    samples: Dataset[Any]
+    targets: Sequence[int]
+    classes: Sequence[str]
+
+
 class JEPAModel(nn.Module, ABC):
     """Model that learns by predicting representations of what it cannot see."""
 
@@ -56,7 +71,8 @@ class JEPAModel(nn.Module, ABC):
         """Encode complete images with the encoder meant for downstream use.
 
         Args:
-            images: Images with shape (B, C, H, W).
+            images: Images with shape (B, C, H, W). Video variants also accept clips with shape
+                (B, C, T, H, W).
 
         Returns:
             Token representations with shape (B, N, D).
@@ -75,7 +91,7 @@ class JEPAModel(nn.Module, ABC):
 
         Args:
             step: Index of the optimizer step that just ran.
-            total_steps: Number of optimizer steps in the whole run.
+            total_steps: Number of optimizer steps that the schedules are stretched over.
 
         Returns:
             Metrics to log for this step.
@@ -134,14 +150,16 @@ class Recipe[ConfigT](ABC):
         """
 
     @abstractmethod
-    def build_eval_transform(self, config: ConfigT) -> ImageTransform:
-        """Build the deterministic image transform used for evaluation.
+    def build_eval_dataset(self, config: ConfigT, root: Path, split: str) -> LabelledDataset:
+        """Build a labelled dataset for evaluation.
 
         Args:
             config: Configuration of the variant.
+            root: Root folder of the data.
+            split: Name of the part to load, such as train or val.
 
         Returns:
-            The transform.
+            The dataset, without random augmentations.
         """
 
     @abstractmethod

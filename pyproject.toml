@@ -24,6 +24,7 @@ tune = [
     "optuna>=4.0.0",
     "ray[tune]>=2.61.0",
 ]
+video = ["torchcodec>=0.17.0"]
 wandb = ["wandb>=0.20.0"]
 
 [project.scripts]
@@ -81,6 +82,11 @@ untyped_calls_exclude = ["torch"]
 module = [
     "accelerate.*",
     "ray.*",
+    "torchcodec.*",
     "torchvision.*",
 ]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["torchcodec.*"]
+implicit_reexport = true

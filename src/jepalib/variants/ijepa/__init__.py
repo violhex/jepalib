@@ -2,7 +2,7 @@
 
 from jepalib.variants.ijepa.config import IJEPAConfig, MaskConfig
 from jepalib.variants.ijepa.masking import IJEPABatch, IJEPACollator, IJEPAMaskSampler, PatchMasks
-from jepalib.variants.ijepa.model import IJEPA, Predictor
+from jepalib.variants.ijepa.model import IJEPA
 from jepalib.variants.ijepa.recipe import IJEPARecipe
 
 __all__ = [
@@ -14,5 +14,4 @@ __all__ = [
     "IJEPARecipe",
     "MaskConfig",
     "PatchMasks",
-    "Predictor",
 ]
