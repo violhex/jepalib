@@ -1,0 +1,86 @@
+[project]
+name = "jepalib"
+version = "0.1.0"
+description = "Train, run, and compare joint embedding predictive architectures (JEPA) in PyTorch"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [
+    { name = "violhex", email = "196016945+violhex@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "accelerate>=1.16.0",
+    "pillow>=12.0.0",
+    "safetensors>=0.6.0",
+    "torch>=2.16.0",
+    "torchvision>=0.29.2",
+    "tqdm>=4.67.0",
+]
+
+[project.optional-dependencies]
+mlflow = ["mlflow>=3.0.0"]
+tune = [
+    "optuna>=4.0.0",
+    "ray[tune]>=2.61.0",
+]
+wandb = ["wandb>=0.20.0"]
+
+[project.scripts]
+jepalib = "jepalib.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.5.0",
+    "pre-commit>=4.7.0",
+    "pytest>=9.0.0",
+    "ruff>=0.17.8",
+    "types-tqdm>=4.70.0.20261217",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "B",
+    "UP",
+    "SIM",
+    "D",
+    "D401",
+]
+ignore = [
+    "D203",
+    "D213",
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.mypy]
+strict = true
+warn_return_any = false
+untyped_calls_exclude = ["torch"]
+
+[[tool.mypy.overrides]]
+module = [
+    "accelerate.*",
+    "ray.*",
+    "torchvision.*",
+]
+ignore_missing_imports = true
