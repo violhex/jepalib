@@ -1,0 +1,601 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["vastai==1.15.1"]
+# ///
+"""Run a script of this repository on a rented Vast.ai GPU, then destroy the machine.
+
+Save an API key once with `uvx vastai set api-key`, then:
+
+    uv run scripts/vast.py offers
+    uv run scripts/vast.py run --name timing --max_hours 1 -- scripts/imagenette.sh 3 0
+    uv run scripts/vast.py watch timing
+
+The machine is destroyed when the script ends, fails, or runs out of time. It also destroys itself
+at the time limit, in case this computer is off by then. If `run` is interrupted, `watch` picks it
+up again. Needs ssh, scp, and ssh-keygen.
+"""
+
+import hashlib
+import json
+import logging
+import shlex
+import subprocess
+import time
+from argparse import ArgumentParser, Namespace
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from importlib import import_module
+from pathlib import Path, PurePosixPath
+from typing import Any, Protocol
+
+logger = logging.getLogger("vast")
+
+REPOSITORY = "https://github.com/violhex/jepalib"
+IMAGE = "ghcr.io/astral-sh/uv:python3.14-bookworm"
+WORKSPACE = "/workspace"
+DOWNLOAD_GB = 12.0
+START_TIMEOUT = 20 * 60
+RECORD_NAME = "rental.json"
+FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
+
+ONSTART = """\
+mkdir -p {workspace}/results
+cd {workspace}
+[ -f deadline ] || echo $(( $(date +%s) + {seconds} )) > deadline
+cat > guard.sh <<'GUARD'
+while [ "$(date +%s)" -lt "$(cat {workspace}/deadline)" ]; do sleep 20; done
+until curl -fsS -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" \\
+    "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/"; do sleep 30; done
+GUARD
+cat > job.sh <<'JOB'
+set -e
+git init -q jepalib
+cd jepalib
+git fetch -q --depth 1 {repository} {commit}
+git checkout -q FETCH_HEAD
+uv sync --frozen --no-dev --no-progress
+RESULTS_DIR={workspace}/results bash {command}
+JOB
+setsid nohup bash guard.sh > guard.log 2>&1 &
+if [ ! -f started ]; then
+    touch started
+    setsid nohup bash -c 'bash job.sh > job.log 2>&1; echo $? > exit_code' > /dev/null 2>&1 &
+fi
+"""
+
+
+class VastClient(Protocol):
+    """The part of the Vast.ai SDK that this script uses."""
+
+    def show_user(self) -> dict[str, Any]:
+        """Return the account, with its remaining credit."""
+
+    def search_offers(self, query: str, order: str, storage: float) -> list[dict[str, Any]]:
+        """Return the machines for rent that match a query."""
+
+    def create_instance(self, id: int, **options: Any) -> dict[str, Any]:
+        """Rent a machine."""
+
+    def attach_ssh(self, instance_id: int, ssh_key: str) -> dict[str, Any]:
+        """Let a public key sign in to a machine."""
+
+    def show_instance(self, id: int) -> dict[str, Any] | None:
+        """Return the state of a machine, or None if it does not exist."""
+
+    def show_instances(self) -> list[dict[str, Any]]:
+        """Return every machine of the account."""
+
+    def destroy_instance(self, id: int) -> dict[str, Any]:
+        """Delete a machine and its disk, which ends all charges."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Limits:
+    """What a rental may cost.
+
+    Attributes:
+        max_price: Highest hourly price in dollars.
+        max_hours: Hours after which the machine is destroyed.
+        max_cost: Highest total in dollars, for the full time and the expected downloads.
+    """
+
+    max_price: float
+    max_hours: float
+    max_cost: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Offer:
+    """A machine for rent.
+
+    Attributes:
+        id: Identifier of the offer.
+        gpu: Name of the GPU.
+        cores: Number of virtual CPUs.
+        country: Location of the machine.
+        hourly: Price per hour in dollars, with storage.
+        download_price: Price per downloaded GB in dollars.
+    """
+
+    id: int
+    gpu: str
+    cores: float
+    country: str
+    hourly: float
+    download_price: float
+
+    def cost(self, hours: float) -> float:
+        """Estimate the total price of a rental.
+
+        Args:
+            hours: Length of the rental.
+
+        Returns:
+            The price in dollars.
+        """
+        return self.hourly * hours + self.download_price * DOWNLOAD_GB
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Rental:
+    """A rented machine, saved to disk so that another process can take over.
+
+    Attributes:
+        instance_id: Identifier of the machine.
+        ends_at: Unix time after which this computer destroys the machine.
+        hourly: Price per hour in dollars.
+    """
+
+    instance_id: int
+    ends_at: float
+    hourly: float
+
+
+class Machine:
+    """SSH access to a rented machine."""
+
+    def __init__(self, host: str, port: int, key: Path, run_dir: Path) -> None:
+        """Remember how to connect.
+
+        Args:
+            host: Address of the machine.
+            port: SSH port.
+            key: Private key.
+            run_dir: Folder that receives the host key and the downloaded files.
+        """
+        self.host = host
+        self.port = port
+        self.run_dir = run_dir
+        self.options = [
+            "-i",
+            str(key),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=20",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f'UserKnownHostsFile="{(run_dir / "known_hosts").as_posix()}"',
+        ]
+
+    def run(self, command: str) -> str:
+        """Run a shell command.
+
+        Args:
+            command: Command to run.
+
+        Returns:
+            What it printed.
+        """
+        return subprocess.run(
+            ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+        ).stdout
+
+    def download(self, source: str, target: Path) -> None:
+        """Copy one file to this computer.
+
+        Args:
+            source: Path on the machine.
+            target: Path on this computer.
+        """
+        target.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                "scp",
+                "-q",
+                *self.options,
+                "-P",
+                str(self.port),
+                f"root@{self.host}:{source}",
+                target.name,
+            ],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=1800,
+            cwd=target.parent,
+        )
+
+    def exit_code(self) -> int | None:
+        """Read how the job ended.
+
+        Returns:
+            The exit code of the job, or None while it is running.
+        """
+        text = self.run(f"cat {WORKSPACE}/exit_code 2>/dev/null || true").strip()
+        return int(text) if text else None
+
+    def sync_results(self) -> None:
+        """Download the job log and every result file that is new or has changed."""
+        self.download(f"{WORKSPACE}/job.log", self.run_dir / "job.log")
+        listing = self.run(f"cd {WORKSPACE}/results && find . -type f -exec sha256sum {{}} +")
+        for line in listing.splitlines():
+            digest, _, name = line.partition("  ")
+            relative = PurePosixPath(name)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError(f"unexpected file name on the machine: {name!r}")
+            target = self.run_dir / "results" / relative
+            if target.is_file() and _sha256(target) == digest:
+                continue
+            self.download(f"{WORKSPACE}/results/{relative}", target)
+            logger.info("copied %s", relative)
+
+    def verify_results(self) -> None:
+        """Check that every result file arrived intact.
+
+        Raises:
+            RuntimeError: If a file is missing or differs.
+        """
+        listing = self.run(f"cd {WORKSPACE}/results && find . -type f -exec sha256sum {{}} +")
+        for line in listing.splitlines():
+            digest, _, name = line.partition("  ")
+            target = self.run_dir / "results" / PurePosixPath(name)
+            if not target.is_file() or _sha256(target) != digest:
+                raise RuntimeError(f"{name} did not arrive intact")
+
+
+def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list[Offer]:
+    """Search for machines that fit the job and the limits.
+
+    Args:
+        client: Vast.ai client.
+        gpu: Name of the GPU, such as RTX_4090.
+        disk: Disk space in GB.
+        limits: What the rental may cost.
+
+    Returns:
+        The offers, cheapest first.
+    """
+    query = (
+        f"gpu_name={gpu} num_gpus=1 cpu_arch=amd64 cuda_vers>=13.0 reliability>0.98 "
+        f"cpu_cores_effective>=12 cpu_ram>=32 inet_down>=300 direct_port_count>=1 "
+        f"disk_space>={disk} duration>={limits.max_hours / 24 + 0.1:.2f} "
+        f"dph_total<={limits.max_price}"
+    )
+    offers = [
+        Offer(
+            id=row["id"],
+            gpu=row["gpu_name"],
+            cores=row["cpu_cores_effective"],
+            country=row.get("geolocation") or "unknown",
+            hourly=row["dph_total"],
+            download_price=row["inet_down_cost"],
+        )
+        for row in client.search_offers(query=query, order="dph_total", storage=float(disk))
+    ]
+    affordable = [offer for offer in offers if offer.cost(limits.max_hours) <= limits.max_cost]
+    return sorted(affordable, key=lambda offer: offer.cost(limits.max_hours))
+
+
+def rent(
+    client: VastClient,
+    offer: Offer,
+    script: str,
+    public_key: str,
+    disk: int,
+    name: str,
+    hours: float,
+) -> Rental:
+    """Rent a machine and start the job on it.
+
+    Args:
+        client: Vast.ai client.
+        offer: Machine to rent.
+        script: Startup script.
+        public_key: SSH key that may sign in.
+        disk: Disk space in GB.
+        name: Name of the run.
+        hours: Hours after which the machine is destroyed.
+
+    Returns:
+        The rental.
+    """
+    created = client.create_instance(
+        offer.id,
+        image=IMAGE,
+        disk=disk,
+        label=f"jepalib-{name}",
+        onstart_cmd=script,
+        ssh=True,
+        direct=True,
+        cancel_unavail=True,
+    )
+    rental = Rental(
+        instance_id=int(created["new_contract"]),
+        ends_at=time.time() + hours * 3600,
+        hourly=offer.hourly,
+    )
+    try:
+        client.attach_ssh(rental.instance_id, public_key)
+    except BaseException:
+        destroy(client, rental.instance_id)
+        raise
+    return rental
+
+
+def destroy(client: VastClient, instance_id: int, attempts: int = 10, wait: float = 15.0) -> None:
+    """Destroy a machine and check that it is gone.
+
+    Args:
+        client: Vast.ai client.
+        instance_id: Machine to destroy.
+        attempts: Number of tries.
+        wait: Seconds between tries.
+
+    Raises:
+        RuntimeError: If the machine still exists after the last try.
+    """
+    for _ in range(attempts):
+        try:
+            client.destroy_instance(instance_id)
+        except Exception as error:
+            logger.warning("could not destroy machine %d yet: %s", instance_id, error)
+        try:
+            if all(row["id"] != instance_id for row in client.show_instances()):
+                logger.info("machine %d is destroyed", instance_id)
+                return
+        except Exception as error:
+            logger.warning("could not list the machines: %s", error)
+        time.sleep(wait)
+    raise RuntimeError(
+        f"machine {instance_id} may still be running, destroy it on "
+        "https://cloud.vast.ai/instances/"
+    )
+
+
+def connect(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float) -> Machine:
+    """Wait until a machine runs and accepts SSH connections.
+
+    Args:
+        client: Vast.ai client.
+        rental: Machine to connect to.
+        key: Private key.
+        run_dir: Folder of the run.
+        wait: Seconds between tries.
+
+    Returns:
+        The connected machine.
+
+    Raises:
+        RuntimeError: If the machine fails to start.
+        TimeoutError: If it takes too long.
+    """
+    give_up_at = min(time.time() + START_TIMEOUT, rental.ends_at)
+    status = None
+    while time.time() < give_up_at:
+        row = client.show_instance(rental.instance_id)
+        if row is None:
+            raise RuntimeError(f"machine {rental.instance_id} no longer exists")
+        if row.get("actual_status") != status:
+            status = row.get("actual_status")
+            logger.info("machine %d is %s", rental.instance_id, status or "being set up")
+        if status in FAILED_STATES:
+            raise RuntimeError(f"the machine is {status}: {row.get('status_msg')}")
+        if status == "running":
+            machine = Machine(row["ssh_host"], int(row["ssh_port"]), key, run_dir)
+            try:
+                machine.run(f"test -f {WORKSPACE}/started")
+            except subprocess.SubprocessError as error:
+                logger.debug("not reachable yet: %s", error)
+            else:
+                return machine
+        time.sleep(wait)
+    raise TimeoutError(f"machine {rental.instance_id} did not start in time")
+
+
+def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float = 30.0) -> int:
+    """Copy results while the job runs, then destroy the machine.
+
+    An interruption with Ctrl+C leaves the machine running, so that watch can be called again.
+
+    Args:
+        client: Vast.ai client.
+        rental: Machine to watch.
+        key: Private key.
+        run_dir: Folder that receives the results.
+        wait: Seconds between checks.
+
+    Returns:
+        The exit code of the job.
+
+    Raises:
+        TimeoutError: If the job runs out of time.
+    """
+    try:
+        machine = connect(client, rental, key, run_dir, wait)
+        logger.info("the job is running")
+        while time.time() < rental.ends_at:
+            try:
+                code = machine.exit_code()
+                machine.sync_results()
+                if code is not None:
+                    machine.verify_results()
+                    logger.info("the job ended with exit code %d", code)
+                    break
+            except (subprocess.SubprocessError, RuntimeError) as error:
+                logger.warning("lost contact, trying again: %s", error)
+            time.sleep(wait)
+        else:
+            raise TimeoutError("the job ran out of time")
+    except Exception:
+        destroy(client, rental.instance_id)
+        raise
+    destroy(client, rental.instance_id)
+    return code
+
+
+def ensure_key(path: Path) -> str:
+    """Create an SSH key for rented machines, unless it exists.
+
+    Args:
+        path: Path of the private key.
+
+    Returns:
+        The public key.
+    """
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "jepalib-vast", "-f", str(path)],
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
+    return path.with_name(f"{path.name}.pub").read_text(encoding="utf-8").strip()
+
+
+def startup_script(commit: str, command: Sequence[str], hours: float) -> str:
+    """Build the script that a machine runs when it starts.
+
+    Args:
+        commit: Commit to check out, which must be on GitHub.
+        command: Script of the repository and its arguments.
+        hours: Hours after which the machine destroys itself.
+
+    Returns:
+        The script.
+    """
+    return ONSTART.format(
+        workspace=WORKSPACE,
+        repository=REPOSITORY,
+        commit=shlex.quote(commit),
+        command=shlex.join(command),
+        seconds=round(hours * 3600),
+    )
+
+
+def _sha256(path: Path) -> str:
+    """Hash a file.
+
+    Args:
+        path: File to hash.
+
+    Returns:
+        The digest in hexadecimal.
+    """
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _parse_args(argv: Sequence[str] | None) -> Namespace:
+    """Parse the command line.
+
+    Args:
+        argv: Arguments, or None to read them from the process.
+
+    Returns:
+        The parsed flags.
+    """
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=Path("vast_runs"), help="Folder of all runs")
+    parser.add_argument("--key", type=Path, default=Path.home() / ".ssh" / "jepalib_vast")
+    commands = parser.add_subparsers(dest="action", required=True)
+
+    search = ArgumentParser(add_help=False)
+    search.add_argument("--gpu", default="RTX_4090", help="GPU name, with underscores")
+    search.add_argument("--disk", type=int, default=40, help="Disk space in GB")
+    search.add_argument("--max_price", type=float, default=0.7, help="Dollars per hour")
+    search.add_argument("--max_hours", type=float, default=1.0, help="Hours until destruction")
+    search.add_argument("--max_cost", type=float, default=2.0, help="Dollars for the whole run")
+    commands.add_parser("offers", parents=[search], help="List machines that fit")
+
+    run = commands.add_parser("run", parents=[search], help="Rent a machine and run a script")
+    run.add_argument("--name", required=True, help="Name of the run and of its folder")
+    run.add_argument("--commit", help="Commit to run, the current one by default")
+    run.add_argument("command", nargs="+", help="Script and its arguments, after --")
+
+    for name, text in (("watch", "Pick up a run again"), ("destroy", "End a run now")):
+        commands.add_parser(name, help=text).add_argument("name")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command line.
+
+    Args:
+        argv: Arguments, or None to read them from the process.
+
+    Returns:
+        The exit code.
+    """
+    args = _parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s")
+    client: VastClient = import_module("vastai").VastAI()
+
+    if args.action in ("watch", "destroy"):
+        run_dir = args.output / args.name
+        rental = Rental(**json.loads((run_dir / RECORD_NAME).read_text(encoding="utf-8")))
+        if args.action == "destroy":
+            destroy(client, rental.instance_id)
+            return 0
+        return watch(client, rental, args.key, run_dir)
+
+    limits = Limits(max_price=args.max_price, max_hours=args.max_hours, max_cost=args.max_cost)
+    offers = find_offers(client, args.gpu, args.disk, limits)
+    for offer in offers[:10]:
+        logger.info(
+            "offer %d: %s, %.0f cores, %s, $%.3f/h, at most $%.2f",
+            offer.id,
+            offer.gpu,
+            offer.cores,
+            offer.country,
+            offer.hourly,
+            offer.cost(limits.max_hours),
+        )
+    if not offers:
+        logger.error("no machine fits the limits")
+        return 1
+    if args.action == "offers":
+        return 0
+
+    credit = float(client.show_user()["credit"])
+    logger.info("credit: $%.2f", credit)
+    if credit < offers[0].cost(limits.max_hours):
+        logger.error("not enough credit for the full time")
+        return 1
+
+    commit = args.commit or subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).parent
+    )
+    run_dir = args.output / args.name
+    run_dir.mkdir(parents=True)
+    public_key = ensure_key(args.key)
+    script = startup_script(commit.strip(), args.command, limits.max_hours)
+    rental = rent(client, offers[0], script, public_key, args.disk, args.name, limits.max_hours)
+    (run_dir / RECORD_NAME).write_text(json.dumps(asdict(rental), indent=2), encoding="utf-8")
+    logger.info("rented machine %d", rental.instance_id)
+    return watch(client, rental, args.key, run_dir)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
