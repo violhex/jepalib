@@ -30,6 +30,7 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
         "start_weight_decay": 0.05,
         "final_weight_decay": 0.05,
         "decay_bias_and_norm": True,
+        "first_schedule_step": 0,
     }
 
     @override

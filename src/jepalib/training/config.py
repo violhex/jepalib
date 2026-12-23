@@ -52,6 +52,13 @@ class TrainingConfig:
         default=1.0,
         metadata={"help": "Length of the LR, weight decay, and EMA schedules, relative to the run"},
     )
+    first_schedule_step: int = field(
+        default=1,
+        metadata={
+            "help": "Position of the first step on the LR and weight decay schedules: 1 as in "
+            "Meta's code, which moves the schedules before each step, or 0"
+        },
+    )
 
     save_checkpoint_interval: int = field(
         default=10, metadata={"help": "Epochs between checkpoints"}
@@ -79,6 +86,8 @@ class TrainingConfig:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
         if self.warmup_epochs < 0:
             raise ValueError(f"warmup_epochs must not be negative, got {self.warmup_epochs}")
+        if self.first_schedule_step not in (0, 1):
+            raise ValueError(f"first_schedule_step must be 0 or 1, got {self.first_schedule_step}")
         if self.max_grad_norm is not None and self.max_grad_norm <= 0:
             raise ValueError(f"max_grad_norm must be positive, got {self.max_grad_norm}")
         if self.schedule_scale < 1.0:

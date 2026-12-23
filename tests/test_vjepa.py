@@ -18,6 +18,7 @@ from jepalib.variants.vjepa import (
     MaskConfig,
     TubeMaskSampler,
     VJEPABatch,
+    VJEPACollator,
     VJEPAConfig,
 )
 
@@ -280,3 +281,22 @@ def test_video_training_can_resume_and_be_evaluated(
     assert loaded.config == tiny_vjepa_config
     knn = KNNConfig(k=1, eval_batch_size=4)
     assert evaluate_knn(loaded, recipe, tiny_vjepa_config, video_root, knn).top1 == 1.0
+
+
+def test_both_kinds_of_masks_share_the_shape_of_a_step() -> None:
+    sampler = TubeMaskSampler(14, 1, LONG_RANGE)
+    shapes = {sampler.sample_block_size(torch.Generator().manual_seed(step)) for step in range(50)}
+    assert len(shapes) > 3
+    collate = VJEPACollator(sampler, sampler)
+    collate.start_epoch(first_step=7, batches_per_step=1)
+    expected = sampler.sample_block_size(torch.Generator().manual_seed(7))
+    drawn: list[tuple[int, int]] = []
+    sample_block_size = sampler.sample_block_size
+
+    def watch(generator: torch.Generator | None = None) -> tuple[int, int]:
+        drawn.append(sample_block_size(generator))
+        return drawn[-1]
+
+    sampler.sample_block_size = watch
+    collate([(torch.zeros(1), 0)])
+    assert drawn == [expected, expected]

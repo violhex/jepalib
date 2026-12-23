@@ -1,9 +1,6 @@
 """Pre-norm Transformer blocks."""
 
-import math
-from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import cast
 
 import torch
 import torch.nn.functional as F
@@ -261,15 +258,3 @@ def init_weights(module: nn.Module) -> None:
     elif isinstance(module, nn.LayerNorm):
         nn.init.zeros_(module.bias)
         nn.init.ones_(module.weight)
-
-
-def rescale_residuals(blocks: Iterable[nn.Module]) -> None:
-    """Rescale residual projections by 1 / sqrt(2 * layer) to limit representation growth.
-
-    Args:
-        blocks: Transformer blocks to rescale in place.
-    """
-    for layer, module in enumerate(blocks, start=1):
-        block = cast(TransformerBlock, module)
-        block.attn.proj.weight.data.div_(math.sqrt(2.0 * layer))
-        block.mlp.fc2.weight.data.div_(math.sqrt(2.0 * layer))

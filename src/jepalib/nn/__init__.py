@@ -13,7 +13,6 @@ from jepalib.nn.transformer import (
     TransformerConfig,
     build_blocks,
     init_weights,
-    rescale_residuals,
 )
 from jepalib.nn.video_transformer import VideoTransformer
 from jepalib.nn.vision_transformer import VisionTransformer
@@ -35,7 +34,6 @@ __all__ = [
     "gather_tokens",
     "init_weights",
     "normalize_targets",
-    "rescale_residuals",
     "sincos_1d",
     "sincos_2d",
     "sincos_3d",

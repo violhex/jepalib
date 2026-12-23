@@ -15,7 +15,7 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from jepalib.base import JEPAModel, Recipe
+from jepalib.base import JEPAModel, Recipe, StepCollate
 from jepalib.training.checkpoints import checkpoint_epoch, checkpoint_name, save_run_config
 from jepalib.training.config import TrainingConfig
 from jepalib.training.schedules import learning_rate_at, weight_decay_at
@@ -79,6 +79,7 @@ class Trainer[ConfigT]:
             set_seed(config.seed, device_specific=True)
 
         model = recipe.build_model(model_config)
+        self.collate = recipe.build_collate(model_config)
         loader: DataLoader[Any] = DataLoader(
             recipe.build_dataset(model_config, config.path_to_data),
             batch_size=config.per_gpu_batch_size // config.gradient_accumulation_steps,
@@ -86,7 +87,7 @@ class Trainer[ConfigT]:
             num_workers=config.num_workers,
             pin_memory=torch.cuda.is_available(),
             drop_last=True,
-            collate_fn=recipe.build_collate(model_config),
+            collate_fn=self.collate,
         )
         self.trainable_params = model.trainable_parameters()
         optimizer = torch.optim.AdamW(
@@ -231,6 +232,8 @@ class Trainer[ConfigT]:
                 still those from before that step.
         """
         self.wrapped_model.train()
+        if isinstance(self.collate, StepCollate):
+            self.collate.start_epoch(self.step, self.config.gradient_accumulation_steps)
         losses: list[float] = []
         step_loss: Tensor | float = 0.0
         step_batches: list[Any] = []
@@ -416,8 +419,9 @@ class Trainer[ConfigT]:
         Returns:
             The learning rate and weight decay.
         """
+        position = self.step + self.config.first_schedule_step
         learning_rate = learning_rate_at(
-            self.step,
+            position,
             warmup_steps=self.warmup_steps,
             total_steps=self.schedule_steps,
             start_lr=self.config.start_lr,
@@ -425,7 +429,7 @@ class Trainer[ConfigT]:
             final_lr=self.config.final_lr,
         )
         weight_decay = weight_decay_at(
-            self.step,
+            position,
             total_steps=self.schedule_steps,
             start=self.config.start_weight_decay,
             final=self.config.final_weight_decay,

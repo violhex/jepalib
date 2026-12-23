@@ -127,3 +127,15 @@ def test_create_passes_config_fields() -> None:
 def test_invalid_config_raises() -> None:
     with pytest.raises(ValueError, match="divisible"):
         IJEPAConfig(image_size=100)
+
+
+def test_starting_weights_have_the_same_spread_in_every_layer() -> None:
+    model = IJEPA()
+    matrices = {
+        name: weight.std().item()
+        for name, weight in model.named_parameters()
+        if weight.requires_grad and weight.ndim > 1 and weight.numel() > 10_000
+    }
+    assert len(matrices) > 70
+    for name, spread in matrices.items():
+        assert spread == pytest.approx(0.02, rel=0.03), name

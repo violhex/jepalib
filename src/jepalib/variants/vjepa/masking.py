@@ -7,6 +7,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from jepalib.base import StepCollate
 from jepalib.variants.vjepa.config import MaskConfig
 
 MAX_ATTEMPTS = 1000
@@ -56,7 +57,7 @@ class TubeMaskSampler:
         self.num_steps = num_steps
         self.config = config
 
-    def sample(self, batch_size: int) -> TubeMasks:
+    def sample(self, batch_size: int, size_generator: torch.Generator | None = None) -> TubeMasks:
         """Sample one mask per clip.
 
         All rectangles in the batch have the same size and differ in position. The clips are cut to
@@ -65,11 +66,13 @@ class TubeMaskSampler:
 
         Args:
             batch_size: Number of clips to sample masks for, at least one.
+            size_generator: Source of the rectangle size, or None for the global one. The positions
+                always come from the global one.
 
         Returns:
             The token indices, in ascending order.
         """
-        block_size = self.sample_block_size()
+        block_size = self.sample_block_size(size_generator)
         masks = [self.sample_frame_mask(block_size).flatten() for _ in range(batch_size)]
         return TubeMasks(
             visible_ids=self._to_token_ids([~mask for mask in masks]),
@@ -107,14 +110,20 @@ class TubeMaskSampler:
             f"visible; use more patches, or fewer or smaller blocks"
         )
 
-    def sample_block_size(self) -> tuple[int, int]:
+    def sample_block_size(self, generator: torch.Generator | None = None) -> tuple[int, int]:
         """Sample the height and width shared by the rectangles of a batch.
+
+        Meta's code first draws a duration and an area, which are fixed in its settings. Those two
+        numbers are drawn and dropped here, so that the same seed gives the same shape.
+
+        Args:
+            generator: Source of the random shape, or None for the global one.
 
         Returns:
             The height and width in patches.
         """
         low, high = self.config.aspect_ratio
-        ratio = low + (high - low) * torch.rand(1).item()
+        ratio = low + (high - low) * torch.rand(3, generator=generator)[2].item()
         area = int(self.config.scale * self.grid_size**2)
 
         height = min(max(round(math.sqrt(area * ratio)), 1), self.grid_size)
@@ -139,7 +148,7 @@ class TubeMaskSampler:
         )
 
 
-class VJEPACollator:
+class VJEPACollator(StepCollate):
     """Collate function that adds both kinds of masks to a batch of clips."""
 
     def __init__(self, short_range: TubeMaskSampler, long_range: TubeMaskSampler) -> None:
@@ -149,6 +158,7 @@ class VJEPACollator:
             short_range: Sampler of the masks made of many small rectangles.
             long_range: Sampler of the masks made of a few large rectangles.
         """
+        super().__init__()
         self.short_range = short_range
         self.long_range = long_range
 
@@ -158,11 +168,15 @@ class VJEPACollator:
         Args:
             samples: Pairs of clip and class label. The labels are ignored.
 
+        During training, both kinds of masks get the same aspect ratio, as in Meta's code.
+
         Returns:
             The clips with their masks.
         """
+        state = self.step_generator()
+        repeated = None if state is None else state.clone_state()
         return VJEPABatch(
             clips=torch.stack([clip for clip, _ in samples]),
-            short_range=self.short_range.sample(len(samples)),
-            long_range=self.long_range.sample(len(samples)),
+            short_range=self.short_range.sample(len(samples), state),
+            long_range=self.long_range.sample(len(samples), repeated),
         )

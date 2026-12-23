@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -6,9 +7,11 @@ import pytest
 import torch
 from accelerate import Accelerator, DistributedType
 from accelerate.state import AcceleratorState, GradientState
+from torch.utils.data import DataLoader
 
 import jepalib
 import jepalib.training.trainer as trainer_module
+from jepalib.base import StepCollate
 from jepalib.evaluation import KNNConfig, evaluate_knn, score_knn
 from jepalib.training import (
     EpochResult,
@@ -20,7 +23,7 @@ from jepalib.training import (
 )
 from jepalib.training.checkpoints import CONFIG_NAME, save_run_config
 from jepalib.tuning.sweep import run_trial
-from jepalib.variants.ijepa import IJEPA, IJEPAConfig
+from jepalib.variants.ijepa import IJEPA, IJEPAConfig, IJEPAMaskSampler, PatchMasks
 from jepalib.variants.lejepa import LeJEPAConfig
 
 
@@ -85,12 +88,90 @@ def test_schedule_scale_stretches_the_schedules(
 
     group = trainer.optimizer.param_groups[0]
     expected = learning_rate_at(
-        3, warmup_steps=0, total_steps=5, start_lr=1e-4, peak_lr=1e-3, final_lr=1e-6
+        4, warmup_steps=0, total_steps=5, start_lr=1e-4, peak_lr=1e-3, final_lr=1e-6
     )
     assert group["lr"] == pytest.approx(expected)
     assert group["weight_decay"] == pytest.approx(
-        weight_decay_at(3, total_steps=5, start=0.04, final=0.4)
+        weight_decay_at(4, total_steps=5, start=0.04, final=0.4)
     )
+
+
+@pytest.mark.parametrize("position", [0, 1])
+def test_first_step_starts_at_the_chosen_schedule_position(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, position: int
+) -> None:
+    config = replace(training_config, warmup_epochs=1, first_schedule_step=position)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
+    metrics = trainer._optimizer_step()
+    assert trainer.warmup_steps == 2
+    assert metrics["learning_rate"] == pytest.approx(1e-4 + 9e-4 * position / 2)
+    assert metrics["weight_decay"] == pytest.approx(
+        weight_decay_at(position, total_steps=4, start=0.04, final=0.4)
+    )
+
+
+def test_variants_follow_the_schedule_position_of_their_authors() -> None:
+    assert "first_schedule_step" not in jepalib.get_recipe("ijepa").training_defaults
+    assert "first_schedule_step" not in jepalib.get_recipe("vjepa").training_defaults
+    assert jepalib.get_recipe("lejepa").training_defaults["first_schedule_step"] == 0
+
+
+class Sizes(StepCollate):
+    """Collate function that returns the number it draws for a step."""
+
+    def __call__(self, samples: Sequence[int]) -> tuple[list[int], int]:
+        generator = self.step_generator()
+        assert generator is not None
+        return list(samples), generator.initial_seed()
+
+
+@pytest.mark.parametrize("num_workers", [0, 2, 3])
+def test_batches_of_a_step_share_their_choices(num_workers: int) -> None:
+    collate = Sizes()
+    loader: DataLoader[Any] = DataLoader(
+        cast(Any, range(14)), batch_size=2, num_workers=num_workers, collate_fn=collate
+    )
+    for first_step in (0, 3):
+        collate.start_epoch(first_step, batches_per_step=3)
+        steps = [step for _, step in loader]
+        assert steps == [first_step + step for step in (0, 0, 0, 1, 1, 1, 2)]
+
+
+def test_trainer_gives_all_batches_of_a_step_the_same_mask_size(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seeds: list[int] = []
+    sizes: list[tuple[int, int]] = []
+    sample, sample_size = IJEPAMaskSampler.sample, IJEPAMaskSampler._sample_block_size
+
+    def watch(
+        self: IJEPAMaskSampler, batch_size: int, size_generator: torch.Generator | None = None
+    ) -> PatchMasks:
+        assert size_generator is not None
+        seeds.append(size_generator.initial_seed())
+        torch.manual_seed(len(seeds))
+        return sample(self, batch_size, size_generator)
+
+    def watch_size(self: IJEPAMaskSampler, *args: Any) -> tuple[int, int]:
+        sizes.append(sample_size(self, *args))
+        return sizes[-1]
+
+    monkeypatch.setattr(IJEPAMaskSampler, "sample", watch)
+    monkeypatch.setattr(IJEPAMaskSampler, "_sample_block_size", watch_size)
+    config = replace(training_config, gradient_accumulation_steps=2, num_workers=0)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
+    trainer.fit()
+    batches = len(trainer.loader)
+    expected = [
+        epoch * trainer.steps_per_epoch + batch // 2
+        for epoch in range(config.epochs)
+        for batch in range(batches)
+    ]
+    assert batches > 1
+    assert seeds == expected
+    pairs = list(zip(sizes[::2], sizes[1::2], strict=True))
+    assert len(set(pairs)) > 1
+    assert all(len({pairs[i] for i, s in enumerate(seeds) if s == seed}) == 1 for seed in seeds)
 
 
 def test_weight_decay_skips_biases_and_norms(

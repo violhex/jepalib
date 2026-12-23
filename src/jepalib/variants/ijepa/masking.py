@@ -7,6 +7,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from jepalib.base import StepCollate
 from jepalib.variants.ijepa.config import MaskConfig
 
 
@@ -53,17 +54,19 @@ class IJEPAMaskSampler:
         self,
         scale: tuple[float, float],
         aspect_ratio: tuple[float, float],
+        generator: torch.Generator | None,
     ) -> tuple[int, int]:
         """Sample the height and width of one block.
 
         Args:
             scale: Range of the image fraction covered by the block.
             aspect_ratio: Range of block aspect ratios (height / width).
+            generator: Source of the random size, or None for the global one.
 
         Returns:
             The block height and width in patches.
         """
-        rand = torch.rand(1).item()
+        rand = torch.rand(1, generator=generator).item()
 
         min_scale, max_scale = scale
         area = int(self.grid_size**2 * (min_scale + rand * (max_scale - min_scale)))
@@ -125,17 +128,23 @@ class IJEPAMaskSampler:
         complement[block] = 0
         return patch_ids, complement
 
-    def sample(self, batch_size: int) -> PatchMasks:
+    def sample(self, batch_size: int, size_generator: torch.Generator | None = None) -> PatchMasks:
         """Sample context and target patch indices.
 
         Args:
             batch_size: Number of images to sample masks for, at least one.
+            size_generator: Source of the block sizes, or None for the global one. The positions
+                always come from the global one.
 
         Returns:
             The patch indices, with every block cut to the smallest patch count in the batch.
         """
-        target_size = self._sample_block_size(self.config.target_scale, self.config.aspect_ratio)
-        context_size = self._sample_block_size(self.config.context_scale, (1.0, 1.0))
+        target_size = self._sample_block_size(
+            self.config.target_scale, self.config.aspect_ratio, size_generator
+        )
+        context_size = self._sample_block_size(
+            self.config.context_scale, (1.0, 1.0), size_generator
+        )
 
         contexts: list[Tensor] = []
         targets: list[Tensor] = []
@@ -158,7 +167,7 @@ class IJEPAMaskSampler:
         )
 
 
-class IJEPACollator:
+class IJEPACollator(StepCollate):
     """Collate function that adds sampled masks to a batch of images."""
 
     def __init__(self, mask_sampler: IJEPAMaskSampler) -> None:
@@ -167,6 +176,7 @@ class IJEPACollator:
         Args:
             mask_sampler: Sampler of the context and target patch indices.
         """
+        super().__init__()
         self.mask_sampler = mask_sampler
 
     def __call__(self, samples: Sequence[tuple[Tensor, int]]) -> IJEPABatch:
@@ -179,7 +189,7 @@ class IJEPACollator:
             The images with their context and target patch indices.
         """
         images = torch.stack([image for image, _ in samples])
-        masks = self.mask_sampler.sample(len(samples))
+        masks = self.mask_sampler.sample(len(samples), self.step_generator())
         return IJEPABatch(images, masks.context_ids, masks.target_ids)
 
 
