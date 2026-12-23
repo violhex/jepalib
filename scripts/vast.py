@@ -344,6 +344,8 @@ class Machine:
             "StrictHostKeyChecking=accept-new",
             "-o",
             "UserKnownHostsFile=known_hosts",
+            "-o",
+            "HashKnownHosts=no",
         ]
 
     def run(self, command: str, text: str = "") -> str:
