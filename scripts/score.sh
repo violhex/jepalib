@@ -12,6 +12,7 @@ mkdir -p data "$results"
 if [[ ! -d $data ]]; then
     curl -fsSL --retry 5 https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz | tar -xz -C data
 fi
+uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/dataset.json"
 
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
