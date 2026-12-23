@@ -80,6 +80,7 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
         with tarfile.open(tmp_path / "imagenette.tgz", "w:gz") as archive:
             directory = tarfile.TarInfo("imagenette2-320")
             directory.type = tarfile.DIRTYPE
+            directory.mode = 0o755
             archive.addfile(directory)
 
     monkeypatch.setenv("UPLOAD_DIR", "uploaded models")
@@ -107,6 +108,7 @@ def test_interrupted_download_is_not_used(tmp_path: Path, commands: Path) -> Non
     with tarfile.open(broken, "w:gz") as archive:
         directory = tarfile.TarInfo("imagenette2-320")
         directory.type = tarfile.DIRTYPE
+        directory.mode = 0o755
         archive.addfile(directory)
         archive.add(__file__, "imagenette2-320/image")
     complete = broken.read_bytes()
