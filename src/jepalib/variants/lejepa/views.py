@@ -7,6 +7,7 @@ import torch
 from PIL import Image
 from torch import Tensor
 from torchvision import transforms
+from torchvision.transforms import v2
 
 from jepalib.base import ImageTransform
 from jepalib.data import IMAGENET_MEAN, IMAGENET_STD, GaussianBlur
@@ -48,8 +49,8 @@ class MultiCrop:
             config: Number and shape of the crops, or None for the defaults.
         """
         self.config = config if config is not None else ViewConfig()
-        self.large = crop_transform(image_size, self.config.large_scale)
-        self.small = crop_transform(self.config.small_size, self.config.small_scale)
+        self.large = crop_transform(image_size, self.config.large_scale, self.config)
+        self.small = crop_transform(self.config.small_size, self.config.small_scale, self.config)
 
     def __call__(self, image: Image.Image) -> ImageViews:
         """Take the crops.
@@ -66,25 +67,32 @@ class MultiCrop:
         )
 
 
-def crop_transform(size: int, scale: tuple[float, float]) -> ImageTransform:
+def crop_transform(size: int, scale: tuple[float, float], config: ViewConfig) -> ImageTransform:
     """Build the random crop and augmentations of one view.
 
     Args:
         size: Height and width of the crop in pixels.
         scale: Range of the image fraction covered by the crop.
+        config: Strength of the color jitter, size of the blur kernel, and share of solarized crops.
 
     Returns:
         The transform.
     """
-    jitter = transforms.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.2, hue=0.1)
+    brightness, contrast, saturation, hue = config.color_jitter
+    jitter = transforms.ColorJitter(brightness, contrast, saturation, hue)
+    blur = (
+        GaussianBlur()
+        if config.blur_kernel_size is None
+        else transforms.RandomApply([v2.GaussianBlur(config.blur_kernel_size, (0.1, 2.0))], p=0.5)
+    )
     return transforms.Compose(
         [
             transforms.RandomResizedCrop(size, scale),
             transforms.RandomHorizontalFlip(),
             transforms.RandomApply([jitter], p=0.8),
             transforms.RandomGrayscale(p=0.2),
-            GaussianBlur(),
-            transforms.RandomSolarize(threshold=128, p=0.2),
+            blur,
+            transforms.RandomSolarize(threshold=128, p=config.solarize_probability),
             transforms.ToTensor(),
             transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
         ]

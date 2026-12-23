@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
+from torch import Tensor, nn
 
 import jepalib
 from jepalib.cli import build_parser, config_from_args
@@ -115,3 +117,20 @@ def test_log_lines_look_like_spdlog() -> None:
 def test_import_leaves_logging_alone() -> None:
     code = "import logging, jepalib; assert not logging.getLogger().handlers"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_documented_methods_are_enough_for_a_model() -> None:
+    class Custom(jepalib.JEPAModel):
+        def forward(self, batch: Tensor) -> Tensor:
+            return batch.mean()
+
+        def encode(self, images: Tensor, num_layers: int = 1) -> Tensor:
+            return images.flatten(2).mT
+
+        def trainable_parameters(self) -> list[nn.Parameter]:
+            return []
+
+    model = Custom()
+    images = torch.zeros(2, 3, 4, 4)
+    assert model.max_feature_layers is None
+    assert model.summarize_tokens(model.encode_tokens(images)).shape == (2, 16, 3)

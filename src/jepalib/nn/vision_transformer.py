@@ -1,5 +1,8 @@
-"""Vision Transformer encoder."""
+"""Vision Transformer encoders."""
 
+from typing import override
+
+import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
@@ -78,3 +81,56 @@ class VisionTransformer(nn.Module):
         grid = self.pos_embed.unflatten(1, (self.grid_size, self.grid_size)).permute(0, 3, 1, 2)
         resized = F.interpolate(grid, size=(height, width), mode="bicubic", align_corners=False)
         return resized.flatten(2).transpose(1, 2)
+
+
+class ClassTokenTransformer(VisionTransformer):
+    """Vision Transformer with a class token, learned positions, and the initial weights of timm."""
+
+    def __init__(
+        self, config: TransformerConfig, *, grid_size: int, patch_size: int, in_channels: int
+    ) -> None:
+        """Initialize the encoder and its class token.
+
+        Args:
+            config: Size of the Transformer.
+            grid_size: Number of patches along each side of a full-size image.
+            patch_size: Height and width of each square patch in pixels.
+            in_channels: Number of input image channels.
+        """
+        super().__init__(
+            config, grid_size=grid_size, patch_size=patch_size, in_channels=in_channels
+        )
+        self.class_token = nn.Parameter(torch.empty(1, 1, config.embed_dim))
+        self.class_position = nn.Parameter(torch.empty(1, 1, config.embed_dim))
+        self.pos_embed.requires_grad_(True)
+
+        self.blocks.apply(init_weights)
+        self.patch_embed.proj.reset_parameters()
+        nn.init.normal_(self.class_token, std=1e-6)
+        for positions in (self.class_position, self.pos_embed):
+            nn.init.trunc_normal_(positions, std=0.02)
+
+    @override
+    def forward(
+        self, images: Tensor, patch_ids: Tensor | None = None, num_layers: int = 1
+    ) -> Tensor:
+        """Encode image patches together with the class token.
+
+        Args:
+            images: Images with shape (B, C, H, W), of any size that patch_size divides.
+            patch_ids: Indices of the patches the encoder may see with shape (B, K), or None to use
+                every patch.
+            num_layers: Number of blocks at the end whose normalized outputs are concatenated.
+
+        Returns:
+            The class token followed by the patch tokens, normalized, with shape
+            (B, 1 + K, num_layers * D).
+        """
+        height, width = (side // self.patch_size for side in images.shape[-2:])
+        patches = self.patch_embed(images) + self._positions(height, width)
+        if patch_ids is not None:
+            patches = gather_tokens(patches, patch_ids)
+
+        class_token = (self.class_token + self.class_position).expand(len(images), -1, -1)
+        tokens = torch.cat([class_token, patches], dim=1)
+        return run_blocks(self.blocks, self.norm, tokens, num_layers)

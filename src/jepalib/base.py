@@ -5,6 +5,7 @@ from argparse import ArgumentParser, Namespace
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from PIL import Image
@@ -13,6 +14,9 @@ from torch.utils.data import Dataset
 
 type ImageTransform = Callable[[Image.Image], Tensor]
 type SearchSpace = Mapping[str, Mapping[str, SearchRange]]
+
+ADDED_LATER: Mapping[str, bool] = MappingProxyType({"added_later": True})
+"""Metadata of a configuration field that did not exist when older benchmark runs started."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -82,6 +86,35 @@ class JEPAModel(nn.Module, ABC):
         Returns:
             Token representations with shape (B, N, num_layers * D).
         """
+
+    def encode_tokens(self, images: Tensor, num_layers: int = 1) -> Tensor:
+        """Encode complete images into every token that the encoder puts out.
+
+        Args:
+            images: Images or clips with the shapes that encode accepts.
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
+
+        Returns:
+            Token representations with shape (B, N, num_layers * D), which include the patches even
+            if encode reduces them to fewer tokens.
+        """
+        return self.encode(images, num_layers)
+
+    def summarize_tokens(self, tokens: Tensor) -> Tensor:
+        """Turn the output of encode_tokens into that of encode.
+
+        Args:
+            tokens: Token representations with shape (B, N, num_layers * D).
+
+        Returns:
+            The same tokens, unless a variant reduces them.
+        """
+        return tokens
+
+    @property
+    def max_feature_layers(self) -> int | None:
+        """Largest num_layers that encode accepts, or None if the model does not say."""
+        return None
 
     @abstractmethod
     def trainable_parameters(self) -> list[nn.Parameter]:

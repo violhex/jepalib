@@ -16,10 +16,11 @@ from jepalib.nn.transformer import (
     rescale_residuals,
 )
 from jepalib.nn.video_transformer import VideoTransformer
-from jepalib.nn.vision_transformer import VisionTransformer
+from jepalib.nn.vision_transformer import ClassTokenTransformer, VisionTransformer
 
 __all__ = [
     "MLP",
+    "ClassTokenTransformer",
     "DropPath",
     "EMATarget",
     "PatchEmbed",

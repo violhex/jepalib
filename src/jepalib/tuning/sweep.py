@@ -17,6 +17,7 @@ import torch
 from jepalib.base import Recipe, SearchRange, SearchSpace
 from jepalib.data import preload_workers
 from jepalib.evaluation import KNNConfig, evaluate_knn
+from jepalib.files import replace_text
 from jepalib.training import EpochResult, TrainingConfig, train
 
 logger = logging.getLogger(__name__)
@@ -297,13 +298,10 @@ def _write_results(
     record = asdict(result) | {"winner": winner, "trials": trials}
     text = json.dumps(record, indent=2, default=str)
     path = run_dir / RESULTS_NAME
-    part = path.with_name(f"{path.name}.part")
     try:
-        part.write_text(text, encoding="utf-8")
-        part.replace(path)
+        replace_text(path, text)
     except OSError:
         logger.error("could not write %s, its content is:\n%s", path, text)
-        part.unlink(missing_ok=True)
         raise
 
 

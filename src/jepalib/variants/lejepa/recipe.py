@@ -105,6 +105,11 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
             action=BooleanOptionalAction,
             help="Recompute activations in the backward pass to save memory",
         )
+        group.add_argument(
+            "--class_token_dim",
+            type=int,
+            help="Read this many image features from a class token, by default average the patches",
+        )
         group.add_argument("--projector_hidden_dim", default=2048, type=int)
         group.add_argument("--projector_output_dim", default=64, type=int)
         group.add_argument("--projector_num_layers", default=3, type=int)
@@ -115,7 +120,26 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
         group.add_argument("--max_large_scale", default=1.0, type=float)
         group.add_argument("--min_small_scale", default=0.05, type=float)
         group.add_argument("--max_small_scale", default=0.3, type=float)
+        group.add_argument(
+            "--color_jitter",
+            default=(0.4, 0.4, 0.2, 0.1),
+            type=float,
+            nargs=4,
+            metavar=("BRIGHTNESS", "CONTRAST", "SATURATION", "HUE"),
+        )
+        group.add_argument(
+            "--blur_kernel_size", type=int, help="Blur kernel in pixels, fits the radius by default"
+        )
+        group.add_argument(
+            "--solarize_probability", default=0.2, type=float, help="Share of solarized crops"
+        )
         group.add_argument("--num_directions", default=1024, type=int, help="SIGReg directions")
+        group.add_argument(
+            "--sigreg_limit", default=5.0, type=float, help="SIGReg integrates from -limit to limit"
+        )
+        group.add_argument(
+            "--sigreg_points", default=17, type=int, help="Integration points of SIGReg"
+        )
         group.add_argument(
             "--sigreg_weight", default=0.05, type=float, help="Share of SIGReg in the loss"
         )
@@ -140,6 +164,7 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
                 drop_path=args.drop_path,
                 checkpoint_activations=args.checkpoint_activations,
             ),
+            class_token_dim=args.class_token_dim,
             projector=ProjectorConfig(
                 hidden_dim=args.projector_hidden_dim,
                 output_dim=args.projector_output_dim,
@@ -151,8 +176,15 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
                 small_size=args.small_crop_size,
                 large_scale=(args.min_large_scale, args.max_large_scale),
                 small_scale=(args.min_small_scale, args.max_small_scale),
+                color_jitter=tuple(args.color_jitter),
+                blur_kernel_size=args.blur_kernel_size,
+                solarize_probability=args.solarize_probability,
             ),
-            sigreg=SIGReg(num_directions=args.num_directions),
+            sigreg=SIGReg(
+                num_directions=args.num_directions,
+                limit=args.sigreg_limit,
+                num_points=args.sigreg_points,
+            ),
             sigreg_weight=args.sigreg_weight,
         )
 
