@@ -66,6 +66,30 @@ def save_run_config(variant: str, model_config: Any, training_config: TrainingCo
     path.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
 
 
+def check_run_folder(variant: str, model_config: Any, run_dir: Path) -> None:
+    """Refuse a new run whose model differs from the checkpoints already in its folder.
+
+    All checkpoints of a folder are read with its one configuration, which the new run replaces.
+
+    Args:
+        variant: Name of the variant.
+        model_config: Configuration of the variant.
+        run_dir: Folder of the new run.
+
+    Raises:
+        FileExistsError: If the folder holds checkpoints of another model.
+    """
+    checkpoint = next(run_dir.glob("checkpoint_*"), None)
+    if checkpoint is None or not (run_dir / CONFIG_NAME).is_file():
+        return
+    recipe, earlier = load_recipe(checkpoint)
+    if (recipe.name, earlier) != (variant, model_config):
+        raise FileExistsError(
+            f"{run_dir} holds checkpoints of a model with other settings, choose another "
+            "experiment_name"
+        )
+
+
 def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path, name: str) -> Path:
     """Write a model that load_model and the evaluate command can read.
 

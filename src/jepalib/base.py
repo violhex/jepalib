@@ -87,17 +87,36 @@ class JEPAModel(nn.Module, ABC):
             Token representations with shape (B, N, num_layers * D).
         """
 
-    def encode_tokens(self, images: Tensor) -> Tensor:
+    def encode_tokens(self, images: Tensor, num_layers: int = 1) -> Tensor:
         """Encode complete images into every token that the encoder puts out.
 
         Args:
-            images: Images with shape (B, C, H, W).
+            images: Images or clips with the shapes that encode accepts.
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
 
         Returns:
-            Token representations with shape (B, N, D), which include the patches even if encode
-            reduces them to fewer tokens.
+            Token representations with shape (B, N, num_layers * D), which include the patches even
+            if encode reduces them to fewer tokens.
         """
-        return self.encode(images)
+        return self.encode(images, num_layers)
+
+    def summarize_tokens(self, tokens: Tensor) -> Tensor:
+        """Turn the output of encode_tokens into that of encode.
+
+        Args:
+            tokens: Token representations with shape (B, N, num_layers * D).
+
+        Returns:
+            The same tokens, unless a variant reduces them.
+        """
+        return tokens
+
+    def check_feature_layers(self, num_layers: int) -> None:
+        """Refuse a number of layers that encode cannot return, before any data is loaded.
+
+        Args:
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
+        """
 
     @abstractmethod
     def trainable_parameters(self) -> list[nn.Parameter]:

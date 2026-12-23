@@ -101,9 +101,11 @@ def collect_features[ConfigT](
         The features of both splits.
 
     Raises:
-        ValueError: If the two splits do not hold the same classes.
+        ValueError: If the two splits do not hold the same classes, or if the model cannot return
+            that many layers.
     """
     config = config if config is not None else FeatureConfig()
+    model.check_feature_layers(config.feature_layers)
     train_set = recipe.build_eval_dataset(model_config, path_to_data, "train")
     val_set = recipe.build_eval_dataset(model_config, path_to_data, config.val_split)
     if train_set.classes != val_set.classes:
@@ -181,8 +183,9 @@ def _encode(
         keep_tokens: Whether to also return every token.
 
     Returns:
-        The mean token of every sample with shape (N, num_layers * D), and the half-precision tokens
-        with shape (N, T, num_layers * D) or None, on the CPU.
+        The mean of the tokens that the model summarizes a sample with, with shape
+        (N, num_layers * D), and all half-precision tokens with shape (N, T, num_layers * D) or
+        None, on the CPU.
     """
     device = next(model.parameters()).device
     was_training = model.training
@@ -191,13 +194,13 @@ def _encode(
     tokens: Tensor | None = None
     start = 0
     for images, _ in loader:
-        encoded = model.encode(images.to(device), num_layers).float()
-        features.append(encoded.mean(1).cpu())
+        encoded = model.encode_tokens(images.to(device), num_layers)
+        features.append(model.summarize_tokens(encoded).float().mean(1).cpu())
         if keep_tokens:
             if tokens is None:
                 num_samples = len(cast(Sized, loader.dataset))
                 tokens = torch.empty(num_samples, *encoded.shape[1:], dtype=torch.float16)
-            tokens[start : start + len(encoded)] = encoded.cpu()
+            tokens[start : start + len(encoded)] = encoded.float().cpu()
             start += len(encoded)
     model.train(was_training)
     return torch.cat(features), tokens

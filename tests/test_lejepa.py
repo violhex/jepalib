@@ -7,6 +7,7 @@ from accelerate.state import AcceleratorState, GradientState
 from PIL import Image
 
 import jepalib
+from jepalib.evaluation.features import FeatureConfig, collect_features
 from jepalib.nn import DropPath, TransformerConfig, build_blocks
 from jepalib.training import TrainingConfig, load_model, save_model
 from jepalib.variants.lejepa import (
@@ -102,6 +103,25 @@ def test_each_step_uses_new_directions(tiny_lejepa_config: LeJEPAConfig) -> None
     assert model.state_dict()["direction_seed"] == 1
 
 
+def test_attentive_probe_reads_the_patches_behind_a_class_token(
+    tiny_lejepa_config: LeJEPAConfig, image_folder: Path
+) -> None:
+    config = replace(tiny_lejepa_config, class_token_dim=20)
+    recipe = jepalib.get_recipe("lejepa")
+    model = LeJEPA(config).eval()
+    kept = collect_features(model, recipe, config, image_folder, keep_tokens=True)
+    plain = collect_features(model, recipe, config, image_folder)
+    torch.testing.assert_close(kept.train_features, plain.train_features)
+    assert kept.train_features.shape[1] == 20
+    assert kept.train_tokens is not None
+    assert kept.train_tokens.shape[1:] == (1 + 64, 16)
+
+    with pytest.raises(ValueError, match="feature_layers=2"):
+        collect_features(
+            model, recipe, config, Path("no data is read"), FeatureConfig(feature_layers=2)
+        )
+
+
 def test_encode_returns_one_token_per_patch(tiny_lejepa_config: LeJEPAConfig) -> None:
     assert LeJEPA(tiny_lejepa_config).encode(torch.randn(2, 3, 32, 32)).shape == (2, 64, 16)
 
@@ -178,6 +198,8 @@ def test_training_can_resume(
 
     with pytest.raises(RuntimeError, match="size mismatch"):
         run("run", resume="checkpoint_1", config=replace(tiny_lejepa_config, class_token_dim=20))
+    with pytest.raises(FileExistsError, match="other settings"):
+        run("run", config=replace(tiny_lejepa_config, class_token_dim=20))
     loaded = load_model(tmp_path / "run" / "checkpoint_2")
     images = torch.randn(1, 3, 32, 32)
     assert loaded.config == tiny_lejepa_config
