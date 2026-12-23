@@ -229,6 +229,28 @@ uv run jepalib compare work_dir
 
 **Checks before training.** Most mistakes in a JEPA do not crash. Before spending hours, the benchmark trains a copy for two steps and stops if attention has no effect, a parameter gets no gradient, the loss is not finite, or training never reaches the encoder that gets evaluated.
 
+**Does it work?** So far only on a small scale: the `smoke` protocol, a tiny ViT on Imagenette, on a CPU. ImageNet-100 has not been run.
+
+| Top-1, mean of 2 seeds | Epochs | k-NN | Linear | Attentive | Learned |
+| --- | --- | --- | --- | --- | --- |
+| untrained | 0 | 27.4% | 36.6% | 54.6% | |
+| I-JEPA | 17 | 28.1% | 44.9% | 52.4% | no (k-NN, attentive) |
+| LeJEPA | 6 | 44.9% | 55.4% | 59.8% | yes |
+
+This does not say that LeJEPA is the better method. It says that I-JEPA needs more than 17 short epochs on 9,000 images.
+
+I also planted five bugs that do not crash (`benchmarks/planted_bugs.py`, one seed each):
+
+| Bug | Final loss | What the benchmark says |
+| --- | --- | --- |
+| block outputs thrown away, `token = block(tokens)` | not trained | stopped before training |
+| target encoder never updated | not trained | stopped before training |
+| LeJEPA without SIGReg | 0.0001 | worse than untrained with every probe |
+| EMA momentum the wrong way around | 0.1235 | worse than untrained with every probe |
+| I-JEPA context block sees the targets | 0.0071 | worse than untrained with every probe |
+
+The healthy runs ended at a loss of 0.05 to 0.08 for I-JEPA and 0.70 for LeJEPA. Two of the last three bugs are far below that, so the loss alone would have picked the broken models. The two I-JEPA ones are weaker evidence, because the healthy run did not pass either at this size. What separates them is the linear probe: 8 points up when healthy, 1 to 2 points down with a bug.
+
 ## Official I-JEPA weights
 
 Meta released [four I-JEPA checkpoints](https://github.com/facebookresearch/ijepa#pretrained-models). Download one, then turn it into a checkpoint that everything here can read:
