@@ -206,7 +206,7 @@ Your storage key stays on your computer. It only signs a link that works for six
 
 `scripts/imagenette.sh EPOCHS SEED...` trains and scores the LeJEPA from [First results](#first-results), with the current defaults.
 
-`scripts/benchmark.sh VARIANT SEED...` runs the [benchmark](#benchmark), reading the prepared images from `$DATASET_DIR/imagenet100` or from `$DATA_DIR`. It copies the scores, log and final weights of every seed as soon as that seed is done.
+`scripts/benchmark.sh VARIANT SEED...` runs the [benchmark](#benchmark), reading the prepared images from `$DATASET_DIR/imagenet100` or from `$DATA_DIR`. Checkpoints are copied to your computer while it trains. A seed that fails continues once from its last checkpoint, with the same batches, which shows whether the failure repeats.
 
 ## Evaluating
 
@@ -263,6 +263,7 @@ uv run jepalib compare work_dir
 - The budget is 1e17 operations per seed, counted on real batches before training. That is about 85 epochs of I-JEPA and 18 of LeJEPA, because LeJEPA encodes 10 crops of every image. Equal epochs would hand it more than four times the compute.
 - `--seeds 0` runs only that seed. The others can follow later with the same command.
 - I-JEPA trains on 512 images per step, in four parts of 128. Its masks are cut to the shortest one in each part, and Meta also uses 128 images per GPU.
+- Training stops at the first loss or gradient that is not finite. It says where the number appeared, and saves the weights and batches of that step to `non_finite.pt`.
 - Stopping is fine. The same command continues from the last checkpoint and skips finished seeds.
 - `compare` refuses to mix results from different protocols or images.
 - Lower `--per_gpu_batch_size` if it does not fit. The learning rate is not adjusted for you.

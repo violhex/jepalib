@@ -4,7 +4,9 @@
 # Usage: scripts/benchmark.sh VARIANT SEED...
 # Reads a folder written by `jepalib prepare` from $DATA_DIR (default: $DATASET_DIR/imagenet100).
 # PROTOCOL=smoke tries the script on Imagenette without a GPU.
-# Finished files appear in $RESULTS_DIR (default: results).
+# Everything goes to $RESULTS_DIR (default: results), so that checkpoints are copied away during the
+# run. A seed that fails continues once from its last checkpoint. That repeats the same batches, so
+# a second failure at the same step is a bug, and none points to the machine.
 set -euo pipefail
 
 variant=$1
@@ -12,8 +14,8 @@ shift
 data=${DATA_DIR:-${DATASET_DIR:-data}/imagenet100}
 results=${RESULTS_DIR:-results}
 protocol=${PROTOCOL:-imagenet100}
-run=work_dir/$variant
-mkdir -p "$results/$variant"
+run=$results/$variant
+mkdir -p "$run"
 
 if [[ ! -f $data/dataset.json ]]; then
     echo "$data is not a prepared dataset" >&2
@@ -31,22 +33,20 @@ if command -v nvidia-smi >/dev/null; then
     trap 'kill $!' EXIT
 fi
 
-for seed in "$@"; do
+train() {
     uv run --no-sync accelerate launch --num_processes 1 --num_machines 1 --dynamo_backend no \
         --mixed_precision bf16 -m jepalib benchmark "$protocol" "$variant" \
         --experiment_name "$variant" \
         --path_to_data "$data" \
-        --working_directory work_dir \
+        --working_directory "$results" \
         --save_checkpoint_interval 20 \
         --num_workers "$workers" \
-        --seeds "$seed" 2>&1 | stdbuf -oL tr '\r' '\n' | tee "$results/${variant}_seed$seed.log"
+        --seeds "$1" 2>&1 | stdbuf -oL tr '\r' '\n' | tee -a "$results/${variant}_seed$1.log"
+}
 
-    last=$(find "$run/seed_$seed" -maxdepth 1 -name 'checkpoint_*' | sort -V | tail -n 1)
-    keep=$results/$variant/seed_$seed
-    mkdir -p "$keep/$(basename "$last")"
-    cp "$run/seed_$seed/config.json" "$run/seed_$seed/result.json" "$keep/"
-    cp "$last/model.safetensors" "$keep/$(basename "$last")/"
-    cp "$run/plan.json" "$results/$variant/"
+for seed in "$@"; do
+    train "$seed" || train "$seed"
+    find "$run/seed_$seed" -mindepth 2 -type f ! -name model.safetensors -delete
 done
 
-uv run --no-sync jepalib compare "$results/$variant" | tee "$results/$variant.md"
+uv run --no-sync jepalib compare "$run" | tee "$results/$variant.md"
