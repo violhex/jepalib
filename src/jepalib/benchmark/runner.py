@@ -177,7 +177,9 @@ def run_benchmark[ConfigT](
             results.append(read_result(path))
             continue
         result = _run_seed(recipe, model_config, seed_config, protocol, plan, seed)
-        path.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
+        unfinished = path.with_suffix(".tmp")
+        unfinished.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
+        unfinished.replace(path)
         results.append(result)
     return results
 

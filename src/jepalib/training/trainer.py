@@ -1,5 +1,6 @@
 """Training loop shared by every variant."""
 
+import copy
 import logging
 import math
 from collections.abc import Callable, Mapping
@@ -305,7 +306,8 @@ class Trainer[ConfigT]:
 
         The forward pass is repeated with the same weights and batches. If it is finite this time,
         the inputs and weights are not enough to explain the failure. Every process repeats all of
-        its batches, because the processes wait for each other in LeJEPA's loss.
+        its batches, because the processes wait for each other in LeJEPA's loss. The saved state is
+        from before that, since batch normalization changes in every forward pass.
 
         Args:
             epoch: Index of the epoch.
@@ -316,10 +318,12 @@ class Trainer[ConfigT]:
         Raises:
             FloatingPointError: Always.
         """
+        is_saved = self.config.save_failed_step and self.accelerator.is_main_process
+        state = copy.deepcopy(self.model.state_dict()) if is_saved else None
         modules = [self._first_non_finite_module(batch) for batch in batches]
-        if self.config.save_failed_step and self.accelerator.is_main_process:
+        if state is not None:
             path = self.config.run_dir / FAILURE_NAME
-            torch.save({"model": self.model.state_dict(), "batches": batches}, path)
+            torch.save({"model": state, "batches": batches}, path)
             logger.error("saved the weights and batches of the failed step to %s", path)
 
         origin = next(

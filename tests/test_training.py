@@ -20,6 +20,7 @@ from jepalib.training import (
 )
 from jepalib.tuning.sweep import run_trial
 from jepalib.variants.ijepa import IJEPA, IJEPAConfig
+from jepalib.variants.lejepa import LeJEPAConfig
 
 
 @pytest.fixture
@@ -237,6 +238,20 @@ def test_backends_that_hide_the_step_are_refused(
     monkeypatch.setattr(Accelerator, "distributed_type", backend)
     with pytest.raises(ValueError, match="does not support"):
         Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
+
+
+def test_a_failed_step_is_saved_as_it_was_before_the_diagnosis(
+    tiny_lejepa_config: LeJEPAConfig, training_config: TrainingConfig
+) -> None:
+    config = replace(training_config, save_failed_step=True)
+    trainer = Trainer(jepalib.get_recipe("lejepa"), tiny_lejepa_config, config)
+    first = next(param for param in trainer.trainable_params if param.requires_grad)
+    first.register_hook(lambda grad: grad * torch.nan)
+    with pytest.raises(FloatingPointError, match="nothing when the forward pass is repeated"):
+        trainer.fit()
+    saved = torch.load(config.run_dir / "non_finite.pt", weights_only=False)["model"]
+    counters = [value for name, value in saved.items() if name.endswith("num_batches_tracked")]
+    assert counters and all(value == 1 for value in counters)
 
 
 def test_training_says_when_a_failure_does_not_repeat(

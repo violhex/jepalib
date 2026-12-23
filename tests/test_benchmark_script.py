@@ -38,6 +38,7 @@ def test_an_earlier_run_continues_in_an_empty_folder(folder: Path) -> None:
     assert result.returncode == 0, result.stderr
     weights = folder / "results/ijepa/seed_0/checkpoint_20/model.safetensors"
     assert weights.read_text() == "earlier"
+    assert weights.samefile(folder / "earlier/seed_0/checkpoint_20/model.safetensors")
     assert "--seeds 0\n" in result.stdout
 
 

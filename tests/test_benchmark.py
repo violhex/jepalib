@@ -373,9 +373,10 @@ def test_compare_does_not_rank_variants() -> None:
     assert "rank the methods" not in compare([low])
 
 
-def test_compare_refuses_a_run_put_together_from_different_settings() -> None:
-    with pytest.raises(ValueError, match="mixes results of different settings"):
-        compare([make_result(0, 0.3), make_result(1, 0.3, settings_digest="other")])
+@pytest.mark.parametrize("changes", [{"settings_digest": "other"}, {"epochs": 4}])
+def test_compare_refuses_a_run_put_together_from_different_ones(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="mixes results of different"):
+        compare([make_result(0, 0.3), make_result(1, 0.3, **changes)])
 
 
 @pytest.mark.parametrize("changes", [{"protocol_digest": "q"}, {"dataset_fingerprint": "e"}])

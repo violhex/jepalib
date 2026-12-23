@@ -49,7 +49,7 @@ def compare(results: Sequence[SeedResult]) -> str:
 
     Raises:
         ValueError: If the results come from different protocols or datasets, or if a run holds
-            a seed twice or mixes settings.
+            a seed twice or mixes settings or training lengths.
     """
     conditions = {(result.protocol_digest, result.dataset_fingerprint) for result in results}
     if len(conditions) != 1:
@@ -71,6 +71,8 @@ def compare(results: Sequence[SeedResult]) -> str:
             raise ValueError(f"run {run_name} holds the same seed twice")
         if len({result.settings_digest for result in seeds} - {None}) > 1:
             raise ValueError(f"run {run_name} mixes results of different settings")
+        if len({result.epochs for result in seeds}) != 1:
+            raise ValueError(f"run {run_name} mixes results of different training lengths")
         for stage in ("untrained", "trained"):
             scores = [getattr(result, stage) for result in seeds]
             cells = [
