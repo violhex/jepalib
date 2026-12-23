@@ -5,12 +5,12 @@ import math
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from statistics import fmean
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import torch
 from accelerate import Accelerator
 from accelerate.utils import set_seed
-from torch import Tensor
+from torch import Tensor, nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -20,6 +20,8 @@ from jepalib.training.config import TrainingConfig
 from jepalib.training.schedules import learning_rate_at, weight_decay_at
 
 logger = logging.getLogger(__name__)
+
+FAILURE_NAME = "non_finite.pt"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -214,10 +216,15 @@ class Trainer[ConfigT]:
 
         Returns:
             The mean loss over the optimizer steps.
+
+        Raises:
+            FloatingPointError: If the loss or the gradient of a step is not finite. The weights are
+                still those from before that step.
         """
         self.wrapped_model.train()
         losses: list[float] = []
         step_loss: Tensor | float = 0.0
+        step_batches: list[Any] = []
 
         with tqdm(
             total=self.steps_per_epoch,
@@ -229,13 +236,20 @@ class Trainer[ConfigT]:
                     loss = self.wrapped_model(batch)
                     step_loss += loss.detach() / self.config.gradient_accumulation_steps
                     self.accelerator.backward(loss)
+                    step_batches.append(batch)
+                    if self.accelerator.sync_gradients:
+                        mean_loss = self.accelerator.gather_for_metrics(step_loss).mean().item()
+                        grad_norm = self._clip_gradients()
+                        if not (math.isfinite(mean_loss) and math.isfinite(grad_norm)):
+                            self._fail(epoch, mean_loss, grad_norm, step_batches)
                     metrics = self._optimizer_step()
 
                 if self.accelerator.sync_gradients:
+                    metrics["grad_norm"] = grad_norm
                     metrics |= self.model.on_step_end(self.step, self.schedule_steps)
-                    mean_loss = self.accelerator.gather_for_metrics(step_loss).mean().item()
                     losses.append(mean_loss)
                     step_loss = 0.0
+                    step_batches.clear()
 
                     self.step += 1
                     self.accelerator.log({"train_loss": mean_loss, **metrics}, step=self.step)
@@ -243,6 +257,85 @@ class Trainer[ConfigT]:
                     progress_bar.update()
 
         return fmean(losses)
+
+    def _clip_gradients(self) -> float:
+        """Limit the gradient norm, if the configuration asks for it.
+
+        Returns:
+            The gradient norm before clipping.
+        """
+        limit = self.config.max_grad_norm if self.config.max_grad_norm is not None else math.inf
+        norm = self.accelerator.clip_grad_norm_(self.trainable_params, limit)
+        return cast(Tensor, norm).item()
+
+    def _fail(self, epoch: int, loss: float, grad_norm: float, batches: list[Any]) -> NoReturn:
+        """Save a step that is not finite, find out where it broke, and stop.
+
+        The forward pass is repeated with the same weights and batches. If it is finite this time,
+        the inputs and weights are not enough to explain the failure.
+
+        Args:
+            epoch: Index of the epoch.
+            loss: Loss of the step.
+            grad_norm: Gradient norm of the step.
+            batches: Batches of the step on this process.
+
+        Raises:
+            FloatingPointError: Always.
+        """
+        if self.accelerator.is_main_process:
+            path = self.config.run_dir / FAILURE_NAME
+            torch.save({"model": self.model.state_dict(), "batches": batches}, path)
+            logger.error("saved the weights and batches of the failed step to %s", path)
+
+        origin = "nothing when the forward pass is repeated"
+        for index, batch in enumerate(batches):
+            module = self._first_non_finite_module(batch)
+            if module is not None:
+                origin = f"the output of {module} in batch {index} of the step"
+                break
+        broken = [
+            name
+            for name, param in self.model.named_parameters()
+            if param.grad is not None and not param.grad.isfinite().all()
+        ]
+        raise FloatingPointError(
+            f"epoch {epoch}, step {self.step}: loss={loss}, grad_norm={grad_norm}; not finite: "
+            f"{origin}; {len(broken)} gradients" + (f", such as {broken[0]}" if broken else "")
+        )
+
+    @torch.no_grad()
+    def _first_non_finite_module(self, batch: Any) -> str | None:
+        """Repeat a forward pass and look for the first output that is not finite.
+
+        Args:
+            batch: Batch on the device of the model.
+
+        Returns:
+            The name of the innermost module that finished first with such an output, "the loss" if
+            only the loss is affected, or None if everything is finite.
+        """
+        found: list[str] = []
+
+        def check(name: str, output: Any) -> None:
+            """Remember a module whose output is not finite."""
+            if isinstance(output, Tensor) and not output.isfinite().all():
+                found.append(name)
+
+        def watch(name: str) -> Callable[[nn.Module, Any, Any], None]:
+            """Build the hook of one module."""
+            return lambda module, args, output: check(name, output)
+
+        hooks = [
+            module.register_forward_hook(watch(name))
+            for name, module in self.model.named_modules()
+            if name
+        ]
+        with self.accelerator.autocast():
+            check("the loss", self.model(batch))
+        for hook in hooks:
+            hook.remove()
+        return found[0] if found else None
 
     def _optimizer_step(self) -> dict[str, float]:
         """Apply the scheduled hyperparameters and update the weights.
@@ -252,9 +345,6 @@ class Trainer[ConfigT]:
         Returns:
             The learning rate and weight decay.
         """
-        if self.accelerator.sync_gradients and self.config.max_grad_norm is not None:
-            self.accelerator.clip_grad_norm_(self.trainable_params, self.config.max_grad_norm)
-
         learning_rate = learning_rate_at(
             self.step,
             warmup_steps=self.warmup_steps,

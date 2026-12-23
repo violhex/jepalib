@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 import torch
@@ -16,7 +17,7 @@ from jepalib.training import (
     weight_decay_at,
 )
 from jepalib.tuning.sweep import run_trial
-from jepalib.variants.ijepa import IJEPAConfig
+from jepalib.variants.ijepa import IJEPA, IJEPAConfig
 
 
 @pytest.fixture
@@ -118,6 +119,86 @@ def test_gradients_are_clipped_only_on_request(
     )
     trainer.fit()
     assert all(norm > 1e-4 if limit is None else norm < 1.01e-6 for norm in norms)
+
+
+@pytest.mark.parametrize(
+    ("module_name", "origin"),
+    [
+        ("predictor.blocks.0.mlp.fc1", "predictor.blocks.0.mlp.fc1 in batch 1"),
+        ("predictor.output_proj", "predictor.output_proj in batch 1"),
+        (None, "the loss in batch 1"),
+    ],
+)
+def test_training_stops_before_a_broken_step_changes_the_weights(
+    tiny_config: IJEPAConfig,
+    training_config: TrainingConfig,
+    module_name: str | None,
+    origin: str,
+) -> None:
+    config = replace(training_config, gradient_accumulation_steps=2)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
+    model = cast(IJEPA, trainer.model)
+    broken_batch: list[torch.Tensor] = []
+    before: dict[str, torch.Tensor] = {}
+
+    def is_broken(images: torch.Tensor) -> bool:
+        if trainer.step == 1 and len(before) == 0:
+            before.update({name: value.clone() for name, value in model.state_dict().items()})
+            return False
+        if trainer.step == 1 and not broken_batch:
+            broken_batch.append(images.clone())
+        return bool(broken_batch) and torch.equal(images, broken_batch[0])
+
+    state = {"broken": False}
+    model.target_encoder.register_forward_pre_hook(
+        lambda module, args: state.update(broken=is_broken(args[0]))
+    )
+    if module_name is None:
+        distance = model.distance
+        model.distance = lambda predictions, targets: (
+            distance(predictions, targets) * (torch.nan if state["broken"] else 1.0)
+        )
+    else:
+        model.get_submodule(module_name).register_forward_hook(
+            lambda module, args, output: output * torch.nan if state["broken"] else output
+        )
+
+    with pytest.raises(FloatingPointError, match=origin):
+        trainer.fit()
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
+
+    saved = torch.load(config.run_dir / "non_finite.pt", weights_only=False)
+    assert torch.equal(saved["batches"][1].images, broken_batch[0])
+
+
+def test_training_says_when_a_failure_does_not_repeat(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig
+) -> None:
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
+    model = cast(IJEPA, trainer.model)
+    distance = model.distance
+    factors = iter([torch.nan])
+    model.distance = lambda predictions, targets: (
+        distance(predictions, targets) * next(factors, 1.0)
+    )
+    with pytest.raises(FloatingPointError, match="nothing when the forward pass is repeated"):
+        trainer.fit()
+
+
+def test_resumed_training_repeats_the_same_steps(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig
+) -> None:
+    recipe = jepalib.get_recipe("ijepa")
+    config = replace(training_config, epochs=3, save_checkpoint_interval=1, num_workers=2)
+    whole = jepalib.train(recipe, tiny_config, config)
+    expected = {name: value.clone() for name, value in whole.state_dict().items()}
+
+    torch.manual_seed(123)
+    resumed = replace(config, resume_from_checkpoint="checkpoint_0")
+    repeated = jepalib.train(recipe, tiny_config, resumed)
+    for name, value in repeated.state_dict().items():
+        torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
 
 
 def test_train_rejects_datasets_below_one_batch(
