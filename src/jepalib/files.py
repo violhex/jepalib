@@ -1,4 +1,4 @@
-"""Files that are never left half written."""
+"""Small files that several programs may write."""
 
 from pathlib import Path
 
@@ -17,3 +17,22 @@ def replace_text(path: Path, text: str) -> None:
     except OSError:
         part.unlink(missing_ok=True)
         raise
+
+
+def create_text(path: Path, text: str) -> None:
+    """Write a file that must not exist yet, even if another program creates it right now.
+
+    Args:
+        path: File to write.
+        text: Content.
+
+    Raises:
+        FileExistsError: If the file exists, which stays as it is.
+    """
+    with path.open("x", encoding="utf-8") as file:
+        try:
+            file.write(text)
+            file.flush()
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
