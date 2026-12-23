@@ -6,6 +6,7 @@ uv run python scripts/check_flags.py 2 train lejepa --epochs 5 --seed 0 --learni
 import sys
 from collections.abc import Sequence
 
+from jepalib import get_recipe
 from jepalib.cli import build_parser
 
 
@@ -26,6 +27,26 @@ def changed_flags(count: int, command: Sequence[str], flags: Sequence[str]) -> l
     return [flag for flag in fixed[::2] if getattr(actual, flag[2:]) != getattr(expected, flag[2:])]
 
 
+def searched_flags(variant: str, flags: Sequence[str]) -> list[str]:
+    """Find the flags that a sweep would silently replace with the values it tries.
+
+    Args:
+        variant: Name of the variant.
+        flags: All flags of the sweep.
+
+    Returns:
+        The searched flags that have another value than their default.
+    """
+    parser = build_parser()
+    given = parser.parse_args(["sweep", variant, *flags])
+    required = ("experiment_name", "path_to_data", "working_directory")
+    paths = [f"--{name}={getattr(given, name)}" for name in required]
+    default = parser.parse_args(["sweep", variant, *paths])
+    space = get_recipe(variant).search_space()
+    names = [field.rpartition(".")[2] for ranges in space.values() for field in ranges]
+    return [f"--{name}" for name in names if getattr(given, name) != getattr(default, name)]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Check a command line.
 
@@ -33,13 +54,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv: Number of fixed flags, subcommand, variant and flags, or None for sys.argv.
 
     Returns:
-        0 if the fixed flags keep their values, 2 otherwise.
+        0 if the fixed flags keep their values and a sweep sets none that it searches, 2 otherwise.
     """
     count, command, variant, *flags = sys.argv[1:] if argv is None else argv
     changed = changed_flags(int(count), (command, variant), flags)
     if changed:
         print(f"this script sets {', '.join(changed)}, extra flags cannot", file=sys.stderr)
-    return 2 if changed else 0
+    searched = searched_flags(variant, flags) if command == "sweep" else []
+    if searched:
+        print(f"the sweep searches {', '.join(searched)}, extra flags cannot", file=sys.stderr)
+    return 2 if changed or searched else 0
 
 
 if __name__ == "__main__":

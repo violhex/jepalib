@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from statistics import fmean, pstdev
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -154,10 +154,11 @@ def sweep[ConfigT](
 
     Returns:
         The best setting, which is also written to sweep.json in the run folder, next to every
-        trial.
+        trial and to all settings that training the winner again needs.
 
     Raises:
         ImportError: If the tune extra is not installed.
+        OSError: If sweep.json cannot be written. The log then has its content.
         RuntimeError: If no trial finished.
     """
     try:
@@ -280,7 +281,14 @@ def sweep[ConfigT](
         metrics={name: best.metrics[name] for name in names},
     )
     logger.info("best setting: %s, %s", result.params, result.metrics)
-    _write_results(base.run_dir, result, trials)
+    winner = {
+        "variant": recipe.name,
+        "model": asdict(replace_fields(cast(Any, model_config), result.params.get("model", {}))),
+        "training": asdict(replace_fields(training_config, result.params.get("training", {}))),
+        "evaluation": asdict(knn_config),
+        "seeds": config.seeds,
+    }
+    _write_results(base.run_dir, result, trials, winner)
     return result
 
 
@@ -309,7 +317,12 @@ def replace_fields[ConfigT](config: ConfigT, changes: Mapping[str, float]) -> Co
     return replace(copy, **values)
 
 
-def _write_results(run_dir: Path, result: SweepResult, trials: Sequence[Mapping[str, Any]]) -> None:
+def _write_results(
+    run_dir: Path,
+    result: SweepResult,
+    trials: Sequence[Mapping[str, Any]],
+    winner: Mapping[str, Any],
+) -> None:
     """Replace the results of an earlier sweep.
 
     The best setting and all trials share one file that only appears once it is complete, so they
@@ -319,9 +332,19 @@ def _write_results(run_dir: Path, result: SweepResult, trials: Sequence[Mapping[
         run_dir: Folder of the sweep.
         result: Best setting.
         trials: Settings and metrics of every finished trial.
+        winner: All settings of the best trial, searched or not.
+
+    Raises:
+        OSError: If the file cannot be written. The log then has its content.
     """
-    record = asdict(result) | {"trials": trials}
-    replace_text(run_dir / RESULTS_NAME, json.dumps(record, indent=2))
+    record = asdict(result) | {"winner": winner, "trials": trials}
+    text = json.dumps(record, indent=2, default=str)
+    path = run_dir / RESULTS_NAME
+    try:
+        replace_text(path, text)
+    except OSError:
+        logger.error("could not write %s, its content is:\n%s", path, text)
+        raise
 
 
 def _record_loss(losses: list[float], result: EpochResult) -> None:

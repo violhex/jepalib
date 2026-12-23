@@ -10,13 +10,14 @@ from typing import Any, get_type_hints
 from safetensors.torch import load_file, save_file
 
 from jepalib.base import JEPAModel, Recipe
-from jepalib.files import create_text, replace_text
+from jepalib.files import claim_folder, replace_text
 from jepalib.nn.transformer import EXECUTION_ONLY
 from jepalib.registry import get_recipe
 from jepalib.training.config import TrainingConfig
 
 CONFIG_NAME = "config.json"
 WEIGHTS_NAME = "model.safetensors"
+PART_SUFFIX = ".part"
 
 
 def checkpoint_name(epoch: int) -> str:
@@ -49,19 +50,13 @@ def checkpoint_epoch(name: str) -> int:
     return int(suffix)
 
 
-def save_run_config(
-    variant: str, model_config: Any, training_config: TrainingConfig, *, new: bool = False
-) -> None:
+def save_run_config(variant: str, model_config: Any, training_config: TrainingConfig) -> None:
     """Record what a run was started with, next to its checkpoints.
 
     Args:
         variant: Name of the variant.
         model_config: Configuration of the variant.
         training_config: Configuration of the run.
-        new: Whether the folder must not hold a configuration yet.
-
-    Raises:
-        FileExistsError: If new is set and the folder holds a configuration.
     """
     record = {
         "variant": variant,
@@ -71,8 +66,7 @@ def save_run_config(
     }
     training_config.run_dir.mkdir(parents=True, exist_ok=True)
     path = training_config.run_dir / CONFIG_NAME
-    write = create_text if new else replace_text
-    write(path, json.dumps(record, indent=2, default=str))
+    replace_text(path, json.dumps(record, indent=2, default=str))
 
 
 def check_run_folder(variant: str, model_config: Any, run_dir: Path, *, resuming: bool) -> None:
@@ -91,19 +85,20 @@ def check_run_folder(variant: str, model_config: Any, run_dir: Path, *, resuming
         FileExistsError: If the folder holds weights of another model, or if a new run finds weights
             without a configuration.
     """
-    saved = next((path for path in run_dir.glob("*") if _holds_weights(path)), None)
-    if saved is None:
+    if not any(_holds_weights(path) for path in run_dir.glob("*")):
         return
     if not (run_dir / CONFIG_NAME).is_file():
         if resuming:
             return
         raise FileExistsError(f"{run_dir} holds weights without {CONFIG_NAME}, choose another name")
-    recipe, earlier = load_recipe(saved)
-    if (recipe.name, _model_settings(earlier)) != (variant, _model_settings(model_config)):
+    record = json.loads((run_dir / CONFIG_NAME).read_text(encoding="utf-8"))
+    same_variant = record["variant"] == variant
+    earlier = _build_dataclass(type(model_config), record["model"]) if same_variant else None
+    if earlier is None or _model_settings(earlier) != _model_settings(model_config):
         advice = "repeat its settings" if resuming else "choose another experiment_name"
         raise FileExistsError(
             f"{run_dir} holds weights of a model with other settings, {advice}: "
-            f"saved {recipe.name} {earlier}, requested {variant} {model_config}"
+            f"saved {record['variant']} {record['model']}, requested {variant} {model_config}"
         )
 
 
@@ -121,26 +116,23 @@ def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path,
         The checkpoint folder.
 
     Raises:
-        FileExistsError: If run_dir already holds a run, or if one starts there in the meantime.
+        FileExistsError: If run_dir already holds weights, or if another program is using it.
     """
-    config_path = run_dir / CONFIG_NAME
-    if config_path.exists() or any(_holds_weights(path) for path in run_dir.glob("*")):
-        raise FileExistsError(f"{run_dir} already holds a run")
-
-    checkpoint = run_dir / name
-    checkpoint.mkdir(parents=True, exist_ok=True)
-    weights = {key: value.contiguous() for key, value in model.state_dict().items()}
-    save_file(weights, checkpoint / WEIGHTS_NAME)
     record = {
         "variant": variant,
         "model": asdict(model_config),
         "versions": {package: version(package) for package in ("jepalib", "torch")},
     }
-    try:
-        create_text(config_path, json.dumps(record, indent=2, default=str))
-    except FileExistsError:
-        (checkpoint / WEIGHTS_NAME).unlink()
-        raise
+    weights = {key: value.contiguous() for key, value in model.state_dict().items()}
+    checkpoint = run_dir / name
+    part = run_dir / f"{name}{PART_SUFFIX}"
+    with claim_folder(run_dir):
+        if any(_holds_weights(path) for path in run_dir.glob("*")):
+            raise FileExistsError(f"{run_dir} already holds a run")
+        part.mkdir(exist_ok=True)
+        save_file(weights, part / WEIGHTS_NAME)
+        replace_text(run_dir / CONFIG_NAME, json.dumps(record, indent=2, default=str))
+        part.replace(checkpoint)
     return checkpoint
 
 
@@ -183,6 +175,8 @@ def _holds_weights(folder: Path) -> bool:
     Returns:
         Whether it is a checkpoint of the trainer or was written by save_model.
     """
+    if folder.name.endswith(PART_SUFFIX):
+        return False
     return folder.name.startswith("checkpoint_") or (folder / WEIGHTS_NAME).is_file()
 
 
