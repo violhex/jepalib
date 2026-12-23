@@ -22,6 +22,13 @@ mkdir -p data work_dir "$results"
 for size in 320 "${TRAIN_SIZE:-320}"; do
     bash "$(dirname "$0")/fetch_imagenette.sh" "$size"
 done
+checkpoint=checkpoint_$((epochs - 1))
+for seed in "${seeds[@]}"; do
+    if [[ -e work_dir/lejepa_seed$seed/$checkpoint ]]; then
+        echo "work_dir/lejepa_seed$seed/$checkpoint exists already" >&2
+        exit 1
+    fi
+done
 uv run --no-sync python scripts/describe_images.py "$train_data" | tee "$results/dataset.json"
 
 workers=$(nproc)
@@ -72,7 +79,6 @@ PYTHON
         --mixed_precision bf16 -m jepalib train lejepa "${flags[@]}" \
         2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
-    checkpoint=checkpoint_$((epochs - 1))
     score "work_dir/$name/$checkpoint" "${name}_eval"
 
     mkdir -p "work_dir/keep/$checkpoint"

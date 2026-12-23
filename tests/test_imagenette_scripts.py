@@ -37,12 +37,20 @@ case "$1 $2" in
         ;;
     'jepalib sweep')
         echo "sweep ${*:3}" >>calls
-        mkdir -p work_dir/lejepa_sweep
+        mkdir -p work_dir/lejepa_sweep/ray/{earlier,trial}
+        echo earlier >work_dir/lejepa_sweep/ray/earlier/result.json
+        touch -d yesterday work_dir/lejepa_sweep/ray/earlier/result.json
+        sleep 0.05
+        echo finished >work_dir/lejepa_sweep/ray/trial/result.json
         touch work_dir/lejepa_sweep/sweep{,_trials}.json
         ;;
     'python -') cat >/dev/null; echo "initialize ${*:3}" >>calls ;;
     'jepalib evaluate') echo "evaluate $3" >>calls; printf '%s\\n' "${@:3}" ;;
-    'accelerate launch') echo "train ${*:3}" >>calls ;;
+    'accelerate launch')
+        echo "train ${*:3}" >>calls
+        mkdir -p work_dir/lejepa_seed7/checkpoint_1
+        touch work_dir/lejepa_seed7/{config.json,checkpoint_1/model.safetensors}
+        ;;
     *) exit 9 ;;
 esac
 """,
@@ -139,11 +147,6 @@ def test_score_needs_a_checkpoint(
 
 def test_imagenette_scores_before_and_after_training(tmp_path: Path, commands: Path) -> None:
     (tmp_path / DATA).mkdir(parents=True)
-    checkpoint = tmp_path / "work_dir" / "lejepa_seed7" / "checkpoint_1"
-    checkpoint.mkdir(parents=True)
-    (checkpoint.parent / "config.json").touch()
-    (checkpoint / "model.safetensors").touch()
-
     subprocess.run(
         ["bash", SCRIPTS / "imagenette.sh", "2", "7", "--", "--drop_path", "0.1"],
         cwd=tmp_path,
@@ -169,6 +172,21 @@ def test_imagenette_scores_before_and_after_training(tmp_path: Path, commands: P
     assert calls[4:] == [f"evaluate {trained}"] * 2
     for flags in (f"--path_to_data {DATA}", "--epochs 2", "--seed 7", "--drop_path 0.1"):
         assert f" {flags} " in training
+
+
+def test_imagenette_does_not_score_an_earlier_checkpoint(tmp_path: Path, commands: Path) -> None:
+    (tmp_path / DATA).mkdir(parents=True)
+    (tmp_path / "work_dir" / "lejepa_seed7" / "checkpoint_1").mkdir(parents=True)
+    result = subprocess.run(
+        ["bash", SCRIPTS / "imagenette.sh", "2", "7"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 1
+    assert "exists already" in result.stderr
+    assert not (tmp_path / "calls").exists()
 
 
 @pytest.mark.parametrize("flag", [["--epochs", "3"], ["--epoch=3"], ["--seed", "8"]])
@@ -202,6 +220,7 @@ def test_sweep_prepares_the_data_completely_and_ranks_on_dev(
     assert prepared.startswith("prepare ")
     for flags in ("--val_split dev", "--num_trials 4", "--epochs 20", "--seeds 2"):
         assert f" {flags} " in f"{sweep} "
+    assert (commands / "finished_trials.jsonl").read_text() == "finished\n"
     assert (commands / "sweep.json").exists() and (commands / "sweep_trials.json").exists()
 
 

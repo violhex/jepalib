@@ -162,11 +162,25 @@ def test_sweep_trial_averages_seeds(
     assert (training_config.run_dir / "seed_1" / "config.json").is_file()
 
 
-def test_best_setting_is_saved_without_the_list_of_trials(tmp_path: Path) -> None:
-    (tmp_path / "sweep_trials.json").mkdir()
+def test_best_setting_is_saved_without_the_list_of_trials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = Path.write_text
+
+    def break_off(path: Path, text: str, encoding: str) -> int:
+        if path.name.startswith("sweep_trials.json"):
+            write(path, text[:1], encoding)
+            raise OSError("disk full")
+        return write(path, text, encoding)
+
     result = SweepResult(params={"training": {"learning_rate": 1e-3}}, metrics={"knn_top1": 0.5})
+    _write_results(tmp_path, replace(result, metrics={"knn_top1": 0.1}), [{"metrics": {}}])
+    assert json.loads((tmp_path / "sweep_trials.json").read_text()) == [{"metrics": {}}]
+
+    monkeypatch.setattr(Path, "write_text", break_off)
     _write_results(tmp_path, result, [])
     assert json.loads((tmp_path / "sweep.json").read_text())["metrics"] == {"knn_top1": 0.5}
+    assert not (tmp_path / "sweep_trials.json").exists()
 
 
 def test_swept_fields_reach_nested_configurations() -> None:
@@ -177,6 +191,7 @@ def test_swept_fields_reach_nested_configurations() -> None:
     assert changed.views == config.views
 
 
-def test_lejepa_search_space_names_existing_fields() -> None:
+def test_lejepa_search_space_names_existing_fields(training_config: TrainingConfig) -> None:
     space = jepalib.get_recipe("lejepa").search_space()
     replace_fields(LeJEPAConfig(), {name: value.low for name, value in space["model"].items()})
+    replace_fields(training_config, {name: value.low for name, value in space["training"].items()})
