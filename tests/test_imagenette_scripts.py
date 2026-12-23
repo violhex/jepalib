@@ -39,11 +39,7 @@ case "$1 $2" in
         ;;
     'jepalib sweep')
         echo "sweep ${*:3}" >>calls
-        mkdir -p work_dir/lejepa_sweep/ray/{earlier,trial}
-        echo earlier >work_dir/lejepa_sweep/ray/earlier/result.json
-        touch -d yesterday work_dir/lejepa_sweep/ray/earlier/result.json
-        sleep 0.05
-        echo finished >work_dir/lejepa_sweep/ray/trial/result.json
+        echo finished >work_dir/lejepa_sweep/finished_trials.jsonl
         if [[ -e fail_sweep ]]; then exit 1; fi
         if [[ -e slow_sweep ]]; then exec sleep 30; fi
         touch work_dir/lejepa_sweep/sweep.json
@@ -259,6 +255,7 @@ def test_sweep_prepares_the_data_completely_and_ranks_on_dev(
     for flags in ("--val_split dev", "--num_trials 4", "--epochs 20", "--seeds 2"):
         assert f" {flags} " in f"{sweep} "
     assert (commands / "finished_trials.jsonl").read_text() == "finished\n"
+    assert "imagenette_dev" in (commands / "sweep_dataset.json").read_text()
     assert (commands / "sweep.json").exists()
     assert not (commands / "sweep.json.part").exists()
 
@@ -304,14 +301,11 @@ def test_results_folder_takes_one_sweep_at_a_time(tmp_path: Path, commands: Path
     assert "another sweep is writing" in result.stderr
 
 
-def test_collector_of_a_killed_sweep_ends(
-    tmp_path: Path, commands: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_killed_sweep_keeps_its_finished_trials(tmp_path: Path, commands: Path) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     (tmp_path / "slow_sweep").touch()
-    monkeypatch.setenv("COLLECT_SECONDS", "0.2")
     script = ["bash", SCRIPTS / "sweep_imagenette.sh", "4", "20"]
-    collected = commands / "finished_trials.jsonl"
+    finished = commands / "finished_trials.jsonl"
     lock = ["flock", "--nonblock", "work_dir/lejepa_sweep.lock", "true"]
     with subprocess.Popen(
         script,
@@ -321,17 +315,18 @@ def test_collector_of_a_killed_sweep_ends(
         start_new_session=True,
     ) as running:
         give_up_at = time.monotonic() + 30
-        while not (collected.exists() and collected.read_text()):
+        while not (finished.exists() and finished.read_text()):
             assert time.monotonic() < give_up_at
             time.sleep(0.05)
         assert subprocess.run(lock, cwd=tmp_path).returncode == 1
         os.killpg(running.pid, signal.SIGKILL)
-    time.sleep(1)
+    assert finished.read_text() == "finished\n"
+    assert not finished.is_symlink()
     assert subprocess.run(lock, cwd=tmp_path).returncode == 0
 
 
 @pytest.mark.parametrize(
-    "flag", ["--val_split=val", "--work=elsewhere", "--learn=1e-3", "--drop_path=0.3"]
+    "flag", ["--val_split=val", "--work=elsewhere", "--learn=1e-3", "--drop_path=0.1"]
 )
 def test_sweep_keeps_its_own_settings(tmp_path: Path, commands: Path, flag: str) -> None:
     (tmp_path / DATA).mkdir(parents=True)

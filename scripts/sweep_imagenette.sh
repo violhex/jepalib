@@ -25,7 +25,7 @@ if ! flock --nonblock 8; then
     echo "another sweep is writing to $results" >&2
     exit 1
 fi
-rm -f "$results"/{sweep.json,finished_trials.jsonl,"$name.log",gpu.csv}
+rm -f "$results"/{sweep.json,sweep_dataset.json,finished_trials.jsonl,"$name.log",gpu.csv}
 
 uv sync --frozen --no-dev --extra tune --no-progress
 bash "$(dirname "$0")/fetch_imagenette.sh" 320
@@ -34,7 +34,7 @@ if [[ ! -f $data/dataset.json ]]; then
     uv run --no-sync jepalib prepare "$source" --output "$data.part" --dev_images_per_class 150
     mv "$data.part" "$data"
 fi
-uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/dataset.json"
+uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/sweep_dataset.json"
 
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
@@ -52,27 +52,12 @@ uv run --no-sync python scripts/check_flags.py $((${#fixed[@]} / 2)) sweep lejep
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv --loop=10 \
     >"$results/gpu.csv" 8<&- 9>&- &
 gpu_log=$!
+trap 'kill "$gpu_log" || true' EXIT
 
-# Collect the trials that finished since this sweep started. The collector keeps the locks, so no
-# other sweep can start before it is gone, and it ends by itself if this script was killed.
-started=work_dir/$name.started
-touch "$started"
-collect() {
-    find "work_dir/$name/ray" -name result.json -size +0 -newer "$started" -exec cat {} + \
-        >"$results/finished_trials.jsonl" 2>/dev/null || true
-}
-export name started results
-export -f collect
-setsid bash -c 'while sleep "${COLLECT_SECONDS:-60}" && kill -0 "$1"; do collect; done' _ $$ \
-    >/dev/null 2>&1 &
-collector=$!
-finish() {
-    kill "$gpu_log" || true
-    kill -- "-$collector" 2>/dev/null || kill "$collector" || true
-    wait "$collector" 2>/dev/null || true
-    collect
-}
-trap finish EXIT
+# The sweep writes down every trial as it finishes. The link puts that straight into the results,
+# so nothing is lost if this script is killed.
+mkdir -p "work_dir/$name"
+ln -sfn "$(realpath "$results")/finished_trials.jsonl" "work_dir/$name/finished_trials.jsonl"
 
 ACCELERATE_MIXED_PRECISION=${PRECISION:-bf16} uv run --no-sync jepalib sweep lejepa "${flags[@]}" \
     2>&1 | tr '\r' '\n' | tee "$results/$name.log"
