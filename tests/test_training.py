@@ -269,7 +269,7 @@ def test_real_sweep_reports_every_trial_when_it_ends(
         training_config,
         SweepConfig(num_trials=4, seeds=1, cpus_per_trial=10_000, gpus_per_trial=0),
         KNNConfig(k=1),
-        {"training": {"epochs": SearchRange(low=-1, high=2, integer=True)}},
+        {"training": {"epochs": SearchRange(low=-3, high=2, integer=True)}},
         on_trial_end=ended.append,
     )
     assert json.loads((training_config.run_dir / "sweep_trials.json").read_text()) == ended
