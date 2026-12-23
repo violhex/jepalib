@@ -68,7 +68,7 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
             directory.mode = 0o755
             archive.addfile(directory)
 
-    monkeypatch.setenv("UPLOAD_DIR", "uploaded models")
+    monkeypatch.setenv("UPLOAD_DIR", "uploaded models" if cached else "uploaded models//")
     models = ("seed0/last", "seed0/checkpoint_1", "seed/0_last", ".hidden/last")
     for model in models:
         checkpoint = tmp_path / "uploaded models" / model
@@ -109,16 +109,20 @@ def test_interrupted_download_is_not_used(tmp_path: Path, commands: Path) -> Non
     assert [path.name for path in (tmp_path / "data").iterdir()] == ["imagenette2-320"]
 
 
+@pytest.mark.parametrize("exists", [True, False])
 def test_score_needs_a_checkpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: Path
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: Path, exists: bool
 ) -> None:
     (tmp_path / DATA).mkdir(parents=True)
+    if exists:
+        (tmp_path / "nothing").mkdir()
     monkeypatch.setenv("UPLOAD_DIR", "nothing")
     result = subprocess.run(
         ["bash", SCRIPTS / "score.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=10
     )
     assert result.returncode == 1
-    assert "no checkpoints in nothing" in result.stderr
+    problem = "no checkpoints" if exists else "could not list every checkpoint"
+    assert f"{problem} in nothing" in result.stderr
     assert [path.name for path in commands.iterdir()] == ["dataset.json"]
 
 
