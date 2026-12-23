@@ -121,8 +121,8 @@ class Trainer[ConfigT]:
             The trained model, without distributed wrappers.
 
         Raises:
-            FileExistsError: If weights of a model with other settings, or another run, were saved to
-                the run folder in the meantime.
+            FileExistsError: If the run folder got weights of a model with other settings, or
+                another run, in the meantime.
         """
         resuming = self.config.resume_from_checkpoint is not None
         new = not resuming and not (self.config.run_dir / CONFIG_NAME).exists()
