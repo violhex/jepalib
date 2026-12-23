@@ -1,0 +1,78 @@
+{
+  "step": "short",
+  "attempt": 1,
+  "code": "0fe1ba225f632d4c",
+  "after": "a090169b25b9ab16",
+  "data": {
+    "name": "imagenette_dev",
+    "images": {
+      "dev": 1500,
+      "train": 7969,
+      "val": 3925
+    },
+    "fingerprint": "4e020a01cd45cc1e"
+  },
+  "arms": {
+    "tuned": {
+      "flags": [
+        "--img_size",
+        "128",
+        "--patch_size",
+        "8",
+        "--encoder_embed_dim",
+        "384",
+        "--encoder_num_heads",
+        "6",
+        "--drop_path",
+        "0",
+        "--num_large_crops",
+        "2",
+        "--num_small_crops",
+        "8",
+        "--small_crop_size",
+        "48",
+        "--sigreg_weight",
+        "0.05",
+        "--warmup_epochs",
+        "15",
+        "--start_lr",
+        "1e-4",
+        "--learning_rate",
+        "5e-4",
+        "--final_lr",
+        "5e-7",
+        "--adam_beta2",
+        "0.95",
+        "--max_grad_norm",
+        "1.0",
+        "--per_gpu_batch_size",
+        "256",
+        "--checkpoint_activations"
+      ],
+      "run": {
+        "seed": 0,
+        "losses": [
+          1.4487251350956578,
+          1.0664640318962835,
+          0.9849545128883854
+        ],
+        "untrained": {
+          "knn_top1": 0.3006666600704193,
+          "linear_top1": 0.5339999794960022,
+          "embedding_std": 0.2330338954925537,
+          "effective_rank": 2.013582468032837
+        },
+        "trained": {
+          "knn_top1": 0.37466666102409363,
+          "linear_top1": 0.5740000009536743,
+          "embedding_std": 0.5012239813804626,
+          "effective_rank": 4.612099647521973
+        },
+        "scoring_seconds": 27.620965069159865,
+        "seconds_per_epoch": 34.103538486951344,
+        "peak_memory_gb": 5.878291456
+      },
+      "sweep_trials": 1
+    }
+  }
+}
