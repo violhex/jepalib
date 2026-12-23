@@ -50,6 +50,10 @@ if [[ -n ${UPLOAD_DIR:-} ]]; then
         echo "$run already exists, so the run in $UPLOAD_DIR cannot be continued there" >&2
         exit 1
     fi
+    if [[ ! -f $UPLOAD_DIR/plan.json ]]; then
+        echo "$UPLOAD_DIR holds no plan.json, so its settings are not known" >&2
+        exit 1
+    fi
     unfinished=$(mktemp -d "$results/.import.XXXXXX")
     trap 'rm -rf "$unfinished"' EXIT
     mkdir "$unfinished/run"

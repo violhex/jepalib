@@ -155,7 +155,7 @@ def run_benchmark[ConfigT](
     Raises:
         PreflightError: If the variant is visibly broken.
         ValueError: If the settings, the seeds, or the data do not fit the protocol, or if the run
-            folder holds a run with other settings.
+            folder holds a run with other or unknown settings.
     """
     seeds = protocol.seeds if seeds is None else seeds
     if len(set(seeds)) != len(seeds) or not set(seeds) <= set(protocol.seeds):
@@ -376,7 +376,7 @@ def _make_plan[ConfigT](
         The plan, which is also written to plan.json in the run folder.
 
     Raises:
-        ValueError: If the run folder holds a plan with other settings.
+        ValueError: If the run folder holds a plan with other settings, or seeds without a plan.
     """
     path = training_config.run_dir / PLAN_NAME
     settings_digest = _digest_settings(recipe.name, model_config, training_config)
@@ -397,6 +397,11 @@ def _make_plan[ConfigT](
             )
         return plan
 
+    if any(training_config.run_dir.glob("seed_*")):
+        raise ValueError(
+            f"{training_config.run_dir} holds seeds without their {PLAN_NAME}, so their settings "
+            "are not known"
+        )
     flops_per_image = measure_cost(recipe, model_config, training_config)
     epochs = int(protocol.training_flops / (flops_per_image * dataset.num_images["train"]))
     if epochs < 1:

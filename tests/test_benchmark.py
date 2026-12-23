@@ -1,7 +1,7 @@
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -304,6 +304,9 @@ def test_benchmark_spends_the_budget_and_continues(
 
     with pytest.raises(ValueError, match="other settings"):
         run_benchmark(recipe, tiny_config, replace(benchmark_config, learning_rate=1.0), TINY)
+    (benchmark_config.run_dir / "plan.json").unlink()
+    with pytest.raises(ValueError, match="without their plan"):
+        run_benchmark(recipe, tiny_config, benchmark_config, TINY)
 
 
 def test_benchmark_rejects_what_does_not_fit(
@@ -418,8 +421,6 @@ def test_command_line_defaults_fit_every_protocol(protocol: str, variant: str) -
 
 
 def test_compare_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from dataclasses import asdict
-
     folder = tmp_path / "a" / "seed_0"
     folder.mkdir(parents=True)
     (folder / "result.json").write_text(json.dumps(asdict(make_result(0, 0.3))))
@@ -437,13 +438,20 @@ def test_benchmark_seed_selection(
     ) -> list[SeedResult]:
         assert protocol == PROTOCOLS["imagenet100"]
         received.append(tuple(seeds))
-        return [make_result(0, 0.3)]
+        results = [make_result(seed, 0.3) for seed in seeds]
+        for result in results:
+            folder = training.run_dir / f"seed_{result.seed}"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "result.json").write_text(json.dumps(asdict(result)))
+        return results
 
     monkeypatch.setattr("jepalib.cli.run_benchmark", record)
     command = ["benchmark", "imagenet100", "ijepa", "--experiment_name", "run"]
     command += ["--path_to_data", str(tmp_path), "--working_directory", str(tmp_path)]
     main([*command, "--seeds", "1"])
+    assert "| a (trained) | ijepa | 1 |" in capsys.readouterr().out
     main([*command, "--seeds", "2", "0"])
+    assert "| a (trained) | ijepa | 3 |" in capsys.readouterr().out
     main(command)
 
     with pytest.raises(SystemExit):

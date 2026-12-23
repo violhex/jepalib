@@ -20,6 +20,7 @@ def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     checkpoint = tmp_path / "earlier" / "seed_0" / "checkpoint_20"
     checkpoint.mkdir(parents=True)
     (checkpoint / "model.safetensors").write_text("earlier")
+    (tmp_path / "earlier" / "plan.json").touch()
     monkeypatch.setenv("PATH", f"{stub.parent}:{os.defpath}")
     monkeypatch.setenv("DATA_DIR", "data")
     monkeypatch.setenv("RESULTS_DIR", "results")
@@ -65,6 +66,13 @@ def test_an_earlier_run_never_mixes_with_another(folder: Path) -> None:
     assert "already exists" in result.stderr
     assert "--seeds" not in result.stdout
     assert weights.read_text() == "other"
+
+
+def test_an_earlier_run_needs_its_plan(folder: Path) -> None:
+    (folder / "earlier/plan.json").unlink()
+    result = run_script(folder, "ijepa", "0")
+    assert result.returncode == 1 and "no plan.json" in result.stderr
+    assert not (folder / "results/ijepa").exists()
 
 
 def test_an_earlier_run_can_lie_in_the_results_folder(
