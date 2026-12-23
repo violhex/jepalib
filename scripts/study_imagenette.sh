@@ -16,11 +16,10 @@ mkdir -p data work_dir "$results"
 uv sync --frozen --no-dev --extra tune --no-progress
 uv run --no-sync jepalib study check "$study" "$step"
 
-if [[ ! -d $source ]]; then
-    curl -fsSL --retry 5 https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz | tar -xz -C data
-fi
+bash "$(dirname "$0")/fetch_imagenette.sh" 320
 tuning=data/imagenette_dev
-if [[ $step != confirm && ! -d $tuning ]]; then
+if [[ $step != confirm && ! -f $tuning/dataset.json ]]; then
+    rm -rf "$tuning"
     uv run --no-sync jepalib prepare "$source" --output "$tuning" --dev_images_per_class 150
 fi
 case $step in

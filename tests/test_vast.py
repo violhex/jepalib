@@ -279,23 +279,72 @@ def test_interrupted_upload_is_not_published(
 ) -> None:
     folder = tmp_path / "models"
     folder.mkdir()
-    (folder / "a.txt").write_text("a")
-    (folder / "b.txt").write_text("b")
-    add = tarfile.TarFile.addfile
+    for name in ("a.txt", "b.txt"):
+        (folder / name).write_text(name)
     machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
 
-    def stop(self: tarfile.TarFile, member: tarfile.TarInfo, file: Any = None) -> None:
-        if member.name.endswith("b.txt"):
-            raise OSError("cannot read the next file")
-        add(self, member, file)
+    def add_one_file(self: tarfile.TarFile, name: Path, arcname: str) -> None:
+        with (folder / "a.txt").open("rb") as file:
+            self.addfile(self.gettarinfo(arcname="./a.txt", fileobj=file), file)
+        raise OSError("cannot read the next file")
 
     with monkeypatch.context() as patch:
-        patch.setattr(tarfile.TarFile, "addfile", stop)
+        patch.setattr(tarfile.TarFile, "add", add_one_file)
         with pytest.raises(OSError, match="next file"):
-            machine.upload(folder)
+            machine.upload(folder, 60)
+    assert (tmp_path / "upload.part" / "a.txt").read_text() == "a.txt"
     assert not (tmp_path / "upload").exists()
-    machine.upload(folder)
-    assert {path.name for path in (tmp_path / "upload").iterdir()} == {"a.txt", "b.txt"}
+
+    machine.upload(folder, 60)
+    assert sorted(path.name for path in (tmp_path / "upload").iterdir()) == ["a.txt", "b.txt"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
+@pytest.mark.usefixtures("local_ssh")
+def test_changed_folder_is_not_published(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "config.json").write_text("{}")
+    add = tarfile.TarFile.add
+
+    def add_then_change(self: tarfile.TarFile, *args: Any, **options: Any) -> None:
+        add(self, *args, **options)
+        (folder / "config.json").write_text('{"depth": 6}')
+
+    monkeypatch.setattr(tarfile.TarFile, "add", add_then_change)
+    with pytest.raises(OSError, match="changed while it was sent"):
+        vast.Machine("host", 22, tmp_path / "key", tmp_path).upload(folder, 60)
+    assert not (tmp_path / "upload").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
+@pytest.mark.usefixtures("local_ssh")
+def test_stalled_upload_is_given_up(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "model.safetensors").write_bytes(bytes(5_000_000))
+    monkeypatch.setattr(vast.Machine, "run", lambda self, command: "")
+    (tmp_path / "bin" / "ssh").write_text("#!/bin/bash\nexec sleep 30\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        vast.Machine("host", 22, tmp_path / "key", tmp_path).upload(folder, 0.5)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
+@pytest.mark.usefixtures("local_ssh")
+def test_full_disk_is_reported_with_its_exit_code(vast: ModuleType, tmp_path: Path) -> None:
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "model.safetensors").write_bytes(bytes(5_000_000))
+    (tmp_path / "bin" / "tar").write_text("#!/bin/bash\nexit 2\n")
+    (tmp_path / "bin" / "tar").chmod(0o755)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        vast.Machine("host", 22, tmp_path / "key", tmp_path).upload(folder, 60)
+    assert error.value.returncode == 2
+    assert not (tmp_path / "upload").exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
@@ -306,11 +355,13 @@ def test_upload_arrives_completely(vast: ModuleType, tmp_path: Path) -> None:
     model.write_bytes(bytes(range(256)) * 1000)
     machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
     original = model.read_bytes()
-    machine.upload(tmp_path / "models")
+    machine.upload(tmp_path / "models", 60)
     model.write_bytes(b"changed after the first upload")
-    machine.upload(tmp_path / "models")
+    (tmp_path / "models" / "new.txt").touch()
+    machine.upload(tmp_path / "models", 60)
     copy = tmp_path / "upload" / "seed0" / "last" / "model.safetensors"
     assert copy.read_bytes() == original
+    assert [path for path in (tmp_path / "upload").rglob("*") if path.is_file()] == [copy]
 
 
 @pytest.mark.parametrize(
@@ -399,6 +450,7 @@ def test_transfers_count_towards_budget_and_disk(
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast.Dataset, "gigabytes", lambda self: 5.1)
     monkeypatch.setattr(vast, "watch", watch)
+    monkeypatch.setattr(vast, "_has_file", lambda commit, path: True)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "models" / "seed0").mkdir(parents=True)
     with (tmp_path / "models" / "seed0" / "model.safetensors").open("wb") as file:
@@ -444,6 +496,41 @@ def test_transfers_count_towards_budget_and_disk(
         assert saved.upload == str(tmp_path / "models")
 
 
+def test_commit_without_the_fetcher_is_not_rented_for(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeVast()
+    create = Mock()
+    monkeypatch.setattr(client, "create_instance", create)
+    monkeypatch.setattr(client, "show_user", lambda: {"credit": 9.0}, raising=False)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast.Dataset, "gigabytes", lambda self: 1.0)
+    monkeypatch.setattr(vast, "_has_file", lambda commit, path: False)
+    argv = [
+        "--output",
+        str(tmp_path),
+        "run",
+        "--name",
+        "run",
+        "--exploratory",
+        "--commit",
+        "abc",
+        "--max_cost",
+        "5",
+    ]
+    argv += ["--dataset", "s3://bucket/images.tar", "--dataset_sha256", SHA256, "--", "job.sh"]
+    assert vast.main(argv) == 1
+    create.assert_not_called()
+
+
+def test_files_are_found_in_commits(vast: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    git = Mock(side_effect=[Mock(returncode=0), Mock(returncode=128)])
+    monkeypatch.setattr(vast.subprocess, "run", git)
+    assert vast._has_file("abc", vast.FETCHER)
+    assert not vast._has_file("abc", vast.FETCHER)
+    assert git.call_args.args[0][-1] == "abc:scripts/fetch_dataset.sh"
+
+
 def test_watch_resumes_transfers_before_polling(
     vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -467,30 +554,31 @@ def test_watch_resumes_transfers_before_polling(
     assert vast.main(["--output", str(tmp_path), "watch", "run"]) == 4
     assert [call[0] for call in machine.mock_calls[:3]] == ["send_link", "upload", "exit_code"]
     machine.send_link.assert_called_once_with(saved.dataset)
-    machine.upload.assert_called_once_with(tmp_path / "models")
+    machine.upload.assert_called_once_with(tmp_path / "models", 1)
     assert not client.rented
 
 
-def test_failed_transfer_destroys_rental_before_polling(
-    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("problem", [subprocess.CalledProcessError(2, "ssh"), OSError("gone")])
+def test_refused_inputs_end_the_run(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: Exception
 ) -> None:
     client = FakeVast()
     saved = replace(rental(vast, 60), upload=str(tmp_path / "models"))
     machine = Mock()
-    machine.upload.side_effect = subprocess.CalledProcessError(1, "ssh")
+    machine.upload.side_effect = problem
+    machine.exit_code.return_value = None
     monkeypatch.setattr(vast, "connect", lambda *args: machine)
 
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(type(problem)):
         vast.watch(client, saved, tmp_path / "key", tmp_path)
     assert machine.upload.call_count == vast.TRANSFER_TRIES
-    machine.exit_code.assert_not_called()
     assert not client.rented
 
 
 @pytest.mark.parametrize(
-    "problem", [subprocess.TimeoutExpired("ssh", 300), BrokenPipeError("connection lost")]
+    "problem", [subprocess.TimeoutExpired("ssh", 300), subprocess.CalledProcessError(255, "ssh")]
 )
-def test_lost_connection_repeats_the_transfer(
+def test_lost_connection_does_not_end_the_run(
     vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: Exception
 ) -> None:
     client = FakeVast()
@@ -501,14 +589,17 @@ def test_lost_connection_repeats_the_transfer(
         dataset=dataset(vast),
         upload=str(tmp_path / "models"),
     )
+    outage = 2 * vast.TRANSFER_TRIES
     machine = Mock()
-    machine.send_link.side_effect = [problem, None, None]
+    machine.send_link.side_effect = [problem] * outage + [None] * 2
     machine.upload.side_effect = [problem, None]
-    machine.exit_code.return_value = 0
+    machine.exit_code.side_effect = [None] * (outage + 2) + [0]
     monkeypatch.setattr(vast, "connect", lambda *args: machine)
+
     assert vast.watch(client, saved, tmp_path / "key", tmp_path) == 0
-    assert machine.send_link.call_count == 3
+    assert machine.send_link.call_count == outage + 2
     assert machine.upload.call_count == 2
+    assert machine.sync_results.call_count == outage + 3
 
 
 def test_ready_dataset_does_not_request_another_link(
@@ -574,6 +665,46 @@ def test_startup_gates_job_on_dataset_fetch(
     else:
         assert result.returncode == 7
         assert not result.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")
+def test_job_waits_for_the_upload(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upload = tmp_path / "upload"
+    monkeypatch.setattr(vast, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(vast, "UPLOAD_DIR", str(upload))
+    (tmp_path / "jepalib").mkdir()
+    (tmp_path / "jepalib" / "job.sh").write_text("echo job >> ../calls\n")
+    startup = vast.startup_script("abc", ["job.sh"], 1, None, True)
+    job = startup.split("<<'JOB'\n", 1)[1].split("\nJOB\n", 1)[0]
+    arrive = f"[[ $(wc -l < {tmp_path}/calls) == 2 ]] && mkdir {upload}"
+    sleep = f"sleep() {{ echo wait >> {tmp_path}/calls; {arrive}; :; }}"
+    stubs = f"git() {{ :; }}; uv() {{ :; }}; {sleep};\n"
+
+    subprocess.run(["bash", "-c", stubs + job], cwd=tmp_path, check=True, timeout=5)
+    assert (tmp_path / "calls").read_text().split() == ["wait", "wait", "job"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")
+def test_dataset_fetch_gives_up_after_three_attempts(tmp_path: Path) -> None:
+    link = tmp_path / "link"
+    link.write_text("url")
+    curl = tmp_path / "bin" / "curl"
+    curl.parent.mkdir()
+    curl.write_text("#!/bin/bash\necho attempt >> attempts\nexit 1\n")
+    curl.chmod(0o755)
+    result = subprocess.run(
+        ["bash", VAST_SCRIPT.with_name("fetch_dataset.sh"), link, SHA256, tmp_path / "dataset"],
+        cwd=tmp_path,
+        env={"PATH": f"{curl.parent}:{os.defpath}", "RETRY_WAIT": "0"},
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    assert (tmp_path / "attempts").read_text().split() == ["attempt"] * 3
+    assert not list(tmp_path.glob("dataset*"))
+    assert not link.exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")

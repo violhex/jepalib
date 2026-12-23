@@ -20,11 +20,8 @@ train_data=data/imagenette2-${TRAIN_SIZE:-320}
 model=(--img_size 128 --patch_size 8 --small_crop_size 48 --encoder_embed_dim 384 --encoder_num_heads 6)
 mkdir -p data work_dir "$results"
 
-for folder in "$data" "$train_data"; do
-    if [[ ! -d $folder ]]; then
-        url=https://s3.amazonaws.com/fast-ai-imageclas/$(basename "$folder").tgz
-        curl -fsSL --retry 5 "$url" | tar -xz -C data
-    fi
+for size in 320 "${TRAIN_SIZE:-320}"; do
+    bash "$(dirname "$0")/fetch_imagenette.sh" "$size"
 done
 uv run --no-sync python scripts/describe_images.py "$train_data" | tee "$results/dataset.json"
 
