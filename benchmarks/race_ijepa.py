@@ -9,9 +9,10 @@ score all models. Two equal implementations should differ by no more than their 
     bash scripts/fetch_imagenette.sh 320
     uv run python benchmarks/race_ijepa.py ijepa data/imagenette2-320 work_dir/race
 
-Finished runs are kept, so the same command continues after a stop. A folder holds runs of one setup:
-the script stops if the settings, the images, either code or the kind of device changed. The scores say nothing about the
-paper's: those need ImageNet-1K. Meta's code is licensed for non-commercial use (CC BY-NC 4.0).
+Finished runs are kept, so the same command continues after a stop. A folder holds runs of one
+setup: the script stops if the settings, the images, either code or the kind of device changed. The
+scores say nothing about the paper's: those need ImageNet-1K. Meta's code is licensed for
+non-commercial use (CC BY-NC 4.0).
 """
 
 import hashlib
