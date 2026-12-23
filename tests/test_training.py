@@ -227,11 +227,15 @@ def test_a_gradient_scaler_skips_an_overflow_without_stopping_the_run(
     assert all(value.isfinite().all() for value in model.state_dict().values())
 
 
-def test_deepspeed_is_refused(
-    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("backend", [DistributedType.DEEPSPEED, DistributedType.FSDP])
+def test_backends_that_hide_the_step_are_refused(
+    tiny_config: IJEPAConfig,
+    training_config: TrainingConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: DistributedType,
 ) -> None:
-    monkeypatch.setattr(Accelerator, "distributed_type", DistributedType.DEEPSPEED)
-    with pytest.raises(ValueError, match="DeepSpeed"):
+    monkeypatch.setattr(Accelerator, "distributed_type", backend)
+    with pytest.raises(ValueError, match="does not support"):
         Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
 
 

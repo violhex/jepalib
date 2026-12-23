@@ -61,14 +61,16 @@ class Trainer[ConfigT]:
             on_epoch_end: Function called on every process after each epoch, or None.
 
         Raises:
-            ValueError: If the dataset is smaller than one batch, or if DeepSpeed is used. DeepSpeed
-                changes the weights during the backward pass, before a step can be checked.
+            ValueError: If the dataset is smaller than one batch, or if DeepSpeed or FSDP is used.
+                DeepSpeed changes the weights before a step can be checked, and FSDP measures
+                gradients only for whole models, while some variants train a part.
         """
         self.config = config
         self.on_epoch_end = on_epoch_end
         self.accelerator = self._build_accelerator(recipe.name, model_config)
-        if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
-            raise ValueError("training does not support DeepSpeed")
+        backend = self.accelerator.distributed_type
+        if backend in (DistributedType.DEEPSPEED, DistributedType.FSDP):
+            raise ValueError(f"training does not support {backend.value}")
 
         if self.accelerator.is_main_process:
             save_run_config(recipe.name, model_config, config)
@@ -314,12 +316,12 @@ class Trainer[ConfigT]:
         Raises:
             FloatingPointError: Always.
         """
+        modules = [self._first_non_finite_module(batch) for batch in batches]
         if self.config.save_failed_step and self.accelerator.is_main_process:
             path = self.config.run_dir / FAILURE_NAME
             torch.save({"model": self.model.state_dict(), "batches": batches}, path)
             logger.error("saved the weights and batches of the failed step to %s", path)
 
-        modules = [self._first_non_finite_module(batch) for batch in batches]
         origin = next(
             (
                 f"the output of {module} in batch {index} of the step"

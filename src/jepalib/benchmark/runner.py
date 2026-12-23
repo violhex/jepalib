@@ -30,7 +30,7 @@ from jepalib.evaluation import (
     score_linear,
 )
 from jepalib.training import EpochResult, TrainingConfig, train
-from jepalib.training.checkpoints import checkpoint_epoch
+from jepalib.training.checkpoints import checkpoint_epoch, checkpoint_name
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +171,9 @@ def run_benchmark[ConfigT](
         path = seed_config.run_dir / RESULT_NAME
         if path.exists():
             logger.info("seed %d is already finished", seed)
+            weights = seed_config.run_dir / checkpoint_name(plan.epochs - 1) / "model.safetensors"
+            if not weights.exists():
+                logger.warning("its result is kept, but its trained weights are not in %s", weights)
             results.append(read_result(path))
             continue
         result = _run_seed(recipe, model_config, seed_config, protocol, plan, seed)

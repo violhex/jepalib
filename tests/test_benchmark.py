@@ -244,7 +244,10 @@ def benchmark_config(source: Path, tmp_path: Path) -> TrainingConfig:
 
 
 def test_benchmark_spends_the_budget_and_continues(
-    tiny_config: IJEPAConfig, benchmark_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+    tiny_config: IJEPAConfig,
+    benchmark_config: TrainingConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     recipe = jepalib.get_recipe("ijepa")
     first = run_benchmark(recipe, tiny_config, benchmark_config, TINY, [0])
@@ -270,6 +273,11 @@ def test_benchmark_spends_the_budget_and_continues(
     monkeypatch.setattr("jepalib.benchmark.runner.train", fail)
     assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
     assert find_results([benchmark_config.working_directory]) == results
+    assert "trained weights are not in" not in caplog.text
+    last = benchmark_config.run_dir / "seed_0" / f"checkpoint_{plan['epochs'] - 1}"
+    (last / "model.safetensors").unlink()
+    assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
+    assert caplog.text.count("trained weights are not in") == 1
 
     path = benchmark_config.run_dir / "seed_1" / "result.json"
     path.unlink()
@@ -352,6 +360,8 @@ def test_compare_does_not_call_a_run_learned_before_all_seeds() -> None:
     assert compare([make_result(0, 0.1)]).endswith("| no (k-NN, linear, attentive) |")
     older = [make_result(seed, 0.3, planned_seeds=None) for seed in range(2)]
     assert compare(older).endswith("| seeds unknown |")
+    continued = [make_result(0, 0.3, planned_seeds=None, settings_digest=None), results[1]]
+    assert compare(continued).endswith("| seeds unknown |")
 
 
 def test_compare_refuses_a_run_put_together_from_different_settings() -> None:
