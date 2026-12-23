@@ -1,0 +1,12 @@
+{
+  "lejepa_imagenette_knn": [
+    { "seed": 0, "untrained": 26.6, "sigreg": 80.0, "no_sigreg": 30.8 },
+    { "seed": 1, "untrained": 27.4, "sigreg": 81.0, "no_sigreg": 28.6 },
+    { "seed": 2, "untrained": 24.8, "sigreg": 80.8, "no_sigreg": 20.6 }
+  ],
+  "vjepa_moving_squares_linear": [
+    { "seed": 0, "untrained": 61.5, "vjepa": 80.1, "no_guard": 12.2 },
+    { "seed": 1, "untrained": 60.8, "vjepa": 86.6, "no_guard": 14.2 },
+    { "seed": 2, "untrained": 61.0, "vjepa": 83.3, "no_guard": 15.2 }
+  ]
+}

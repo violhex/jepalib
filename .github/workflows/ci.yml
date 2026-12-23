@@ -22,3 +22,7 @@ jobs:
         run: uv run pytest
       - name: Build
         run: uv build
+      - name: Papers
+        run: |
+          uv run --no-project scripts/paper.py papers/first-results
+          uv run --no-project scripts/paper.py papers/first-results --template jmlr
