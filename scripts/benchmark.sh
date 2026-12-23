@@ -3,6 +3,9 @@
 #
 # Usage: scripts/benchmark.sh VARIANT SEED...
 # Reads a folder written by `jepalib prepare` from $DATA_DIR (default: $DATASET_DIR/imagenet100).
+# The images of a batch depend on the number of loading processes, so it is always 24, whatever the
+# machine, unless $WORKERS says otherwise.
+# Continues an earlier run if $UPLOAD_DIR holds its plan.json and seed folders.
 # PROTOCOL=smoke tries the script on Imagenette without a GPU.
 # Everything goes to $RESULTS_DIR (default: results), so that checkpoints are copied away during the
 # run. A seed that fails continues once from its last checkpoint. That repeats the same batches, so
@@ -22,8 +25,9 @@ if [[ ! -f $data/dataset.json ]]; then
     exit 1
 fi
 
-workers=$(nproc)
-if ((workers > 24)); then workers=24; fi
+if [[ -n ${UPLOAD_DIR:-} ]]; then
+    cp -rn "$UPLOAD_DIR/." "$run/"
+fi
 
 df -h /dev/shm .
 if command -v nvidia-smi >/dev/null; then
@@ -40,7 +44,7 @@ train() {
         --path_to_data "$data" \
         --working_directory "$results" \
         --save_checkpoint_interval 20 \
-        --num_workers "$workers" \
+        --num_workers "${WORKERS:-24}" \
         --seeds "$1" 2>&1 | stdbuf -oL tr '\r' '\n' | tee -a "$results/${variant}_seed$1.log"
 }
 
