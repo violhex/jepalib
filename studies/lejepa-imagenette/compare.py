@@ -7,10 +7,10 @@
 # ///
 """Compare our LeJEPA with the authors' recipe and with stable-pretraining.
 
-Clone both repositories at the commits below and download the 160 px Imagenette. Then:
+Clone both repositories at the commits below and download the 320 px Imagenette. Then:
 
     uv run studies/lejepa-imagenette/compare.py --lejepa ../lejepa \
-        --stable_pretraining ../stable-pretraining --images ../imagenette2-160
+        --stable_pretraining ../stable-pretraining --images ../imagenette2-320
 
 The authors describe views, optimizer, and schedule in their README, publish SIGReg as a package,
 and use the Vision Transformer of timm. The reference puts these together. Both models start from
@@ -343,7 +343,7 @@ def compare_crops(arm: Any, images: Path) -> list[dict[str, Any]]:
 
     Args:
         arm: Arm of the study, whose flags configure our crops.
-        images: The 160 px Imagenette.
+        images: The 320 px Imagenette.
 
     Returns:
         One row per statistic and crop size.
@@ -518,7 +518,7 @@ def main() -> None:
             study,
             rows,
             command="uv run studies/lejepa-imagenette/compare.py --lejepa LEJEPA "
-            "--stable_pretraining STABLE_PRETRAINING --images IMAGENETTE_160",
+            "--stable_pretraining STABLE_PRETRAINING --images IMAGENETTE_320",
             reference=f"https://github.com/rbalestr-lab/lejepa at {LEJEPA_COMMIT}",
             differences=DIFFERENCES,
             not_checked=NOT_CHECKED,
