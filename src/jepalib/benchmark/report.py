@@ -69,7 +69,7 @@ def compare(results: Sequence[SeedResult]) -> str:
     for (run_name, variant), seeds in sorted(runs.items()):
         if len({result.seed for result in seeds}) != len(seeds):
             raise ValueError(f"run {run_name} holds the same seed twice")
-        if len({result.settings_digest for result in seeds} - {None}) > 1:
+        if len({result.settings_digest for result in seeds}) != 1:
             raise ValueError(f"run {run_name} mixes results of different settings")
         if len({result.epochs for result in seeds}) != 1:
             raise ValueError(f"run {run_name} mixes results of different training lengths")

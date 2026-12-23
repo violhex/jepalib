@@ -111,6 +111,7 @@ class Plan:
         images_per_epoch: Number of training images.
         epochs: Number of epochs that fit the compute budget.
         warmup_epochs: Number of those epochs that warm up the learning rate.
+        num_workers: Number of data loading processes, or None in older files.
     """
 
     protocol_digest: str
@@ -120,6 +121,7 @@ class Plan:
     images_per_epoch: int
     epochs: int
     warmup_epochs: int
+    num_workers: int | None = None
 
 
 def run_benchmark[ConfigT](
@@ -177,9 +179,7 @@ def run_benchmark[ConfigT](
             results.append(read_result(path))
             continue
         result = _run_seed(recipe, model_config, seed_config, protocol, plan, seed)
-        unfinished = path.with_suffix(".tmp")
-        unfinished.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
-        unfinished.replace(path)
+        _write_record(path, result)
         results.append(result)
     return results
 
@@ -381,6 +381,13 @@ def _make_plan[ConfigT](
                 f"{training_config.run_dir} holds a run with other settings, protocol, or data, "
                 "choose another experiment_name"
             )
+        if plan.num_workers not in (None, training_config.num_workers):
+            logger.warning(
+                "the run began with %d data loading processes and continues with %d, so its "
+                "batches will differ from those of an uninterrupted run",
+                plan.num_workers,
+                training_config.num_workers,
+            )
         return plan
 
     flops_per_image = measure_cost(recipe, model_config, training_config)
@@ -396,15 +403,28 @@ def _make_plan[ConfigT](
         images_per_epoch=dataset.num_images["train"],
         epochs=epochs,
         warmup_epochs=max(1, round(warmup)) if warmup > 0 else 0,
+        num_workers=training_config.num_workers,
     )
     training_config.run_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(plan), indent=2), encoding="utf-8")
+    _write_record(path, plan)
     logger.info(
         "checks passed, %.2f GFLOPs per image, so the budget is %d epochs per seed",
         flops_per_image / 1e9,
         epochs,
     )
     return plan
+
+
+def _write_record(path: Path, record: Plan | SeedResult) -> None:
+    """Write a JSON file that is either complete or missing.
+
+    Args:
+        path: File to write.
+        record: Content of the file.
+    """
+    unfinished = path.with_suffix(".tmp")
+    unfinished.write_text(json.dumps(asdict(record), indent=2), encoding="utf-8")
+    unfinished.replace(path)
 
 
 def _run_seed[ConfigT](

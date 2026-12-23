@@ -279,6 +279,10 @@ def test_benchmark_spends_the_budget_and_continues(
     assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
     assert caplog.text.count("trained weights are not in") == 1
 
+    more_workers = replace(benchmark_config, num_workers=benchmark_config.num_workers + 1)
+    assert run_benchmark(recipe, tiny_config, more_workers, TINY) == results
+    assert "batches will differ" in caplog.text
+
     path = benchmark_config.run_dir / "seed_1" / "result.json"
     path.unlink()
     partial = path.parent / "checkpoint_999"
@@ -360,8 +364,6 @@ def test_compare_does_not_call_a_run_learned_before_all_seeds() -> None:
     assert compare([make_result(0, 0.1)]).endswith("| no (k-NN, linear, attentive) |")
     older = [make_result(seed, 0.3, planned_seeds=None) for seed in range(2)]
     assert compare(older).endswith("| seeds unknown |")
-    continued = [make_result(0, 0.3, planned_seeds=None, settings_digest=None), results[1]]
-    assert compare(continued).endswith("| seeds unknown |")
 
 
 def test_compare_does_not_rank_variants() -> None:
@@ -373,7 +375,9 @@ def test_compare_does_not_rank_variants() -> None:
     assert "rank the methods" not in compare([low])
 
 
-@pytest.mark.parametrize("changes", [{"settings_digest": "other"}, {"epochs": 4}])
+@pytest.mark.parametrize(
+    "changes", [{"settings_digest": "other"}, {"settings_digest": None}, {"epochs": 4}]
+)
 def test_compare_refuses_a_run_put_together_from_different_ones(changes: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="mixes results of different"):
         compare([make_result(0, 0.3), make_result(1, 0.3, **changes)])

@@ -8,6 +8,8 @@
 # Continues an earlier run if $UPLOAD_DIR holds its plan.json and seed folders. $RESULTS_DIR must not
 # hold a run of this variant then, so that two runs never mix. The files are linked, not copied, if
 # both folders are on one disk.
+# SAVE_FAILED_STEP=1 keeps the weights and training images of a step whose loss or gradient is not
+# finite in the seed's folder. That is off by default, because datasets can forbid copies.
 # PROTOCOL=smoke tries the script on Imagenette without a GPU.
 # Everything goes to $RESULTS_DIR (default: results), so that checkpoints are copied away during the
 # run. A seed that fails continues once from its last checkpoint. That repeats the same batches, so
@@ -59,7 +61,7 @@ train() {
         --path_to_data "$data" \
         --working_directory "$results" \
         --save_checkpoint_interval 20 \
-        --save_failed_step \
+        ${SAVE_FAILED_STEP:+--save_failed_step} \
         --num_workers "${WORKERS:-24}" \
         --seeds "$1" 2>&1 | stdbuf -oL tr '\r' '\n' | tee -a "$results/${variant}_seed$1.log"
 }

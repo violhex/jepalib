@@ -1,6 +1,5 @@
 """Training loop shared by every variant."""
 
-import copy
 import logging
 import math
 from collections.abc import Callable, Mapping
@@ -277,19 +276,20 @@ class Trainer[ConfigT]:
         """Say whether a step may change the weights.
 
         With fp16, gradients overflow now and then. The gradient scaler then skips the step and
-        lowers its scale, so only the loss counts. The rest of the step still happens, such as the
-        update of I-JEPA's target encoder, because Meta's training loop does the same.
+        halves its scale. The rest of the step still happens, such as the update of I-JEPA's target
+        encoder, because Meta's training loop does the same. Once the scale is below one, scaling
+        cannot be what makes the gradient overflow, so the step counts as broken.
 
         Args:
             loss: Loss of the step.
             grad_norm: Gradient norm of the step.
 
         Returns:
-            Whether the loss is finite, and the gradient too unless a scaler looks after it.
+            Whether the loss is finite, and the gradient too unless a scaler can still help.
         """
-        if self.accelerator.scaler is not None:
-            return math.isfinite(loss)
-        return math.isfinite(loss) and math.isfinite(grad_norm)
+        scaler = self.accelerator.scaler
+        can_rescale = scaler is not None and scaler.get_scale() >= 1
+        return math.isfinite(loss) and (math.isfinite(grad_norm) or can_rescale)
 
     def _clip_gradients(self) -> float:
         """Limit the gradient norm, if the configuration asks for it.
@@ -319,12 +319,14 @@ class Trainer[ConfigT]:
             FloatingPointError: Always.
         """
         is_saved = self.config.save_failed_step and self.accelerator.is_main_process
-        state = copy.deepcopy(self.model.state_dict()) if is_saved else None
+        state = {
+            name: value.to("cpu", copy=True)
+            for name, value in (self.model.state_dict().items() if is_saved else ())
+        }
         modules = [self._first_non_finite_module(batch) for batch in batches]
-        if state is not None:
-            path = self.config.run_dir / FAILURE_NAME
-            torch.save({"model": state, "batches": batches}, path)
-            logger.error("saved the weights and batches of the failed step to %s", path)
+        if is_saved:
+            self._save_failure({"model": state, "batches": batches})
+        self.accelerator.wait_for_everyone()
 
         origin = next(
             (
@@ -343,6 +345,23 @@ class Trainer[ConfigT]:
             f"epoch {epoch}, step {self.step}: loss={loss}, grad_norm={grad_norm}; not finite: "
             f"{origin}; {len(broken)} gradients" + (f", such as {broken[0]}" if broken else "")
         )
+
+    def _save_failure(self, record: dict[str, Any]) -> None:
+        """Save a failed step, or log why that did not work.
+
+        Args:
+            record: Weights and batches of the step.
+        """
+        path = self.config.run_dir / FAILURE_NAME
+        unfinished = path.with_suffix(".tmp")
+        try:
+            torch.save(record, unfinished)
+            unfinished.replace(path)
+        except OSError, RuntimeError:
+            unfinished.unlink(missing_ok=True)
+            logger.exception("could not save the failed step to %s", path)
+        else:
+            logger.error("saved the weights and batches of the failed step to %s", path)
 
     @torch.no_grad()
     def _first_non_finite_module(self, batch: Any) -> str | None:

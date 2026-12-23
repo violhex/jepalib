@@ -40,6 +40,14 @@ def test_an_earlier_run_continues_in_an_empty_folder(folder: Path) -> None:
     assert weights.read_text() == "earlier"
     assert weights.samefile(folder / "earlier/seed_0/checkpoint_20/model.safetensors")
     assert "--seeds 0\n" in result.stdout
+    assert "--save_failed_step" not in result.stdout
+
+
+def test_a_failed_step_is_only_saved_when_asked_for(
+    folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAVE_FAILED_STEP", "1")
+    assert "--save_failed_step" in run_script(folder, "ijepa", "0").stdout
 
 
 def test_an_earlier_run_never_mixes_with_another(folder: Path) -> None:
