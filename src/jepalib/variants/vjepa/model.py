@@ -158,6 +158,12 @@ class VJEPA(JEPAModel):
         errors = (predictions.float() - targets).abs().mean(-1)
         return errors.unflatten(1, (-1, grid_size**2)).mean(-1)
 
+    @property
+    @override
+    def max_feature_layers(self) -> int:
+        """Largest num_layers that encode accepts, the depth of the encoder."""
+        return self.config.encoder.depth
+
     @override
     def trainable_parameters(self) -> list[nn.Parameter]:
         """List the parameters of the context encoder and the predictor.

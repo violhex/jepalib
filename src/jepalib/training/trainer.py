@@ -66,10 +66,10 @@ class Trainer[ConfigT]:
 
         Raises:
             ValueError: If the dataset is smaller than one batch.
-            FileExistsError: If the run folder holds checkpoints of a model with other settings.
+            FileExistsError: If the run folder holds weights of a model with other settings.
         """
-        if config.resume_from_checkpoint is None:
-            check_run_folder(recipe.name, model_config, config.run_dir)
+        resuming = config.resume_from_checkpoint is not None
+        check_run_folder(recipe.name, model_config, config.run_dir, resuming=resuming)
         self.config = config
         self.on_epoch_end = on_epoch_end
         self.accelerator = self._build_accelerator(recipe.name, model_config)

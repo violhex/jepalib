@@ -105,7 +105,11 @@ def collect_features[ConfigT](
             that many layers.
     """
     config = config if config is not None else FeatureConfig()
-    model.check_feature_layers(config.feature_layers)
+    if config.feature_layers > model.max_feature_layers:
+        raise ValueError(
+            f"this model has features of at most {model.max_feature_layers} layers, got "
+            f"feature_layers={config.feature_layers}"
+        )
     train_set = recipe.build_eval_dataset(model_config, path_to_data, "train")
     val_set = recipe.build_eval_dataset(model_config, path_to_data, config.val_split)
     if train_set.classes != val_set.classes:
@@ -184,8 +188,8 @@ def _encode(
 
     Returns:
         The mean of the tokens that the model summarizes a sample with, with shape
-        (N, num_layers * D), and all half-precision tokens with shape (N, T, num_layers * D) or
-        None, on the CPU.
+        (N, num_layers * D), or (N, class_token_dim) for a model with a class head. Then all
+        half-precision tokens with shape (N, T, num_layers * D) or None. Both are on the CPU.
     """
     device = next(model.parameters()).device
     was_training = model.training
@@ -193,16 +197,18 @@ def _encode(
     features: list[Tensor] = []
     tokens: Tensor | None = None
     start = 0
-    for images, _ in loader:
-        encoded = model.encode_tokens(images.to(device), num_layers)
-        features.append(model.summarize_tokens(encoded).float().mean(1).cpu())
-        if keep_tokens:
-            if tokens is None:
-                num_samples = len(cast(Sized, loader.dataset))
-                tokens = torch.empty(num_samples, *encoded.shape[1:], dtype=torch.float16)
-            tokens[start : start + len(encoded)] = encoded.float().cpu()
-            start += len(encoded)
-    model.train(was_training)
+    try:
+        for images, _ in loader:
+            encoded = model.encode_tokens(images.to(device), num_layers)
+            features.append(model.summarize_tokens(encoded).float().mean(1).cpu())
+            if keep_tokens:
+                if tokens is None:
+                    num_samples = len(cast(Sized, loader.dataset))
+                    tokens = torch.empty(num_samples, *encoded.shape[1:], dtype=torch.float16)
+                tokens[start : start + len(encoded)] = encoded.float().cpu()
+                start += len(encoded)
+    finally:
+        model.train(was_training)
     return torch.cat(features), tokens
 
 

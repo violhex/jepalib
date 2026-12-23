@@ -111,12 +111,10 @@ class JEPAModel(nn.Module, ABC):
         """
         return tokens
 
-    def check_feature_layers(self, num_layers: int) -> None:
-        """Refuse a number of layers that encode cannot return, before any data is loaded.
-
-        Args:
-            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
-        """
+    @property
+    @abstractmethod
+    def max_feature_layers(self) -> int:
+        """Largest num_layers that encode accepts."""
 
     @abstractmethod
     def trainable_parameters(self) -> list[nn.Parameter]:

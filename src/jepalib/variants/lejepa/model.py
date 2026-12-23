@@ -150,7 +150,8 @@ class LeJEPA(JEPAModel):
         Raises:
             ValueError: If several layers are requested from a model with a class token.
         """
-        self.check_feature_layers(num_layers)
+        if self.class_head is not None and num_layers != 1:
+            raise ValueError("a LeJEPA with a class token only has features of the last layer")
         return self.encoder(images, num_layers=num_layers)
 
     @override
@@ -166,21 +167,11 @@ class LeJEPA(JEPAModel):
         """
         return tokens if self.class_head is None else self.class_head(tokens[:, :1])
 
+    @property
     @override
-    def check_feature_layers(self, num_layers: int) -> None:
-        """Refuse several layers with a class token, whose head only fits the last one.
-
-        Args:
-            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
-
-        Raises:
-            ValueError: If several layers are requested from a model with a class token.
-        """
-        if self.class_head is not None and num_layers != 1:
-            raise ValueError(
-                "a LeJEPA with a class token only has features of the last layer, got "
-                f"feature_layers={num_layers}"
-            )
+    def max_feature_layers(self) -> int:
+        """Largest num_layers that encode accepts: a class head only fits the last layer."""
+        return 1 if self.class_head is not None else self.config.encoder.depth
 
     @override
     def trainable_parameters(self) -> list[nn.Parameter]:

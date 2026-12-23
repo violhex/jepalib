@@ -66,27 +66,34 @@ def save_run_config(variant: str, model_config: Any, training_config: TrainingCo
     path.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
 
 
-def check_run_folder(variant: str, model_config: Any, run_dir: Path) -> None:
-    """Refuse a new run whose model differs from the checkpoints already in its folder.
+def check_run_folder(variant: str, model_config: Any, run_dir: Path, *, resuming: bool) -> None:
+    """Refuse a run whose model differs from the weights already in its folder.
 
-    All checkpoints of a folder are read with its one configuration, which the new run replaces.
+    All weights of a folder are read with its one configuration, which the run replaces.
 
     Args:
         variant: Name of the variant.
         model_config: Configuration of the variant.
-        run_dir: Folder of the new run.
+        run_dir: Folder of the run.
+        resuming: Whether the run continues from a checkpoint in the folder.
 
     Raises:
-        FileExistsError: If the folder holds checkpoints of another model.
+        FileExistsError: If the folder holds weights of another model, or if a new run finds weights
+            without a configuration.
     """
-    checkpoint = next(run_dir.glob("checkpoint_*"), None)
-    if checkpoint is None or not (run_dir / CONFIG_NAME).is_file():
+    saved = next((path for path in run_dir.glob("*") if _holds_weights(path)), None)
+    if saved is None:
         return
-    recipe, earlier = load_recipe(checkpoint)
+    if not (run_dir / CONFIG_NAME).is_file():
+        if resuming:
+            return
+        raise FileExistsError(f"{run_dir} holds weights without {CONFIG_NAME}, choose another name")
+    recipe, earlier = load_recipe(saved)
     if (recipe.name, earlier) != (variant, model_config):
+        advice = "repeat its settings" if resuming else "choose another experiment_name"
         raise FileExistsError(
-            f"{run_dir} holds checkpoints of a model with other settings, choose another "
-            "experiment_name"
+            f"{run_dir} holds weights of a model with other settings, {advice}: "
+            f"saved {recipe.name} {earlier}, requested {variant} {model_config}"
         )
 
 
@@ -151,6 +158,18 @@ def load_model(checkpoint: str | Path) -> JEPAModel:
     model = recipe.build_model(config)
     model.load_state_dict(load_file(Path(checkpoint) / WEIGHTS_NAME))
     return model.eval()
+
+
+def _holds_weights(folder: Path) -> bool:
+    """Recognize a folder with a saved model.
+
+    Args:
+        folder: Folder inside a run folder.
+
+    Returns:
+        Whether it is a checkpoint of the trainer or was written by save_model.
+    """
+    return folder.name.startswith("checkpoint_") or (folder / WEIGHTS_NAME).is_file()
 
 
 def _build_dataclass[ConfigT](config_type: type[ConfigT], values: Mapping[str, Any]) -> ConfigT:
