@@ -9,8 +9,8 @@ score all models. Two equal implementations should differ by no more than their 
     bash scripts/fetch_imagenette.sh 320
     uv run python benchmarks/race_ijepa.py ijepa data/imagenette2-320 work_dir/race
 
-Finished runs are kept, so the same command continues after a stop, unless the images or either code
-changed in between. The scores say nothing about the
+Finished runs are kept, so the same command continues after a stop. A folder holds runs of one setup:
+the script stops if the settings, the images, either code or the kind of device changed. The scores say nothing about the
 paper's: those need ImageNet-1K. Meta's code is licensed for non-commercial use (CC BY-NC 4.0).
 """
 
@@ -20,6 +20,7 @@ import logging
 import os
 from argparse import ArgumentParser, RawDescriptionHelpFormatter
 from collections.abc import Sequence
+from itertools import product
 from pathlib import Path
 from statistics import fmean, stdev
 from typing import Any, cast
@@ -128,45 +129,34 @@ def main(argv: Sequence[str] | None = None) -> None:
     if torch.cuda.is_available():
         os.environ["ACCELERATE_MIXED_PRECISION"] = "bf16"
 
-    settings = {
-        **{name: getattr(args, name) for name in ("model", "epochs", "batch_size")},
-        "images": digest_images(args.data),
-        "meta_code": digest_code(args.source / "src"),
-        "jepalib_code": digest_code(),
-        "scripts": digest_code(Path(__file__).parent),
-    }
     samples = {
         "train_images_per_class": args.train_images,
         "val_images_per_class": args.val_images,
     }
-    records = {
-        (code, seed): {**settings, **samples, "code": code, "seed": seed}
-        for seed in args.seeds
-        for code in CODES
-    }
-    finished = {
-        run: json.loads(path.read_text())
-        for run in records
-        if (path := locate_scores(args.output, *run)).exists()
-    }
-    for run, saved in finished.items():
-        if saved["run"] != records[run]:
-            raise ValueError(
-                f"{locate_scores(args.output, *run)} comes from other settings, images or code, "
-                "use a new folder"
-            )
+    claim_folder(
+        args.output,
+        {
+            **{name: getattr(args, name) for name in ("model", "epochs", "batch_size")},
+            **samples,
+            "device": "cuda" if torch.cuda.is_available() else "cpu",
+            "images": digest_images(args.data),
+            "meta_code": digest_code(args.source / "src"),
+            "jepalib_code": digest_code(),
+            "scripts": digest_code(Path(__file__).parent),
+        },
+    )
 
     scores: dict[str, list[dict[str, float]]] = {code: [] for code in CODES}
     untrained = score(
         build_untrained(args.source, args.model), args.data, args.num_workers, samples
     )
     logger.info("untrained: %s", untrained)
-    for (code, seed), record in records.items():
-        if (code, seed) in finished:
-            scores[code].append(finished[code, seed]["scores"])
+    for seed, code in product(args.seeds, CODES):
+        path = args.output / f"{code}_seed{seed}.json"
+        if path.exists():
+            scores[code].append(json.loads(path.read_text()))
             continue
 
-        path = locate_scores(args.output, code, seed)
         config = TrainingConfig(
             experiment_name=path.stem,
             path_to_data=args.data,
@@ -185,7 +175,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         result = score(model, args.data, args.num_workers, samples)
         logger.info("%s, seed %d: %s", code, seed, result)
         unfinished = path.with_suffix(".part")
-        unfinished.write_text(json.dumps({"run": record, "scores": result}, indent=2))
+        unfinished.write_text(json.dumps(result, indent=2))
         unfinished.replace(path)
         scores[code].append(result)
 
@@ -198,18 +188,25 @@ def main(argv: Sequence[str] | None = None) -> None:
         logger.info("%s: jepalib is %+.1f points from Meta's code", probe, gap)
 
 
-def locate_scores(folder: Path, code: str, seed: int) -> Path:
-    """Name the file that holds the scores of a finished run.
+def claim_folder(folder: Path, setup: dict[str, Any]) -> None:
+    """Reserve a folder for runs of one setup, before anything is trained.
 
     Args:
-        folder: Folder of all runs.
-        code: Which code trained the model, one of CODES.
-        seed: Seed of the run.
+        folder: Folder for the runs and scores.
+        setup: Everything that has to be the same for all runs in the folder.
 
-    Returns:
-        The path of the file.
+    Raises:
+        ValueError: If the folder holds runs of another setup.
     """
-    return folder / f"{code}_seed{seed}.json"
+    path = folder / "setup.json"
+    if not path.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(setup, indent=2))
+        return
+    saved = json.loads(path.read_text())
+    changed = [name for name in setup if saved.get(name) != setup[name]]
+    if changed:
+        raise ValueError(f"{folder} holds runs with another {', '.join(changed)}, use a new folder")
 
 
 def build_untrained(source: Path, model: str) -> IJEPA:
