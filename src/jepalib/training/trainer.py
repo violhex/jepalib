@@ -70,14 +70,21 @@ class Trainer[ConfigT]:
             ValueError: If the dataset is smaller than one batch.
             FileExistsError: If the run folder holds weights of a model with other settings.
         """
+        self.config = config
+        self.on_epoch_end = on_epoch_end
+        trackers = self._trackers()
+        self.accelerator = Accelerator(
+            project_dir=str(config.run_dir),
+            gradient_accumulation_steps=config.gradient_accumulation_steps,
+            log_with=trackers or None,
+        )
         resuming = config.resume_from_checkpoint is not None
         self._check_run_folder = partial(
             check_run_folder, recipe.name, model_config, config.run_dir, resuming=resuming
         )
-        self._check_run_folder()
-        self.config = config
-        self.on_epoch_end = on_epoch_end
-        self.accelerator = self._build_accelerator(recipe.name, model_config)
+        self._run_on_main(self._check_run_folder)
+        if trackers:
+            self._init_trackers(recipe.name, model_config)
 
         self._save_run_config = partial(save_run_config, recipe.name, model_config, config)
         if config.seed is not None:
@@ -126,16 +133,30 @@ class Trainer[ConfigT]:
                 meantime, or if another program is using it.
         """
         with ExitStack() as claims:
-            refusal: OSError | None = None
-            if self.accelerator.is_main_process:
-                try:
-                    claims.enter_context(claim_folder(self.config.run_dir))
-                except OSError as error:
-                    refusal = error
-            [refusal] = broadcast_object_list([refusal])
-            if refusal is not None:
-                raise refusal
+            claim = partial(claim_folder, self.config.run_dir)
+            self._run_on_main(lambda: claims.enter_context(claim()))
             return self._fit()
+
+    def _run_on_main(self, action: Callable[[], object]) -> None:
+        """Run something on the main process, and fail on every process if it fails there.
+
+        Otherwise the other processes would go on and wait for the main process forever.
+
+        Args:
+            action: Function to call.
+
+        Raises:
+            Exception: What the function raised on the main process.
+        """
+        failure: Exception | None = None
+        if self.accelerator.is_main_process:
+            try:
+                action()
+            except Exception as error:
+                failure = error
+        [failure] = broadcast_object_list([failure])
+        if failure is not None:
+            raise failure
 
     def _fit(self) -> JEPAModel:
         """Train the model in a run folder that belongs to this run.
@@ -143,11 +164,9 @@ class Trainer[ConfigT]:
         Returns:
             The trained model, without distributed wrappers.
         """
-        self._check_run_folder()
-        self.accelerator.wait_for_everyone()
+        self._run_on_main(self._check_run_folder)
         first_epoch = self._resume()
-        if self.accelerator.is_main_process:
-            self._save_run_config()
+        self._run_on_main(self._save_run_config)
         self._log_info(
             "training %s for epochs %d to %d, %d steps each",
             type(self.model).__name__,
@@ -184,41 +203,28 @@ class Trainer[ConfigT]:
         vectors = [param for param in self.trainable_params if param.ndim <= 1]
         return [{"params": matrices}, {"params": vectors, "weight_decay": 0.0}]
 
-    def _build_accelerator(self, variant: str, model_config: ConfigT) -> Accelerator:
-        """Set up devices, processes, and experiment trackers.
+    def _trackers(self) -> list[str]:
+        """List the experiment trackers that the configuration asks for."""
+        wanted = {"wandb": self.config.log_wandb, "mlflow": self.config.log_mlflow}
+        return [tracker for tracker, enabled in wanted.items() if enabled]
+
+    def _init_trackers(self, variant: str, model_config: ConfigT) -> None:
+        """Start a run in the experiment trackers.
 
         Args:
             variant: Name of the variant.
             model_config: Configuration of the variant.
-
-        Returns:
-            The accelerator.
         """
-        trackers = [
-            name
-            for name, enabled in (
-                ("wandb", self.config.log_wandb),
-                ("mlflow", self.config.log_mlflow),
-            )
-            if enabled
-        ]
-        accelerator = Accelerator(
-            project_dir=str(self.config.run_dir),
-            gradient_accumulation_steps=self.config.gradient_accumulation_steps,
-            log_with=trackers or None,
+        run_name = self.config.wandb_run_name or self.config.experiment_name
+        self.accelerator.init_trackers(
+            self.config.experiment_name,
+            config={
+                "variant": variant,
+                **_flatten(asdict(self.config)),
+                **_flatten({"model": asdict(cast(Any, model_config))}),
+            },
+            init_kwargs={"wandb": {"name": run_name}},
         )
-        if trackers:
-            run_name = self.config.wandb_run_name or self.config.experiment_name
-            accelerator.init_trackers(
-                self.config.experiment_name,
-                config={
-                    "variant": variant,
-                    **_flatten(asdict(self.config)),
-                    **_flatten({"model": asdict(cast(Any, model_config))}),
-                },
-                init_kwargs={"wandb": {"name": run_name}},
-            )
-        return accelerator
 
     def _resume(self) -> int:
         """Restore the checkpoint named in the configuration, if any.

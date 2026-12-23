@@ -1,3 +1,4 @@
+import shutil
 import tarfile
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import torch
 from accelerate.state import AcceleratorState, GradientState
 
 from jepalib.nn import TransformerConfig
-from jepalib.training import EpochResult, TrainingConfig, train
+from jepalib.training import EpochResult, TrainingConfig, load_model, train
 from jepalib.variants.vjepa import VJEPA, VJEPAConfig
 
 MODEL = VJEPAConfig(
@@ -78,3 +79,19 @@ def test_archives_of_other_runs_are_ignored(tmp_path: Path) -> None:
         archive.add(config.run_dir, arcname="vjepa_1/checkpoint_0")
         archive.add(config.run_dir, arcname="vjepa_1/config.json")
     assert moving_squares.restore_checkpoint(tmp_path, config) is None
+
+
+@pytest.mark.parametrize("missing", ["config.json", "checkpoint", None])
+def test_interrupted_export_is_repeated(tmp_path: Path, missing: str | None) -> None:
+    name = moving_squares.checkpoint_name(moving_squares.NUM_EPOCHS - 1)
+    old, new = VJEPA(MODEL), VJEPA(MODEL)
+    moving_squares.export_model(old, "vjepa", tmp_path)
+    if missing == "config.json":
+        (tmp_path / missing).unlink()
+    elif missing == "checkpoint":
+        shutil.rmtree(tmp_path / name)
+
+    moving_squares.export_model(new, "vjepa", tmp_path)
+    kept = load_model(tmp_path / name).state_dict()
+    for key, value in (new if missing else old).state_dict().items():
+        assert torch.equal(kept[key], value)

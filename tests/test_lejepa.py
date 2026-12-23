@@ -3,6 +3,7 @@ import pickle
 import socket
 import subprocess
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Timer
@@ -203,8 +204,21 @@ def test_only_one_program_uses_a_run_folder(
         save_model(model, "lejepa", tiny_lejepa_config, run_dir, "initial")
 
 
-def test_every_process_learns_that_the_folder_is_in_use(
-    tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path
+FAILING_CHECK = "def fail(*_, **__): raise FileExistsError('refused')\n"
+FAILING_CHECK += "if os.environ['RANK'] == '0': trainer_module.{} = fail\n"
+
+
+@pytest.mark.parametrize(
+    ("in_use", "setup"),
+    [
+        (True, ""),
+        (False, FAILING_CHECK.format("check_run_folder")),
+        (False, FAILING_CHECK.format("save_run_config")),
+    ],
+    ids=["in_use", "check", "save"],
+)
+def test_every_process_learns_that_the_main_one_failed(
+    tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path, in_use: bool, setup: str
 ) -> None:
     training_config = TrainingConfig(
         experiment_name="run",
@@ -217,15 +231,15 @@ def test_every_process_learns_that_the_folder_is_in_use(
     )
     configs = tmp_path / "configs"
     configs.write_bytes(pickle.dumps((tiny_lejepa_config, training_config)))
-    train = "import pathlib, pickle, sys, jepalib, jepalib.training as t\n"
+    train = "import os, pathlib, pickle, sys, jepalib, jepalib.training as t\n"
+    train += "from jepalib.training import trainer as trainer_module\n" + setup
     train += "configs = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes())\n"
-    train += "trainer = t.Trainer(jepalib.get_recipe('lejepa'), *configs)\n"
-    train += "try: trainer.fit()\n"
+    train += "try: t.Trainer(jepalib.get_recipe('lejepa'), *configs).fit()\n"
     train += "except FileExistsError as error: print('refused', error, flush=True); input()"
     with socket.create_server(("127.0.0.1", 0)) as server:
         port = str(server.getsockname()[1])
     shared = {"MASTER_ADDR": "127.0.0.1", "MASTER_PORT": port, "ACCELERATE_USE_CPU": "true"}
-    with claim_folder(tmp_path / "run"):
+    with claim_folder(tmp_path / "run") if in_use else nullcontext():
         ranks = [
             subprocess.Popen(
                 [sys.executable, "-c", train, str(configs)],
