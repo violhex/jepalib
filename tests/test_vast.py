@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -136,7 +137,7 @@ def test_gone_offers_do_not_count_as_tries(
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast, "rent", rent)
     monkeypatch.setattr(vast, "find_commit", lambda ref, path: {"job.sh": ref}[path])
-    monkeypatch.setattr(vast, "watch", lambda *args: 0)
+    monkeypatch.setattr(vast, "watch", lambda *args, **options: 0)
     argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
     assert vast.main(argv) == 0
 
@@ -173,7 +174,7 @@ def test_next_machine_is_tried_after_a_failed_start(
         secrets.update(line for line in script.splitlines() if "host_secret" in line)
         return rental(vast, 60)
 
-    def watch(*args: Any) -> int:
+    def watch(*args: Any, **options: Any) -> int:
         if len(tried) == 1:
             raise vast.StartError("no image")
         return 0
@@ -409,22 +410,26 @@ def test_packed_folder_leaves_out_its_own_archive_and_keeps_hard_links(
         assert kept is not None and kept.read() == b"weights"
 
 
+@pytest.mark.parametrize("change", ["file", "empty folder"])
 def test_folder_that_changes_while_it_is_packed_is_refused(
-    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     folder = tmp_path / "models"
     folder.mkdir()
     (folder / "config.json").write_text("old")
     add = tarfile.TarFile.addfile
 
-    def change(self: tarfile.TarFile, *args: Any) -> None:
+    def add_and_change(self: tarfile.TarFile, *args: Any) -> None:
         add(self, *args)
+        if change == "empty folder":
+            (folder / "added").mkdir(exist_ok=True)
+            return
         earlier = (folder / "config.json").stat()
         (tmp_path / "new").write_text("new")
         os.utime(tmp_path / "new", ns=(earlier.st_atime_ns, earlier.st_mtime_ns))
         (tmp_path / "new").replace(folder / "config.json")
 
-    monkeypatch.setattr(tarfile.TarFile, "addfile", change)
+    monkeypatch.setattr(tarfile.TarFile, "addfile", add_and_change)
     argv = ["--output", str(tmp_path / "runs"), "run", "--name", "a", "--upload", str(folder)]
     monkeypatch.setattr(vast, "connect_to_vast", FakeVast)
     with pytest.raises(RuntimeError, match="changed while it was packed"):
@@ -449,6 +454,14 @@ def test_archive_is_copied_without_hard_links(
     monkeypatch.setattr(Path, "hardlink_to", Mock(side_effect=OSError("not supported")))
     (tmp_path / "models").mkdir()
     vast.pack_folder(tmp_path / "models", tmp_path / "upload.tar")
+    copy = shutil.copyfileobj
+
+    def check_and_copy(source: Any, target: Any) -> None:
+        if sys.platform != "win32":
+            assert os.fstat(target.fileno()).st_mode & 0o777 == 0o600
+        copy(source, target)
+
+    monkeypatch.setattr(shutil, "copyfileobj", check_and_copy)
     vast._link_or_copy(tmp_path / "upload.tar", tmp_path / "copy.tar")
     assert (tmp_path / "copy.tar").read_bytes() == (tmp_path / "upload.tar").read_bytes()
     if sys.platform != "win32":
@@ -871,6 +884,46 @@ def test_watch_resumes_transfers_before_polling(
     assert not client.rented
 
 
+def test_delivered_folder_frees_its_disk_space(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staged = tmp_path / "staged.tar"
+    staged.touch()
+    machine = Mock(run_dir=tmp_path)
+    machine.upload.side_effect = [False, True]
+    remaining = []
+
+    def exit_code() -> int | None:
+        remaining.append(staged.exists())
+        return None if len(remaining) < 3 else 0
+
+    machine.exit_code.side_effect = exit_code
+    monkeypatch.setattr(vast, "connect", lambda *args: machine)
+    saved = replace(rental(vast, 60), packed_upload="end")
+    assert vast.watch(FakeVast(), saved, tmp_path / "key", tmp_path, 0, staged) == 0
+    assert remaining == [True, False, False]
+
+
+@pytest.mark.parametrize("answer", ["ready", "waiting"])
+def test_machine_of_an_earlier_version_is_watched_once_it_has_its_folder(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
+    monkeypatch.setattr(machine, "run", lambda *args: answer)
+    monkeypatch.setattr(machine, "exit_code", lambda: 0)
+    monkeypatch.setattr(machine, "sync_results", Mock())
+    monkeypatch.setattr(machine, "verify_results", Mock())
+    monkeypatch.setattr(vast, "connect", lambda *args: machine)
+    client = FakeVast()
+    saved = replace(rental(vast, 60), packed_upload="")
+    if answer == "ready":
+        assert vast.watch(client, saved, tmp_path / "key", tmp_path) == 0
+    else:
+        with pytest.raises(LookupError, match="earlier version"):
+            vast.watch(client, saved, tmp_path / "key", tmp_path)
+    assert not client.rented
+
+
 @pytest.mark.parametrize("problem", [subprocess.CalledProcessError(2, "ssh"), OSError("gone")])
 def test_refused_inputs_end_the_run(
     vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: Exception
@@ -1099,7 +1152,8 @@ def test_rental_of_the_last_version_can_be_destroyed(
     (tmp_path / "a").mkdir()
     (tmp_path / "a" / "rental.json").write_text(json.dumps(record))
     saved = vast.Rental.load(tmp_path / "a" / "rental.json")
-    assert saved.host_secret == ("" if folder else "s")
+    assert saved.host_secret == "s"
+    assert saved.packed_upload == ("" if folder else None)
     client = FakeVast()
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     assert vast.main(["--output", str(tmp_path), "destroy", "a"]) == 0
