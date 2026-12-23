@@ -84,7 +84,7 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
         assert curl_args.read_text().splitlines()[-1].endswith("/imagenette2-320.tgz")
     assert (commands / "dataset.json").read_text().strip() == '{"dataset":"imagenette2-320"}'
     for seed in ("seed0", "seed1"):
-        assert_evaluations(commands, seed, f"uploaded models/{seed}/last", "_default")
+        assert_evaluations(commands, f"{seed}_last", f"uploaded models/{seed}/last", "_default")
 
 
 def test_imagenette_scores_before_and_after_training(tmp_path: Path, commands: Path) -> None:
