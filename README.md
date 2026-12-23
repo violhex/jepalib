@@ -223,13 +223,15 @@ For V-JEPA add something like `--eval_batch_size 32`, since a clip is 16 images.
 
 **Data.** `prepare` copies a labelled dataset into three splits. `val` is only for the final numbers. `dev` is taken out of the training images, 50 per class, for choosing hyperparameters. Files are named after their content, so the splits are the same everywhere, duplicates are dropped, and one fingerprint in `dataset.json` says whether two results used the same images.
 
-For [ImageNet-100](https://huggingface.co/datasets/clane9/imagenet-100) read the ImageNet terms on that page first, then:
+ImageNet-100 is cut out of the official [ImageNet-1K](https://huggingface.co/datasets/ILSVRC/imagenet-1k), with the [class list of CMC](https://github.com/HobbitLong/CMC/blob/master/imagenet100.txt) and the images at full size. Accept the terms on the dataset page and log in with `hf auth login` first. The download is about 150 GB, the test images are left out because they have no labels.
 
 ```bash
 uv sync --extra parquet
-uvx --from huggingface_hub hf download clane9/imagenet-100 --repo-type dataset --local-dir data/imagenet100-hub
-uv run jepalib prepare data/imagenet100-hub --output data/imagenet100
+uvx hf download ILSVRC/imagenet-1k --repo-type dataset --exclude "data/test-*" --local-dir data/imagenet-1k
+uv run jepalib prepare data/imagenet-1k --classes imagenet100.txt --output data/imagenet100
 ```
+
+I have only tried this on small files made in the same layout. If the real ones do not name their classes as expected, `prepare` stops and says so.
 
 It also takes a folder with `train/` and `val/`, like Imagenette.
 
@@ -244,7 +246,7 @@ uv run accelerate launch --mixed_precision bf16 -m jepalib benchmark imagenet100
 uv run jepalib compare work_dir
 ```
 
-- The encoder is a ViT-S/14 at 140x140. The images are 160 pixels on the short side, so nothing gets upsampled.
+- The encoder is a ViT-S/14 at 140x140. The images can be larger, they are cropped and resized while loading.
 - The budget is 1e17 operations per seed, counted on real batches before training. That is about 80 epochs of I-JEPA and 18 of LeJEPA, because LeJEPA encodes 10 crops of every image. Equal epochs would hand it more than four times the compute.
 - Stopping is fine. The same command continues from the last checkpoint and skips finished seeds.
 - `compare` refuses to mix results from different protocols or images.
