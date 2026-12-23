@@ -1,7 +1,7 @@
 import importlib.util
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -92,3 +92,17 @@ def test_undestroyed_machine_is_reported(vast: ModuleType) -> None:
     client = FakeVast(failed_destroys=100)
     with pytest.raises(RuntimeError, match="may still be running"):
         vast.destroy(client, 7)
+
+
+def test_two_factor_session_is_preferred(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = tmp_path / "vast_tfa_key"
+    modules = {
+        "vastai": SimpleNamespace(VastAI=lambda api_key: api_key),
+        "vastai.cli.util": SimpleNamespace(TFAKEY_FILE=str(session)),
+    }
+    monkeypatch.setattr(vast, "import_module", modules.__getitem__)
+    assert vast.connect_to_vast() is None
+    session.write_text("session\n")
+    assert vast.connect_to_vast() == "session"

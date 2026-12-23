@@ -4,7 +4,8 @@
 # ///
 """Run a script of this repository on a rented Vast.ai GPU, then destroy the machine.
 
-Save an API key once with `uvx vastai set api-key`, then:
+Save an API key once with `uvx vastai set api-key`. If Vast.ai asks for two-factor authentication,
+also run `uvx vastai tfa login`. Then:
 
     uv run scripts/vast.py offers
     uv run scripts/vast.py run --name timing --max_hours 1 -- scripts/imagenette.sh 3 0
@@ -265,6 +266,21 @@ class Machine:
                 raise RuntimeError(f"{name} did not arrive intact")
 
 
+def connect_to_vast() -> VastClient:
+    """Sign in to Vast.ai with the login of its command line.
+
+    The SDK only knows the API key. Like the command line, this prefers the session of
+    `vastai tfa login`, which accounts with two-factor authentication need.
+
+    Returns:
+        The client.
+    """
+    session = Path(import_module("vastai.cli.util").TFAKEY_FILE)
+    key = session.read_text(encoding="utf-8").strip() if session.exists() else None
+    client: VastClient = import_module("vastai").VastAI(api_key=key or None)
+    return client
+
+
 def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list[Offer]:
     """Search for machines that fit the job and the limits.
 
@@ -396,7 +412,12 @@ def connect(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: 
     give_up_at = min(time.time() + START_TIMEOUT, rental.ends_at)
     status = None
     while time.time() < give_up_at:
-        row = client.show_instance(rental.instance_id)
+        try:
+            row = client.show_instance(rental.instance_id)
+        except OSError as error:
+            logger.warning("could not reach Vast.ai: %s", error)
+            time.sleep(wait)
+            continue
         if row is None:
             raise RuntimeError(f"machine {rental.instance_id} no longer exists")
         if row.get("actual_status") != status:
@@ -419,7 +440,9 @@ def connect(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: 
 def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float = 30.0) -> int:
     """Copy results while the job runs, then destroy the machine.
 
-    An interruption with Ctrl+C leaves the machine running, so that watch can be called again.
+    Every check also asks Vast.ai about the machine. That notices when it is gone, and keeps a
+    two-factor session from expiring. An interruption with Ctrl+C leaves the machine running, so
+    that watch can be called again.
 
     Args:
         client: Vast.ai client.
@@ -432,12 +455,18 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
         The exit code of the job.
 
     Raises:
+        LookupError: If the machine disappears.
         TimeoutError: If the job runs out of time.
     """
     try:
         machine = connect(client, rental, key, run_dir, wait)
         logger.info("the job is running")
         while time.time() < rental.ends_at:
+            try:
+                if client.show_instance(rental.instance_id) is None:
+                    raise LookupError(f"machine {rental.instance_id} no longer exists")
+            except OSError as error:
+                logger.warning("could not reach Vast.ai: %s", error)
             try:
                 code = machine.exit_code()
                 machine.sync_results()
@@ -552,7 +581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     args = _parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s")
-    client: VastClient = import_module("vastai").VastAI()
+    client = connect_to_vast()
 
     if args.action in ("watch", "destroy"):
         run_dir = args.output / args.name

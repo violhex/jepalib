@@ -180,7 +180,7 @@ uv run accelerate launch --mixed_precision bf16 benchmarks/moving_squares.py --t
 uvx vastai set api-key
 ```
 
-Then see what is available, and run something:
+If Vast.ai asks for two-factor authentication, run `uvx vastai tfa login` too. Then see what is available, and run something:
 
 ```bash
 uv run --no-project scripts/vast.py offers --max_hours 1
