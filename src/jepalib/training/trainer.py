@@ -211,6 +211,9 @@ class Trainer[ConfigT]:
     def _train_epoch(self, epoch: int) -> float:
         """Train for one epoch.
 
+        The last step can hold fewer batches than the others. Accelerate still divides its gradient
+        by the configured number, so its loss is scaled up to make it a mean over its own batches.
+
         Args:
             epoch: Index of the epoch.
 
@@ -240,7 +243,6 @@ class Trainer[ConfigT]:
                     loss = self.wrapped_model(batch)
                     step_loss += loss.detach() / group_size
                     if group_size != accumulation_steps:
-                        # Accelerate still divides by the configured number of batches.
                         loss = loss * (accumulation_steps / group_size)
                     self.accelerator.backward(loss)
                     step_batches.append(batch)
