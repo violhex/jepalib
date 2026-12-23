@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
+from torch import Tensor, nn
 
 import jepalib
 from jepalib.cli import build_parser, config_from_args
@@ -94,6 +96,16 @@ def test_flags_override_the_defaults_of_a_variant() -> None:
     assert args.final_weight_decay == 0.05
 
 
+@pytest.mark.parametrize(("low", "high"), [(1.2, 3), (1, 2.8)])
+def test_integer_search_range_rejects_fractional_bounds(low: float, high: float) -> None:
+    with pytest.raises(ValueError, match="whole-number bounds"):
+        jepalib.SearchRange(low=low, high=high, integer=True)
+
+
+def test_integer_search_range_accepts_whole_number_bounds() -> None:
+    jepalib.SearchRange(low=1, high=3.0, integer=True)
+
+
 def test_log_lines_look_like_spdlog() -> None:
     record = logging.LogRecord(
         "jepalib.training.trainer", logging.INFO, "", 0, "epoch=%d", (3,), None
@@ -105,3 +117,20 @@ def test_log_lines_look_like_spdlog() -> None:
 def test_import_leaves_logging_alone() -> None:
     code = "import logging, jepalib; assert not logging.getLogger().handlers"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_documented_methods_are_enough_for_a_model() -> None:
+    class Custom(jepalib.JEPAModel):
+        def forward(self, batch: Tensor) -> Tensor:
+            return batch.mean()
+
+        def encode(self, images: Tensor, num_layers: int = 1) -> Tensor:
+            return images.flatten(2).mT
+
+        def trainable_parameters(self) -> list[nn.Parameter]:
+            return []
+
+    model = Custom()
+    images = torch.zeros(2, 3, 4, 4)
+    assert model.max_feature_layers is None
+    assert model.summarize_tokens(model.encode_tokens(images)).shape == (2, 16, 3)

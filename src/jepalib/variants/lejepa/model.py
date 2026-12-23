@@ -133,23 +133,45 @@ class LeJEPA(JEPAModel):
         Raises:
             ValueError: If several layers are requested from a model with a class token.
         """
-        if self.class_head is None:
-            return self.encoder(images, num_layers=num_layers)
-        if num_layers != 1:
-            raise ValueError("a LeJEPA with a class token only has features of the last layer")
-        return self.class_head(self.encoder(images)[:, :1])
+        return self.summarize_tokens(self.encode_tokens(images, num_layers))
 
     @override
-    def encode_tokens(self, images: Tensor) -> Tensor:
+    def encode_tokens(self, images: Tensor, num_layers: int = 1) -> Tensor:
         """Encode complete images into every token that the encoder puts out.
 
         Args:
             images: Images with shape (B, C, H, W).
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
 
         Returns:
-            Token representations with shape (B, N, D). A class token comes before the patches.
+            Token representations with shape (B, N, num_layers * D). A class token comes before the
+            patches.
+
+        Raises:
+            ValueError: If several layers are requested from a model with a class token.
         """
-        return self.encoder(images)
+        if self.class_head is not None and num_layers != 1:
+            raise ValueError("a LeJEPA with a class token only has features of the last layer")
+        return self.encoder(images, num_layers=num_layers)
+
+    @override
+    def summarize_tokens(self, tokens: Tensor) -> Tensor:
+        """Reduce the tokens to the image features of a model with a class token.
+
+        Args:
+            tokens: Output of encode_tokens.
+
+        Returns:
+            The projected class token with shape (B, 1, class_token_dim), or the patch tokens
+            unchanged without a class token.
+        """
+        return tokens if self.class_head is None else self.class_head(tokens[:, :1])
+
+    @property
+    @override
+    def max_feature_layers(self) -> int:
+        """Largest num_layers that encode accepts: a class head only fits the last layer."""
+        return 1 if self.class_head is not None else self.config.encoder.depth
 
     @override
     def trainable_parameters(self) -> list[nn.Parameter]:

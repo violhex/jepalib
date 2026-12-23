@@ -410,11 +410,11 @@ uv run --extra tune jepalib sweep ijepa \
     --seeds                 3
 ```
 
-Trials are ranked by k-NN accuracy, not by loss. A collapsed JEPA can have a very low loss and useless features. Each trial trains once per seed, so 20 trials x 3 seeds is 60 runs. The best one lands in `sweep.json`, and all of them in `sweep_trials.json`.
+Trials are ranked by k-NN accuracy, not by loss. A collapsed JEPA can have a very low loss and useless features. Each trial trains once per seed, so 20 trials x 3 seeds is 60 runs. `sweep.json` has the best one, and all of them under `trials`.
 
-The ranking uses the validation labels, so report final numbers on images the sweep never saw. `jepalib prepare` sets a `dev` split aside for that, use it with `--val_split dev`.
+The ranking uses the labels of the images it scores, so report final numbers on images the sweep never saw. `jepalib prepare` sets a `dev` split aside for that: sweep with `--val_split dev`, then score the winner with `jepalib evaluate CHECKPOINT --path_to_data /path/to/data --val_split val`.
 
-`scripts/sweep_imagenette.sh TRIALS EPOCHS` does this for LeJEPA on Imagenette, with 150 training images per class as the `dev` split. It searches the learning rate, the warmup, the weight of SIGReg and the stochastic depth.
+`scripts/sweep_imagenette.sh TRIALS EPOCHS` does this for LeJEPA on Imagenette, with 150 training images per class as the `dev` split. It searches the learning rate, the warmup, the weight of SIGReg and the stochastic depth. It only brings back the settings and scores, not the weights, so train the winner again with `scripts/imagenette.sh EPOCHS SEED... -- FLAGS` before scoring it on `val`.
 
 ## Studies
 
@@ -497,7 +497,7 @@ The training loop knows nothing about the variants. It asks the model for a loss
 
 ## Adding a variant
 
-1. Write the model as a `JEPAModel`: `forward` returns the loss, `encode` returns features, `trainable_parameters` lists what the optimizer gets.
+1. Write the model as a `JEPAModel`: `forward` returns the loss, `encode` returns features, `trainable_parameters` lists what the optimizer gets. Set `max_feature_layers` too if `encode` only has the last few blocks to offer.
 2. Write a `Recipe`: its name, config, training and evaluation datasets, collate function and flags. Set `training_defaults` if the usual learning rate or weight decay does not fit.
 3. Call `jepalib.register(MyRecipe())`.
 

@@ -18,7 +18,14 @@ from jepalib.training import (
     load_model,
     weight_decay_at,
 )
-from jepalib.tuning.sweep import SweepConfig, replace_fields, run_trial, sweep
+from jepalib.tuning.sweep import (
+    SweepConfig,
+    SweepResult,
+    _write_results,
+    replace_fields,
+    run_trial,
+    sweep,
+)
 from jepalib.variants.ijepa import IJEPA, IJEPAConfig
 from jepalib.variants.lejepa import LeJEPAConfig
 
@@ -279,7 +286,7 @@ def test_real_sweep_reports_every_trial_when_it_ends(
         on_trial_end=record,
     )
     assert trained[0] < trained[-1]
-    assert json.loads((training_config.run_dir / "sweep_trials.json").read_text()) == ended
+    assert json.loads((training_config.run_dir / "sweep.json").read_text())["trials"] == ended
     assert len(ended) == 4
     assert {trial["params"]["training"]["epochs"] > 0 for trial in ended} == {True, False}
     for trial in ended:
@@ -291,6 +298,27 @@ def test_real_sweep_reports_every_trial_when_it_ends(
         assert ("error" in trial) != worked
 
 
+def test_sweep_results_are_replaced_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = SweepResult(params={"training": {"learning_rate": 1e-3}}, metrics={"knn_top1": 0.5})
+    trials = [{"params": result.params, "metrics": result.metrics}]
+    _write_results(tmp_path, result, trials)
+    written = (tmp_path / "sweep.json").read_text()
+    assert json.loads(written) == trials[0] | {"trials": trials}
+
+    write = Path.write_text
+
+    def break_off(path: Path, text: str, encoding: str) -> int:
+        write(path, text[:1], encoding)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", break_off)
+    with pytest.raises(OSError, match="disk full"):
+        _write_results(tmp_path, result, [])
+    assert [path.read_text() for path in tmp_path.iterdir()] == [written]
+
+
 def test_swept_fields_reach_nested_configurations() -> None:
     config = LeJEPAConfig()
     changed = replace_fields(config, {"sigreg_weight": 0.1, "encoder.drop_path": 0.2})
@@ -299,6 +327,7 @@ def test_swept_fields_reach_nested_configurations() -> None:
     assert changed.views == config.views
 
 
-def test_lejepa_search_space_names_existing_fields() -> None:
+def test_lejepa_search_space_names_existing_fields(training_config: TrainingConfig) -> None:
     space = jepalib.get_recipe("lejepa").search_space()
     replace_fields(LeJEPAConfig(), {name: value.low for name, value in space["model"].items()})
+    replace_fields(training_config, {name: value.low for name, value in space["training"].items()})

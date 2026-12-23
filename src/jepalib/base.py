@@ -27,7 +27,7 @@ class SearchRange:
         low: Smallest value.
         high: Largest value.
         log: Whether to sample on a logarithmic scale.
-        integer: Whether to sample whole numbers, including both ends.
+        integer: Whether to require whole-number bounds and sample integers including both ends.
     """
 
     low: float
@@ -41,6 +41,8 @@ class SearchRange:
             raise ValueError(f"low must be below high, got {self.low} and {self.high}")
         if self.log and self.low <= 0:
             raise ValueError(f"a logarithmic range must be positive, got low={self.low}")
+        if self.integer and not (self.low.is_integer() and self.high.is_integer()):
+            raise ValueError("an integer range must have whole-number bounds")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,17 +87,34 @@ class JEPAModel(nn.Module, ABC):
             Token representations with shape (B, N, num_layers * D).
         """
 
-    def encode_tokens(self, images: Tensor) -> Tensor:
+    def encode_tokens(self, images: Tensor, num_layers: int = 1) -> Tensor:
         """Encode complete images into every token that the encoder puts out.
 
         Args:
-            images: Images with shape (B, C, H, W).
+            images: Images or clips with the shapes that encode accepts.
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
 
         Returns:
-            Token representations with shape (B, N, D), which include the patches even if encode
-            reduces them to fewer tokens.
+            Token representations with shape (B, N, num_layers * D), which include the patches even
+            if encode reduces them to fewer tokens.
         """
-        return self.encode(images)
+        return self.encode(images, num_layers)
+
+    def summarize_tokens(self, tokens: Tensor) -> Tensor:
+        """Turn the output of encode_tokens into that of encode.
+
+        Args:
+            tokens: Token representations with shape (B, N, num_layers * D).
+
+        Returns:
+            The same tokens, unless a variant reduces them.
+        """
+        return tokens
+
+    @property
+    def max_feature_layers(self) -> int | None:
+        """Largest num_layers that encode accepts, or None if the model does not say."""
+        return None
 
     @abstractmethod
     def trainable_parameters(self) -> list[nn.Parameter]:

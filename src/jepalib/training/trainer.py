@@ -16,7 +16,12 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from jepalib.base import JEPAModel, Recipe
-from jepalib.training.checkpoints import checkpoint_epoch, checkpoint_name, save_run_config
+from jepalib.training.checkpoints import (
+    check_run_folder,
+    checkpoint_epoch,
+    checkpoint_name,
+    save_run_config,
+)
 from jepalib.training.config import TrainingConfig
 from jepalib.training.schedules import learning_rate_at, weight_decay_at
 
@@ -63,7 +68,13 @@ class Trainer[ConfigT]:
 
         Raises:
             ValueError: If the dataset is smaller than one batch.
+            FileExistsError: If the run folder holds weights of a model with other settings.
         """
+        resuming = config.resume_from_checkpoint is not None
+        self._check_run_folder = partial(
+            check_run_folder, recipe.name, model_config, config.run_dir, resuming=resuming
+        )
+        self._check_run_folder()
         self.config = config
         self.on_epoch_end = on_epoch_end
         self.accelerator = self._build_accelerator(recipe.name, model_config)
@@ -109,7 +120,13 @@ class Trainer[ConfigT]:
 
         Returns:
             The trained model, without distributed wrappers.
+
+        Raises:
+            FileExistsError: If weights of a model with other settings were saved to the run folder
+                in the meantime.
         """
+        self._check_run_folder()
+        self.accelerator.wait_for_everyone()
         first_epoch = self._resume()
         if self.accelerator.is_main_process:
             self._save_run_config()

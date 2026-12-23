@@ -4,9 +4,11 @@ import json
 import logging
 import math
 import os
-from collections.abc import Callable, Mapping
+import sys
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from statistics import fmean, pstdev
 from typing import Any
 
@@ -19,9 +21,15 @@ from jepalib.training import EpochResult, TrainingConfig, train
 
 logger = logging.getLogger(__name__)
 
+if "ray" in sys.modules and "RAY_ENABLE_UV_RUN_RUNTIME_ENV" not in os.environ:
+    logger.warning(
+        "Ray was imported before jepalib. Under uv run, set RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 first, "
+        "or it copies the working directory for every worker"
+    )
 os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
 
 METRIC = "knn_top1"
+RESULTS_NAME = "sweep.json"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -144,8 +152,8 @@ def sweep[ConfigT](
             infinite loss, and an error.
 
     Returns:
-        The best setting, which is also written to sweep.json in the run folder. Every trial is in
-        sweep_trials.json.
+        The best setting, which is also written to sweep.json in the run folder, next to every
+        trial.
 
     Raises:
         ImportError: If the tune extra is not installed.
@@ -222,6 +230,15 @@ def sweep[ConfigT](
         sampler = tune.loguniform if search_range.log else tune.uniform
         return sampler(search_range.low, search_range.high)
 
+    warmup = space.get("training", {}).get("warmup_epochs")
+    if warmup is not None and warmup.high >= base.epochs:
+        logger.warning(
+            "a warmup of up to %g epochs is searched, but trials train for %d: some never reach "
+            "their peak learning rate",
+            warmup.high,
+            base.epochs,
+        )
+
     gpus = config.gpus_per_trial
     if gpus is None:
         gpus = 1.0 if torch.cuda.is_available() else 0.0
@@ -261,11 +278,8 @@ def sweep[ConfigT](
         params=best.config,
         metrics={name: best.metrics[name] for name in names},
     )
-    trials_path = base.run_dir / "sweep_trials.json"
-    trials_path.write_text(json.dumps(trials, indent=2), encoding="utf-8")
-    path = base.run_dir / "sweep.json"
-    path.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
     logger.info("best setting: %s, %s", result.params, result.metrics)
+    _write_results(base.run_dir, result, trials)
     return result
 
 
@@ -292,6 +306,27 @@ def replace_fields[ConfigT](config: ConfigT, changes: Mapping[str, float]) -> Co
         values[outer] = replace_fields(getattr(config, outer), inner_changes)
     copy: Any = config
     return replace(copy, **values)
+
+
+def _write_results(run_dir: Path, result: SweepResult, trials: Sequence[Mapping[str, Any]]) -> None:
+    """Replace the results of an earlier sweep.
+
+    The best setting and all trials share one file that only appears once it is complete, so they
+    always belong to the same sweep.
+
+    Args:
+        run_dir: Folder of the sweep.
+        result: Best setting.
+        trials: Settings and metrics of every finished trial.
+    """
+    path = run_dir / RESULTS_NAME
+    part = path.with_name(f"{path.name}.part")
+    try:
+        part.write_text(json.dumps(asdict(result) | {"trials": trials}, indent=2), encoding="utf-8")
+        part.replace(path)
+    except OSError:
+        part.unlink(missing_ok=True)
+        raise
 
 
 def _record_loss(losses: list[float], result: EpochResult) -> None:

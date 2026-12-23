@@ -114,6 +114,12 @@ class IJEPA(JEPAModel):
         """
         return self.target_encoder(images, num_layers=num_layers)
 
+    @property
+    @override
+    def max_feature_layers(self) -> int:
+        """Largest num_layers that encode accepts, the depth of the encoder."""
+        return self.config.encoder.depth
+
     @override
     def trainable_parameters(self) -> list[nn.Parameter]:
         """List the parameters of the context encoder and the predictor.

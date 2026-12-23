@@ -836,6 +836,7 @@ def test_invented_scores_do_not_survive_real_models(
     for run in record["arms"]["tuned"]["runs"]:
         run["trained"] = {"knn_top1": 0.99, "linear_top1": 0.99}
     redo(Study(root), Step.CONFIRM, "plant invented scores")
+    record |= Study(root).stamp(Step.CONFIRM)
     (tmp_path / "confirm.json").write_text(json.dumps(record))
     main(["study", "add", str(root), "confirm", str(tmp_path / "confirm.json")])
     main(rescore)

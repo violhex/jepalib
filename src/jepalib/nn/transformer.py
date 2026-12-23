@@ -2,13 +2,16 @@
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
+
+EXECUTION_ONLY = "execution_only"
+"""Marks configuration fields that change how a model is computed, but not which model it is."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -39,8 +42,8 @@ class TransformerConfig:
     proj_p: float = 0.0
     mlp_p: float = 0.0
     drop_path: float = 0.0
-    fused_attention: bool = True
-    checkpoint_activations: bool = False
+    fused_attention: bool = field(default=True, metadata={EXECUTION_ONLY: True})
+    checkpoint_activations: bool = field(default=False, metadata={EXECUTION_ONLY: True})
 
     def __post_init__(self) -> None:
         """Validate the dimensions."""
