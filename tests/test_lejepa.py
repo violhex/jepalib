@@ -110,7 +110,14 @@ def test_class_token_replaces_the_patch_average(tiny_lejepa_config: LeJEPAConfig
     config = replace(tiny_lejepa_config, class_token_dim=20)
     model = LeJEPA(config).eval()
     batch = make_batch(config)
-    assert model.encode(batch.large[:, 0]).shape == (4, 1, 20)
+    images = batch.large[:, 0]
+    tokens = model.encoder(images)
+    assert model.class_head is not None
+    class_features = model.class_head(tokens[:, :1])
+    assert class_features.shape == (4, 1, 20)
+    torch.testing.assert_close(model.encode(images), class_features)
+    patch_features = model.class_head(tokens[:, 1:].mean(1, keepdim=True))
+    assert not torch.allclose(class_features, patch_features)
     model(batch).backward()
     parameters = dict(model.named_parameters())
     assert {id(p) for p in parameters.values()} == {id(p) for p in model.trainable_parameters()}
@@ -141,10 +148,12 @@ def test_class_token_model_survives_saving(
 def test_training_can_resume(
     tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path
 ) -> None:
-    def run(name: str, resume: str | None = None) -> LeJEPA:
+    def run(
+        name: str, resume: str | None = None, config: LeJEPAConfig = tiny_lejepa_config
+    ) -> LeJEPA:
         AcceleratorState._reset_state(True)
         GradientState._reset_state()
-        config = TrainingConfig(
+        training_config = TrainingConfig(
             experiment_name=name,
             path_to_data=image_folder,
             working_directory=tmp_path,
@@ -156,7 +165,7 @@ def test_training_can_resume(
             num_workers=0,
             seed=0,
         )
-        model = jepalib.train(jepalib.get_recipe("lejepa"), tiny_lejepa_config, config)
+        model = jepalib.train(jepalib.get_recipe("lejepa"), config, training_config)
         assert isinstance(model, LeJEPA)
         return model.cpu()
 
@@ -167,6 +176,8 @@ def test_training_can_resume(
     for name, value in trained.state_dict().items():
         torch.testing.assert_close(resumed.state_dict()[name], value, msg=name)
 
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        run("run", resume="checkpoint_1", config=replace(tiny_lejepa_config, class_token_dim=20))
     loaded = load_model(tmp_path / "run" / "checkpoint_2")
     images = torch.randn(1, 3, 32, 32)
     assert loaded.config == tiny_lejepa_config

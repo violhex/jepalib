@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,7 @@ from accelerate.utils import send_to_device, set_seed
 from torch.utils.data import DataLoader
 
 import jepalib
-from jepalib.base import JEPAModel, Recipe
+from jepalib.base import ADDED_LATER, JEPAModel, Recipe
 from jepalib.benchmark.preflight import STEPS, run_preflight
 from jepalib.benchmark.protocol import Protocol
 from jepalib.data.prepare import RECORD_NAME, PreparedDataset, identify_images
@@ -457,7 +457,8 @@ def _digest_settings(variant: str, model_config: Any, training_config: TrainingC
         training_config: Optimization settings of the variant.
 
     Returns:
-        A short hash that ignores folders, logging, and the number of workers.
+        A short hash that ignores folders, logging, the number of workers, and settings that were
+        added later and still have their default, so that older runs can continue.
     """
     training = asdict(training_config)
     for name in (
@@ -473,7 +474,7 @@ def _digest_settings(variant: str, model_config: Any, training_config: TrainingC
         "wandb_run_name",
     ):
         del training[name]
-    record = {"variant": variant, "model": asdict(model_config), "training": training}
+    record = {"variant": variant, "model": _settings(model_config), "training": training}
     encoded = json.dumps(record, sort_keys=True, default=str).encode()
     return hashlib.sha256(encoded).hexdigest()[:12]
 
@@ -489,3 +490,21 @@ def _last_checkpoint(run_dir: Path) -> str | None:
     """
     names = [path.parent.name for path in run_dir.glob(f"checkpoint_*/{LAST_CHECKPOINT_FILE}")]
     return max(names, key=checkpoint_epoch, default=None)
+
+
+def _settings(config: Any) -> Any:
+    """Turn a configuration into dictionaries, without unused settings that were added later.
+
+    Args:
+        config: Configuration, or a value inside one.
+
+    Returns:
+        The value, with every dataclass replaced by a dictionary.
+    """
+    if not is_dataclass(config):
+        return config
+    return {
+        item.name: _settings(getattr(config, item.name))
+        for item in fields(config)
+        if not (item.metadata == ADDED_LATER and getattr(config, item.name) == item.default)
+    }

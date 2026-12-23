@@ -4,6 +4,7 @@ import logging
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+from functools import partial
 from statistics import fmean
 from typing import Any, cast
 
@@ -65,8 +66,7 @@ class Trainer[ConfigT]:
         self.on_epoch_end = on_epoch_end
         self.accelerator = self._build_accelerator(recipe.name, model_config)
 
-        if self.accelerator.is_main_process:
-            save_run_config(recipe.name, model_config, config)
+        self._save_run_config = partial(save_run_config, recipe.name, model_config, config)
         if config.seed is not None:
             set_seed(config.seed, device_specific=True)
 
@@ -109,6 +109,8 @@ class Trainer[ConfigT]:
             The trained model, without distributed wrappers.
         """
         first_epoch = self._resume()
+        if self.accelerator.is_main_process:
+            self._save_run_config()
         self._log_info(
             "training %s for epochs %d to %d, %d steps each",
             type(self.model).__name__,
