@@ -49,8 +49,10 @@ def test_an_earlier_run_continues_in_an_empty_folder(folder: Path) -> None:
 def test_a_failed_step_is_only_saved_when_asked_for(
     folder: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("SAVE_FAILED_STEP", "0")
+    assert "--save_failed_step" not in run_script(folder, "ijepa", "0").stdout
     monkeypatch.setenv("SAVE_FAILED_STEP", "1")
-    assert "--save_failed_step" in run_script(folder, "ijepa", "0").stdout
+    assert "--save_failed_step" in run_script(folder, "lejepa", "0").stdout
 
 
 def test_an_earlier_run_never_mixes_with_another(folder: Path) -> None:

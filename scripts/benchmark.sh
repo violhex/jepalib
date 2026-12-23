@@ -27,6 +27,10 @@ data=${DATA_DIR:-${DATASET_DIR:-data}/imagenet100}
 results=${RESULTS_DIR:-results}
 protocol=${PROTOCOL:-imagenet100}
 run=$results/$variant
+options=()
+if [[ ${SAVE_FAILED_STEP:-} == 1 ]]; then
+    options+=(--save_failed_step)
+fi
 
 if [[ ! -f $data/dataset.json ]]; then
     echo "$data is not a prepared dataset" >&2
@@ -62,7 +66,7 @@ train() {
         --path_to_data "$data" \
         --working_directory "$results" \
         --save_checkpoint_interval 20 \
-        ${SAVE_FAILED_STEP:+--save_failed_step} \
+        "${options[@]}" \
         --num_workers "${WORKERS:-24}" \
         --seeds "$1" 2>&1 | stdbuf -oL tr '\r' '\n' | tee -a "$results/${variant}_seed$1.log"
 }
