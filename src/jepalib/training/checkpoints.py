@@ -63,7 +63,9 @@ def save_run_config(variant: str, model_config: Any, training_config: TrainingCo
     }
     training_config.run_dir.mkdir(parents=True, exist_ok=True)
     path = training_config.run_dir / CONFIG_NAME
-    path.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+    unfinished = path.with_suffix(".tmp")
+    unfinished.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+    unfinished.replace(path)
 
 
 def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path, name: str) -> Path:
