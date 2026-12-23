@@ -807,6 +807,25 @@ def test_machine_without_a_record_is_destroyed(
     assert not list((tmp_path / "runs").rglob("*.tar"))
 
 
+def test_machine_that_cannot_be_destroyed_keeps_its_record(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeVast()
+    monkeypatch.setattr(client, "attach_ssh", Mock(return_value={"success": True}))
+    monkeypatch.setattr(client, "show_user", lambda: {"credit": 9.0}, raising=False)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
+    monkeypatch.setattr(vast, "find_commit", lambda ref, path: "f" * 40)
+    monkeypatch.setattr(vast, "_link_or_copy", Mock(side_effect=OSError("disk full")))
+    monkeypatch.setattr(vast, "destroy", Mock(side_effect=RuntimeError("still there")))
+    (tmp_path / "models").mkdir()
+    argv = ["--output", str(tmp_path / "runs"), "run", "--name", "a", "--commit", "abc"]
+    argv += ["--upload", str(tmp_path / "models"), "--", "job.sh"]
+    with pytest.raises(RuntimeError, match="still there"):
+        vast.main(argv)
+    assert vast.Rental.load(tmp_path / "runs" / "a" / "rental.json").instance_id == 7
+
+
 def test_commit_without_the_fetcher_is_not_rented_for(
     vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
