@@ -10,7 +10,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from PIL import Image
-from torchvision.datasets.folder import IMG_EXTENSIONS
+
+from jepalib.data.images import image_files
 
 SAMPLE = 200
 
@@ -29,13 +30,13 @@ def describe(root: Path) -> dict[str, object]:
     """
     summary: dict[str, object] = {"dataset": root.resolve().name}
     for split in sorted(path for path in root.iterdir() if path.is_dir()):
-        files = sorted(path for path in split.glob("*/*") if path.suffix.lower() in IMG_EXTENSIONS)
+        files = image_files(split)
         sides = []
         for path in files[:: max(1, len(files) // SAMPLE)]:
             with Image.open(path) as image:
                 sides.append(min(image.size))
         summary[split.name] = {
-            "classes": len({path.parent.name for path in files}),
+            "classes": len({path.relative_to(split).parts[0] for path in files}),
             "images": len(files),
             "median_shorter_side": statistics.median(sides) if sides else None,
         }

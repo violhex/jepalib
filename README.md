@@ -197,8 +197,10 @@ If Vast.ai asks for two-factor authentication, run `uvx vastai tfa login` too. T
 
 ```bash
 uv run --no-project scripts/vast.py offers --max_hours 1
-uv run --no-project scripts/vast.py run --name timing --max_hours 1 --max_cost 1 -- scripts/imagenette.sh 3 0
+uv run --no-project scripts/vast.py run --name timing --max_hours 1 --max_cost 1 --exploratory -- scripts/imagenette.sh 3 0
 ```
+
+`--exploratory` says that the run is only for looking around. A run that should count belongs to a [study](#studies).
 
 - If a machine does not start, it is destroyed and the next one is tried, three at most. Offers that are already gone are skipped.
 - It takes the cheapest machine that fits `--max_price`, `--max_hours` and `--max_cost`, and refuses to start if the credit does not cover the full time.
@@ -210,7 +212,8 @@ A dataset that is too big to fetch from its source every time can come from your
 
 ```bash
 uv run --no-project scripts/vast.py run --name my_run --max_hours 4 --max_cost 3 \
-    --dataset s3://my-bucket/images.tar --dataset_sha256 "<hash>" --aws_profile r2 -- scripts/my_script.sh
+    --dataset s3://my-bucket/images.tar --dataset_sha256 "<hash>" --aws_profile r2 --exploratory \
+    -- scripts/my_script.sh
 ```
 
 Your storage key stays on your computer. It only signs a link that works for six hours, and the machine gets that over SSH, after it has proved that it is the one I rented. The archive is unpacked while it downloads, and the script only starts if the hash is right. It finds the files in `$DATASET_DIR`. The key comes from a profile in `~/.aws`. For Cloudflare R2, set `endpoint_url` and `region = auto` in it.
@@ -413,6 +416,62 @@ The ranking uses the labels of the images it scores, so report final numbers on 
 
 `scripts/sweep_imagenette.sh TRIALS EPOCHS` does this for LeJEPA on Imagenette, with 150 training images per class as the `dev` split. It searches the learning rate, the warmup, the weight of SIGReg and the stochastic depth. It only brings back the settings and scores, not the weights, so train the winner again, with the settings under `winner` in `sweep.json`, using `scripts/imagenette.sh EPOCHS SEED... -- FLAGS` before scoring it on `val`.
 
+## Studies
+
+A study answers one question, like "does tuning beat the published settings?", in seven steps. Each one stays locked until the one before it has passed.
+
+| Step | What has to be there |
+| --- | --- |
+| `match` | loss, gradients, inputs and schedule side by side with the official code, within tolerances fixed beforehand, and a list of every difference that remains |
+| `match_review` | somebody else read the sources and ran the comparison again, and got the same numbers |
+| `short` | at least two epochs: the loss falls, nothing collapses, the sweep starts, and the rest fits the planned hours |
+| `sweep` | the same number of trials for every tuned arm, ranked on the `dev` split |
+| `confirm` | the best setting trained again with seeds that were never used, scored on `val` |
+| `rescore` | another process loads every saved model of the sweep and the confirmation and gets the same scores |
+| `final_review` | somebody else recomputed the numbers from the raw files |
+
+Everything is decided in `studies/<name>/plan.json` before the first run: the question, the result I expect and what would prove me wrong, the arms, the metric, the smallest gain that matters, trials, seeds, and what each step may cost.
+
+Once `short` has passed, run the sweep, confirmation, and rescore in order. Commit and push the
+study evidence before each rental so the machine can read the earlier steps from the checkout.
+
+```bash
+uv run jepalib study status studies/my-study
+# Commit and push the study with its passing short evidence.
+uv run --no-project scripts/vast.py run --name my_sweep --study studies/my-study --step sweep
+uv run jepalib study add studies/my-study sweep vast_runs/my_sweep/results/sweep.json
+# Commit and push the sweep evidence.
+uv run --no-project scripts/vast.py run --name my_confirm --study studies/my-study --step confirm
+uv run jepalib study add studies/my-study confirm vast_runs/my_confirm/results/confirm.json
+# Commit and push the confirmation evidence.
+# Put the saved sweep and confirmation models in my_models,
+# along with any earlier models named by the plan.
+uv run --no-project scripts/vast.py run --name again --study studies/my-study --step rescore --upload my_models
+uv run jepalib study add studies/my-study rescore vast_runs/again/results/rescore.json
+uv run jepalib study report studies/my-study
+```
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:65858470a151ef128415fdf57000a7dfdf5877281b47c33a87c6a1ab21a58caa -->
+
+- Status is computed from the evidence files every time. Changing the plan or an earlier step reopens the steps that follow. The code stamp covers package Python files, the study's `compare.py` and the training script. It excludes `study/__init__.py`, `study/gate.py` and `study/report.py` because checks and reports run again each time.
+- Rentals install dependencies from `uv.lock`, but changes to that file do not reopen evidence. If a dependency change could affect results, use `redo` to repeat the affected steps.
+
+<!-- /coderabbit-ai-generated:v1 -->
+- `vast.py` rents nothing for a step that may not start. Command, hours and cost come from the plan.
+- `add` refuses a sweep or a confirmation if a model it names is not in the `models` folder next to the file.
+- `redo` repeats a step. It needs a reason, which the report shows, and moves the old files to `superseded/`, where I can compare them with the new ones.
+- One arm only counts as better if the gain is large enough and an exact permutation test gives p = 0.05 or less. With three seeds each, that means every seed has to win. If the other arm wins by the same rules, the verdict is "worse". Everything else is "no clear difference".
+- An arm that was not tuned is allowed, the report says so next to its score.
+- The report also lists the trials that failed, the licence and bias of the data, and how the result could be misused.
+
+A score I type in does not count. The plan has no field for one, not even for older runs, only for the SHA-256 of their weights. `sweep` and `confirm` save every model in `results/models`, and `rescore` finds each one by its hash, builds it with the settings of the plan, and scores it on images with the same fingerprint. If a score is off by more than `max_rescore_gap`, the step fails. The report only uses the scores from `rescore`.
+
+What still gets through: a file of `rescore` that somebody writes by hand to match the other invented files, and a model that was trained in another way than the study says, for example longer or on `val`. Whoever has the saved models can run `rescore` again, which exposes the first one. Only training again exposes the second.
+
+The steps come from Google's [tuning playbook](https://github.com/google-research/tuning_playbook), [autoresearch](https://github.com/karpathy/autoresearch), and GraphCast, which [froze every choice before testing](https://arxiv.org/abs/2212.12794). Comparing with the official code number by number and confirming on new seeds are my own additions.
+
 ## Papers
 
 Papers and reports live in `papers/`, one folder each, and become PDFs with [Typst](https://typst.app). `papers/first-results` is a short sample built from the numbers in this README and the V-JEPA motion test.
@@ -446,6 +505,7 @@ To write a new one, copy `papers/first-results`. `papers/template.typ` lists eve
 | `training/` | config, schedules, training loop, checkpoints |
 | `evaluation/` | k-NN, linear and attentive probe, collapse metrics, state probe, retrieval, surprise |
 | `tuning/` | sweeps |
+| `study/` | the steps of a study, what each one needs, runner, report |
 | `benchmark/` | protocols, checks before training, runner, comparison |
 | `variants/ijepa/` | config, masking, model, recipe, reader for the official weights |
 | `variants/lejepa/` | config, crops, model, recipe |

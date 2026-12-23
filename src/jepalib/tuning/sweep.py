@@ -2,9 +2,10 @@
 
 import json
 import logging
+import math
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -20,6 +21,13 @@ from jepalib.files import replace_text
 from jepalib.training import EpochResult, TrainingConfig, train
 
 logger = logging.getLogger(__name__)
+
+if "ray" in sys.modules and "RAY_ENABLE_UV_RUN_RUNTIME_ENV" not in os.environ:
+    logger.warning(
+        "Ray was imported before jepalib. Under uv run, set RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 first, "
+        "or it copies the working directory for every worker"
+    )
+os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
 
 METRIC = "knn_top1"
 RESULTS_NAME = "sweep.json"
@@ -74,7 +82,8 @@ def run_trial[ConfigT](
         seeds: Number of training runs.
 
     Returns:
-        Mean and standard deviation over seeds of the k-NN accuracy, and the mean final loss.
+        Mean and standard deviation over seeds of the k-NN accuracy, and the mean final loss. A
+        setting whose loss stops being finite with any seed gets an accuracy of zero and no loss.
     """
     model_config = replace_fields(model_config, params.get("model", {}))
     training_config = replace_fields(training_config, params.get("training", {}))
@@ -84,16 +93,20 @@ def run_trial[ConfigT](
     for offset in range(seeds):
         seed = (training_config.seed or 0) + offset
         epoch_losses: list[float] = []
-        model = train(
-            recipe,
-            model_config,
-            replace(
-                training_config,
-                seed=seed,
-                experiment_name=f"{training_config.experiment_name}/seed_{seed}",
-            ),
-            on_epoch_end=partial(_record_loss, epoch_losses),
-        )
+        try:
+            model = train(
+                recipe,
+                model_config,
+                replace(
+                    training_config,
+                    seed=seed,
+                    experiment_name=f"{training_config.experiment_name}/seed_{seed}",
+                ),
+                on_epoch_end=partial(_record_loss, epoch_losses),
+            )
+        except FloatingPointError as error:
+            logger.warning("the setting diverged with seed %d: %s", seed, error)
+            return {METRIC: 0.0, f"{METRIC}_std": 0.0, "train_loss": math.inf}
         result = evaluate_knn(
             model,
             recipe,
@@ -119,12 +132,14 @@ def sweep[ConfigT](
     config: SweepConfig | None = None,
     knn_config: KNNConfig | None = None,
     space: SearchSpace | None = None,
+    on_trial_end: Callable[[dict[str, Any]], None] | None = None,
 ) -> SweepResult:
     """Search for the setting with the highest k-NN accuracy.
 
     Trials are not ranked by training loss, because a collapsed model can reach a very low one.
     They run in the current environment: under `uv run`, Ray would otherwise copy the working
-    directory, data included, and install the packages again for every worker.
+    directory, data included, and install the packages again for every worker. Ray reads that
+    setting when it is imported, so import this module before ray.
 
     Args:
         recipe: Recipe of the variant.
@@ -133,23 +148,21 @@ def sweep[ConfigT](
         config: Size and resources of the sweep, or None for the defaults.
         knn_config: Configuration of the evaluation, or None for the defaults.
         space: Ranges to search, or None for those of the recipe.
+        on_trial_end: Function called with every trial when it ends, or None. A trial has its
+            params, metrics, and experiment_name. One that failed twice has an accuracy of zero, an
+            infinite loss, and an error.
 
     Returns:
         The best setting, which is also written to sweep.json in the run folder, next to every
-        finished trial and to all settings that training the winner again needs.
+        trial and to all settings that training the winner again needs.
 
     Raises:
         ImportError: If the tune extra is not installed.
         OSError: If sweep.json cannot be written. The log then has its content.
         RuntimeError: If no trial finished.
     """
-    if "ray" in sys.modules and "RAY_ENABLE_UV_RUN_RUNTIME_ENV" not in os.environ:
-        logger.warning(
-            "Ray was imported before the sweep; under uv run, set RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 "
-            "first, or it copies the working directory for every worker"
-        )
-    os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
     try:
+        import ray
         from ray import tune
         from ray.tune.search.optuna import OptunaSearch
     except ImportError as error:
@@ -164,12 +177,52 @@ def sweep[ConfigT](
         working_directory=training_config.working_directory.resolve(),
     )
 
-    def trainable(params: dict[str, dict[str, float]]) -> dict[str, float]:
+    def trainable(params: dict[str, dict[str, float]]) -> dict[str, float | str]:
         """Run one trial inside a Ray worker."""
         preload_workers()
         trial_name = tune.get_context().get_trial_name()
         trial_config = replace(base, experiment_name=f"{base.experiment_name}/{trial_name}")
-        return run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
+        scores = run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
+        return {**scores, "experiment_name": trial_config.experiment_name}
+
+    trials: list[dict[str, Any]] = []
+    names = (METRIC, f"{METRIC}_std", "train_loss")
+
+    class Record(tune.Callback):
+        """Collects every trial when it ends."""
+
+        def on_trial_complete(
+            self, iteration: int, trials: list[Any], trial: Any, **info: Any
+        ) -> None:
+            """Record a trial that returned its scores."""
+            result = trial.last_result
+            self.add(
+                {
+                    "params": trial.config,
+                    "metrics": {name: result[name] for name in names},
+                    "experiment_name": result["experiment_name"],
+                }
+            )
+
+        def on_trial_error(
+            self, iteration: int, trials: list[Any], trial: Any, **info: Any
+        ) -> None:
+            """Record a trial that failed twice."""
+            reason = (trial.get_error() or "unknown error").strip().splitlines()[-1]
+            self.add(
+                {
+                    "params": trial.config,
+                    "metrics": dict(zip(names, (0.0, 0.0, math.inf), strict=True)),
+                    "experiment_name": f"{base.experiment_name}/{trial}",
+                    "error": str(reason),
+                }
+            )
+
+        def add(self, record: dict[str, Any]) -> None:
+            """Keep a record and pass it on."""
+            trials.append(record)
+            if on_trial_end:
+                on_trial_end(record)
 
     def to_domain(search_range: SearchRange) -> Any:
         """Convert a range to its Ray Tune equivalent."""
@@ -192,8 +245,14 @@ def sweep[ConfigT](
     if gpus is None:
         gpus = 1.0 if torch.cuda.is_available() else 0.0
 
+    if not ray.is_initialized():
+        ray.init()
+    cpus = min(config.cpus_per_trial, int(ray.cluster_resources()["CPU"]))
+    if cpus < config.cpus_per_trial:
+        logger.warning("this machine has only %d CPUs for a trial", cpus)
+
     tuner = tune.Tuner(
-        tune.with_resources(trainable, {"cpu": config.cpus_per_trial, "gpu": gpus}),
+        tune.with_resources(trainable, {"cpu": cpus, "gpu": gpus}),
         param_space={
             group: {name: to_domain(value) for name, value in ranges.items()}
             for group, ranges in space.items()
@@ -204,7 +263,12 @@ def sweep[ConfigT](
             num_samples=config.num_trials,
             search_alg=OptunaSearch(seed=base.seed),
         ),
-        run_config=tune.RunConfig(name="ray", storage_path=str(base.run_dir)),
+        run_config=tune.RunConfig(
+            name="ray",
+            storage_path=str(base.run_dir),
+            failure_config=tune.FailureConfig(max_failures=1),
+            callbacks=[Record()],
+        ),
     )
     results = tuner.fit()
     best = results.get_best_result()
@@ -214,14 +278,8 @@ def sweep[ConfigT](
 
     result = SweepResult(
         params=best.config,
-        metrics={name: best.metrics[name] for name in (METRIC, f"{METRIC}_std", "train_loss")},
+        metrics={name: best.metrics[name] for name in names},
     )
-    names = (METRIC, f"{METRIC}_std", "train_loss")
-    trials = [
-        {"params": trial.config, "metrics": {name: trial.metrics[name] for name in names}}
-        for trial in (results[index] for index in range(len(results)))
-        if trial.metrics is not None and METRIC in trial.metrics
-    ]
     logger.info("best setting: %s, %s", result.params, result.metrics)
     winner = {
         "variant": recipe.name,
@@ -295,5 +353,10 @@ def _record_loss(losses: list[float], result: EpochResult) -> None:
     Args:
         losses: List to extend in place.
         result: Outcome of the epoch.
+
+    Raises:
+        FloatingPointError: If the loss is not finite.
     """
+    if not math.isfinite(result.loss):
+        raise FloatingPointError(f"the loss is {result.loss} in epoch {result.epoch}")
     losses.append(result.loss)

@@ -1,5 +1,4 @@
 import hashlib
-import importlib.util
 import os
 import subprocess
 import sys
@@ -10,19 +9,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
-
-SCRIPT = Path(__file__).parents[1] / "scripts" / "vast.py"
-
-
-@pytest.fixture
-def vast(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    spec = importlib.util.spec_from_file_location("vast", SCRIPT)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "vast", module)
-    spec.loader.exec_module(module)
-    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
-    return module
+from conftest import VAST_SCRIPT
 
 
 class FakeVast:
@@ -135,7 +122,18 @@ def test_gone_offers_do_not_count_as_tries(
     monkeypatch.setattr(vast, "rent", rent)
     monkeypatch.setattr(vast, "find_commit", lambda ref, path: {"job.sh": ref}[path])
     monkeypatch.setattr(vast, "watch", lambda *args: 0)
-    argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
+    argv = [
+        "--output",
+        str(tmp_path),
+        "run",
+        "--name",
+        "a",
+        "--commit",
+        "abc",
+        "--exploratory",
+        "--",
+        "job.sh",
+    ]
     assert vast.main(argv) == 0
 
 
@@ -159,8 +157,9 @@ def test_two_factor_session_is_preferred(
     assert vast.connect_to_vast() == "session"
 
 
-def test_next_machine_is_tried_after_a_failed_start(
-    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("download_price", [0.0, 0.04])
+def test_retry_reserves_the_failed_rentals_download_budget(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, download_price: float
 ) -> None:
     tried: list[int] = []
 
@@ -169,7 +168,7 @@ def test_next_machine_is_tried_after_a_failed_start(
     def rent(client: Any, offer: Any, script: str, *args: Any) -> Any:
         tried.append(offer.id)
         secrets.update(line for line in script.splitlines() if "host_secret" in line)
-        return rental(vast, 60)
+        return rental(vast, 3600)
 
     def watch(*args: Any) -> int:
         if len(tried) == 1:
@@ -177,16 +176,61 @@ def test_next_machine_is_tried_after_a_failed_start(
         return 0
 
     client = FakeVast()
+    offers = client.search_offers("", "", 40)[:2]
+    offers[1].update(dph_total=0.1, inet_down_cost=download_price)
+    monkeypatch.setattr(client, "search_offers", lambda **kwargs: offers)
     monkeypatch.setattr(client, "show_user", lambda: {"credit": 5.0}, raising=False)
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast, "rent", rent)
     monkeypatch.setattr(vast, "find_commit", lambda ref, path: {"job.sh": ref}[path])
     monkeypatch.setattr(vast, "watch", watch)
-    argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
-    assert vast.main(argv) == 0
-    assert tried == [2, 1]
-    assert len(secrets) == 2
+    argv = [
+        "--output",
+        str(tmp_path),
+        "run",
+        "--name",
+        "a",
+        "--commit",
+        "abc",
+        "--max_cost",
+        "1.0",
+        "--exploratory",
+        "--",
+        "job.sh",
+    ]
+    assert vast.main(argv) == (1 if download_price else 0)
+    assert tried == ([2] if download_price else [2, 1])
+    assert len(secrets) == len(tried)
+
+
+@pytest.mark.parametrize(("max_cost", "expected"), [("0.45", [1]), ("0.6", [1, 2])])
+def test_failed_starts_count_towards_the_limit(
+    vast: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    max_cost: str,
+    expected: list[int],
+) -> None:
+    tried: list[int] = []
+
+    def rent(client: Any, offer: Any, *args: Any) -> Any:
+        tried.append(offer.id)
+        return rental(vast, 1800)
+
+    client = FakeVast()
+    offers = [offer | {"inet_down_cost": 0.0} for offer in client.search_offers("", "", 40)[:2]]
+    monkeypatch.setattr(client, "search_offers", lambda **kwargs: offers)
+    monkeypatch.setattr(client, "show_user", lambda: {"credit": 5.0}, raising=False)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
+    monkeypatch.setattr(vast, "rent", rent)
+    monkeypatch.setattr(vast, "watch", Mock(side_effect=vast.StartError("no image")))
+    monkeypatch.setattr(vast, "find_commit", lambda ref, path: {"job.sh": ref}[path])
+    limits = ["--max_hours", "1", "--max_cost", max_cost]
+    argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", *limits]
+    assert vast.main([*argv, "--exploratory", "--", "job.sh"]) == 1
+    assert tried == expected
 
 
 SHA256 = "0123456789abcdef" * 4
@@ -199,7 +243,13 @@ def dataset(vast: ModuleType) -> Any:
 def test_rental_survives_a_restart(vast: ModuleType, tmp_path: Path) -> None:
     for archive, folder in ((None, None), (dataset(vast), None), (None, str(tmp_path))):
         saved = vast.Rental(
-            instance_id=7, ends_at=1.0, hourly=0.4, host_secret="s", dataset=archive, upload=folder
+            instance_id=7,
+            ends_at=1.0,
+            hourly=0.4,
+            host_secret="s",
+            dataset=archive,
+            upload=folder,
+            purpose="a/short",
         )
         saved.save(tmp_path / "rental.json")
         if sys.platform != "win32":
@@ -398,7 +448,7 @@ def test_dataset_is_only_unpacked_with_the_right_hash(tmp_path: Path, intact: bo
     link.write_text(f'url = "{archive.as_uri()}"')
     target = tmp_path / "dataset"
     result = subprocess.run(
-        ["bash", SCRIPT.with_name("fetch_dataset.sh"), link, digest, target],
+        ["bash", VAST_SCRIPT.with_name("fetch_dataset.sh"), link, digest, target],
         env={"PATH": "/usr/bin:/bin", "RETRY_WAIT": "0"},
         capture_output=True,
         timeout=60,
@@ -582,7 +632,10 @@ def test_upload_arrives_completely(vast: ModuleType, tmp_path: Path) -> None:
             ["offers", "--dataset", "s3://bucket/images.tar", "--dataset_sha256", "g" + SHA256[1:]],
             "64 hexadecimal digits",
         ),
-        (["run", "--name", "job", "--upload", "file", "--", "job.sh"], "file is not a folder"),
+        (
+            ["run", "--name", "job", "--exploratory", "--upload", "file", "--", "job.sh"],
+            "file is not a folder",
+        ),
     ],
 )
 def test_invalid_transfer_options_stop_before_connecting(
@@ -676,6 +729,7 @@ def test_transfers_count_towards_budget_and_disk(
         "custom",
         "--upload",
         "models",
+        "--exploratory",
         "--",
         "job.sh",
     ]
@@ -710,7 +764,18 @@ def test_commit_without_the_fetcher_is_not_rented_for(
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     monkeypatch.setattr(vast.Dataset, "pinned", lambda self: (self, 1.0))
     monkeypatch.setattr(vast, "find_commit", Mock(side_effect=LookupError("not on GitHub")))
-    argv = ["--output", str(tmp_path), "run", "--name", "run", "--commit", "abc", "--max_cost", "5"]
+    argv = [
+        "--output",
+        str(tmp_path),
+        "run",
+        "--name",
+        "run",
+        "--exploratory",
+        "--commit",
+        "abc",
+        "--max_cost",
+        "5",
+    ]
     argv += ["--dataset", "s3://bucket/images.tar", "--dataset_sha256", SHA256, "--", "job.sh"]
     assert vast.main(argv) == 1
     create.assert_not_called()
@@ -858,7 +923,7 @@ def test_missing_dataset_link_does_not_create_a_target(tmp_path: Path) -> None:
     link = tmp_path / "missing"
     target = tmp_path / "dataset"
     result = subprocess.run(
-        ["bash", SCRIPT.with_name("fetch_dataset.sh"), link, "unused", target],
+        ["bash", VAST_SCRIPT.with_name("fetch_dataset.sh"), link, "unused", target],
         env={"PATH": "/usr/bin:/bin", "LINK_TIMEOUT": "0"},
         capture_output=True,
         text=True,
@@ -935,7 +1000,7 @@ def test_dataset_fetch_gives_up_after_three_attempts(tmp_path: Path) -> None:
     curl.write_text("#!/bin/bash\necho attempt >> attempts\nexit 1\n")
     curl.chmod(0o755)
     result = subprocess.run(
-        ["bash", SCRIPT.with_name("fetch_dataset.sh"), link, SHA256, tmp_path / "dataset"],
+        ["bash", VAST_SCRIPT.with_name("fetch_dataset.sh"), link, SHA256, tmp_path / "dataset"],
         cwd=tmp_path,
         env={"PATH": f"{curl.parent}:{os.defpath}", "RETRY_WAIT": "0"},
         capture_output=True,
@@ -971,7 +1036,7 @@ def test_dataset_fetch_retries_then_publishes_archive(tmp_path: Path) -> None:
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
 
     result = subprocess.run(
-        ["bash", SCRIPT.with_name("fetch_dataset.sh"), link, digest, target],
+        ["bash", VAST_SCRIPT.with_name("fetch_dataset.sh"), link, digest, target],
         cwd=tmp_path,
         env={"PATH": f"{bin_dir}:{os.defpath}", "RETRY_WAIT": "0"},
         capture_output=True,
@@ -995,3 +1060,80 @@ def test_legacy_rental_record_loads_without_transfer_fields(
     assert saved.instance_id == 7
     assert saved.dataset is None
     assert saved.upload is None
+
+
+@pytest.mark.parametrize(
+    ("flags", "problem"),
+    [
+        (["--study", "a"], "--study needs --step"),
+        (["--study", "a", "--step", "short", "--", "job.sh"], "--study needs --step"),
+        (["--study", "a", "--step", "rescore"], "rescore needs --upload"),
+        (["--exploratory"], "--exploratory needs a command"),
+        (["--exploratory", "--step", "short", "--", "job.sh"], "--exploratory needs a command"),
+    ],
+)
+def test_purpose_and_command_have_to_fit(
+    vast: ModuleType, capsys: pytest.CaptureFixture[str], flags: list[str], problem: str
+) -> None:
+    with pytest.raises(SystemExit):
+        vast.main(["run", "--name", "a", *flags])
+    assert problem in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("claimed", ["before", "meanwhile", "unknown", "never"])
+def test_a_step_runs_on_one_machine_only(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claimed: str
+) -> None:
+    def allow(args: Any) -> None:
+        args.command, args.claim = ["job.sh"], "1a2b"
+
+    other = {"id": 3, "label": "jepalib-a/short/1a2b"}
+    ours = {"id": 7, "label": "jepalib-a/short/1a2b"}
+    answers = {
+        "before": [[other]],
+        "meanwhile": [[], [other, ours], [other]],
+        "unknown": [[], ConnectionError("no network"), []],
+        "never": [[{"id": 2, "label": "jepalib-a/short/ffff"}, {"id": 1}], [ours]],
+    }
+    client = Mock(wraps=FakeVast())
+    client.show_user = lambda: {"credit": 5.0}
+    client.attach_ssh = Mock()
+    client.show_instances = Mock(side_effect=answers[claimed])
+    watch = Mock(return_value=0)
+    monkeypatch.setattr(vast, "apply_study", allow)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
+    monkeypatch.setattr(vast, "find_commit", lambda ref, path: ref)
+    monkeypatch.setattr(vast, "watch", watch)
+    argv = ["--output", str(tmp_path), "run", "--name", "x", "--commit", "abc"]
+    argv += ["--study", str(tmp_path / "a"), "--step", "short"]
+    if claimed == "unknown":
+        with pytest.raises(ConnectionError):
+            vast.main(argv)
+    else:
+        assert vast.main(argv) == (0 if claimed == "never" else 1)
+    assert client.create_instance.called == (claimed != "before")
+    if client.create_instance.called:
+        script = client.create_instance.call_args.kwargs["onstart_cmd"]
+        assert script.index("\nsleep 60\n") < script.index("job.sh\nJOB")
+    assert client.destroy_instance.called == (claimed in ("meanwhile", "unknown"))
+    assert watch.called == (claimed == "never")
+    if claimed == "never":
+        assert client.create_instance.call_args.kwargs["label"] == "jepalib-a/short/1a2b"
+        assert vast.Rental.load(tmp_path / "x" / "rental.json").purpose == "a/short"
+
+
+def test_links_in_the_upload_are_refused_before_renting(
+    vast: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    upload = tmp_path / "upload"
+    upload.mkdir()
+    (tmp_path / "weights").touch()
+    try:
+        (upload / "a.safetensors").symlink_to(tmp_path / "weights")
+    except OSError:
+        pytest.skip("this account may not create links")
+    argv = ["run", "--name", "a", "--upload", str(upload), "--exploratory", "--", "job.sh"]
+    with pytest.raises(SystemExit):
+        vast.main(argv)
+    assert "is a link" in capsys.readouterr().err

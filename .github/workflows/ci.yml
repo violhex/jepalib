@@ -5,13 +5,14 @@ on: [push, pull_request]
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install --yes ffmpeg
       - name: Install deps
-        run: uv sync --dev --extra video
+        run: uv sync --dev --extra video --extra tune
       - name: Lint
         run: uv run ruff check .
       - name: Format

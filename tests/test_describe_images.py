@@ -9,7 +9,7 @@ SCRIPT = Path(__file__).parents[1] / "scripts" / "describe_images.py"
 
 
 def test_images_are_counted_and_measured(tmp_path: Path) -> None:
-    for name in ("cat/0.png", "cat/1.png", "dog/0.png"):
+    for name in ("cat/0.png", "cat/cache.jpg/1.png", "dog/cache.jpg/0.png"):
         path = tmp_path / "train" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (40, 32)).save(path)
@@ -36,6 +36,7 @@ def test_splits_have_independent_medians_and_empty_splits_are_reported(tmp_path:
     (root / "test").mkdir()
     (root / "README.txt").touch()
     (root / "train" / "cat" / ".DS_Store").touch()
+    (root / "train" / "cat" / "cache.jpg").mkdir()
 
     result = subprocess.run(
         [sys.executable, SCRIPT, root], check=True, capture_output=True, text=True, timeout=60

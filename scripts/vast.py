@@ -8,12 +8,18 @@ Save an API key once with `uvx vastai set api-key`. If Vast.ai asks for two-fact
 also run `uvx vastai tfa login`. Then:
 
     uv run scripts/vast.py offers
-    uv run scripts/vast.py run --name timing --max_hours 1 -- scripts/imagenette.sh 3 0
+    uv run scripts/vast.py run --name timing --exploratory -- scripts/imagenette.sh 3 0
+    uv run scripts/vast.py run --name tune --study studies/lejepa-imagenette --step sweep
+    uv run scripts/vast.py run --name again --study studies/lejepa-imagenette --step rescore \
+        --upload vast_runs/models
     uv run scripts/vast.py watch timing
 
 The machine is destroyed when the script ends, fails, or runs out of time. It also destroys itself
 at the time limit, in case this computer is off by then. If `run` is interrupted, `watch` picks it
 up again. Needs ssh, scp, and ssh-keygen.
+
+A run belongs to a step of a study or is marked as exploratory. For a step, nothing is rented before
+the earlier steps have passed, and the command, hours, and cost come from the plan of the study.
 
 With `--dataset` the machine first unpacks a tar archive from an S3 bucket. This computer signs a
 link that expires, so no storage key ever reaches the machine. The key comes from a profile
@@ -24,6 +30,7 @@ random secret, and a machine only counts as the rented one if it proves its host
 """
 
 import hashlib
+import importlib.util
 import json
 import logging
 import math
@@ -32,6 +39,7 @@ import re
 import secrets
 import shlex
 import subprocess
+import sys
 import tarfile
 import time
 from argparse import ArgumentParser, Namespace
@@ -49,6 +57,8 @@ from filelock import FileLock, Timeout
 
 logger = logging.getLogger("vast")
 
+ROOT = Path(__file__).resolve().parents[1]
+GATE = ROOT / "src" / "jepalib" / "study" / "gate.py"
 REPOSITORY = "https://github.com/violhex/jepalib"
 IMAGE = "ghcr.io/astral-sh/uv:python3.14-bookworm"
 WORKSPACE = "/workspace"
@@ -62,10 +72,12 @@ WAITING_SUFFIX = ".waiting"
 MAX_TRIES = 3
 TRANSFER_TRIES = 5
 INPUT_TRIES = 3
+CLAIM_SECONDS = 60
 UPLOADS_NAME = "upload_tries"
 GIT_TIMEOUT = 300
 SSH_FAILED = 255
 RECORD_NAME = "rental.json"
+LABEL_PREFIX = "jepalib-"
 FETCHER = "scripts/fetch_dataset.sh"
 REFUSED_STATUSES = frozenset({400, 404, 410})
 FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
@@ -270,6 +282,7 @@ class Rental:
         dataset: Archive that the job waits for, if any.
         upload: Local folder that the job waits for, if any.
         upload_state: State of that folder when the machine was rented, from folder_state.
+        purpose: Study and step of the run, or exploratory.
     """
 
     instance_id: int
@@ -279,6 +292,7 @@ class Rental:
     dataset: Dataset | None = None
     upload: str | None = None
     upload_state: str | None = None
+    purpose: str = "exploratory"
 
     @classmethod
     def load(cls, path: Path) -> Self:
@@ -566,6 +580,88 @@ class Machine:
                 raise RuntimeError(f"{name} did not arrive intact")
 
 
+def apply_study(args: Namespace) -> None:
+    """Take the command and the limits of a run from a study, if the study allows the step.
+
+    Args:
+        args: Parsed flags of the run command, changed in place.
+
+    Raises:
+        SystemExit: If the step may not start, or if the machine would not see the same files.
+    """
+    spec = importlib.util.spec_from_file_location("jepalib_study_gate", GATE)
+    assert spec is not None and spec.loader is not None
+    gate = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = gate
+    spec.loader.exec_module(gate)
+
+    root = args.study.resolve()
+    commit = _git("rev-parse", "HEAD")
+    try:
+        study = gate.Study(root)
+        study.require_ready(gate.Step(args.step))
+        args.claim = study.before(gate.Step(args.step))[:8]
+        if args.step == gate.Step.RESCORE:
+            study.find_models(args.upload)
+    except gate.StudyError as error:
+        raise SystemExit(f"error: {error}") from error
+    if not root.is_relative_to(ROOT):
+        raise SystemExit(f"error: {root} is outside this repository")
+    planned = Path(study.plan.script)
+    script = (ROOT / planned).resolve()
+    if planned.is_absolute() or not script.is_relative_to(ROOT):
+        raise SystemExit(f"error: {study.plan.script} must be relative to this repository")
+    if not script.is_file():
+        raise SystemExit(f"error: {study.plan.script} does not exist")
+    relative = script.relative_to(ROOT).as_posix()
+    untracked = ["."]
+    if args.upload and (upload := args.upload.resolve()).is_relative_to(ROOT):
+        untracked.append(f":(exclude,literal){upload.relative_to(ROOT).as_posix()}")
+    dirty = "error: commit and push first, the machine runs the current commit"
+    if (
+        _git("status", "--porcelain", "--untracked-files=no")
+        or _git("ls-files", "--others", "--exclude-standard", "--", *untracked)
+        or any(
+            name.endswith(".json")
+            for name in _git("ls-files", "--others", "--", f":(literal){root}").splitlines()
+        )
+        or not _git("branch", "--remotes", "--contains", commit)
+        or _git("rev-parse", "HEAD") != commit
+    ):
+        raise SystemExit(dirty)
+    if args.commit:
+        try:
+            named = _git("rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}")
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(dirty) from error
+        if named != commit:
+            raise SystemExit(dirty)
+    mode = _git("--literal-pathspecs", "ls-tree", "--format=%(objectmode)", commit, "--", relative)
+    if mode not in ("100644", "100755"):
+        raise SystemExit(f"error: {relative} is not a regular file in the selected commit")
+
+    args.max_hours = study.plan.max_hours[args.step]
+    args.max_cost = study.plan.max_cost[args.step]
+    args.commit = commit
+    args.command = [
+        f"./{relative}" if relative.startswith("-") else relative,
+        root.relative_to(ROOT).as_posix(),
+        args.step,
+    ]
+
+
+def _git(*command: str) -> str:
+    """Run git in this repository.
+
+    Args:
+        *command: Arguments of git.
+
+    Returns:
+        What it printed.
+    """
+    return subprocess.check_output(["git", *command], text=True, cwd=ROOT).strip()
+
+
 def connect_to_vast() -> VastClient:
     """Sign in to Vast.ai with the login of its command line.
 
@@ -676,7 +772,7 @@ def rent(
             offer.id,
             image=IMAGE,
             disk=disk,
-            label=f"jepalib-{name}",
+            label=f"{LABEL_PREFIX}{name}",
             onstart_cmd=script,
             ssh=True,
             direct=True,
@@ -702,6 +798,22 @@ def rent(
         destroy(client, rental.instance_id)
         raise
     return rental
+
+
+def find_claim(client: VastClient, name: str, before: int | None = None) -> int | None:
+    """Look for a machine of the account that already works on a run.
+
+    Args:
+        client: Vast.ai client.
+        name: Name of the run, which every machine carries as its label.
+        before: Only count machines that were rented before this one.
+
+    Returns:
+        The identifier of the oldest such machine, or None.
+    """
+    label = f"{LABEL_PREFIX}{name}"
+    machines = [int(item["id"]) for item in client.show_instances() if item.get("label") == label]
+    return min((id for id in machines if before is None or id < before), default=None)
 
 
 def destroy(client: VastClient, instance_id: int, attempts: int = 10, wait: float = 15.0) -> None:
@@ -935,6 +1047,7 @@ def startup_script(
     host_secret: str,
     dataset: Dataset | None = None,
     wait_for_upload: bool = False,
+    delay: int = 0,
 ) -> str:
     """Build the script that a machine runs when it starts.
 
@@ -946,14 +1059,16 @@ def startup_script(
         dataset: Archive to unpack before the command, which finds it in DATASET_DIR.
         wait_for_upload: Whether the command needs an uploaded folder, which it finds in
             UPLOAD_DIR.
+        delay: Seconds before the command starts, so that a machine that turns out to be a
+            duplicate is destroyed first.
 
     Returns:
         The script.
     """
-    fetch = ""
+    fetch = f"sleep {delay}\n" if delay else ""
     if dataset:
         digest = shlex.quote(dataset.sha256)
-        fetch = f"bash {FETCHER} {LINK_FILE} {digest} {DATASET_DIR}\n"
+        fetch += f"bash {FETCHER} {LINK_FILE} {digest} {DATASET_DIR}\n"
         fetch += f"export DATASET_DIR={DATASET_DIR}\n"
     if wait_for_upload:
         fetch += f"touch {UPLOAD_DIR}{WAITING_SUFFIX}\n"
@@ -1086,7 +1201,13 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     run.add_argument("--name", required=True, help="Name of the run and of its folder")
     run.add_argument("--commit", help="Commit to run, the current one by default")
     run.add_argument("--upload", type=Path, help="Local folder to send to the machine")
-    run.add_argument("command", nargs="+", help="Script and its arguments, after --")
+    purpose = run.add_mutually_exclusive_group(required=True)
+    purpose.add_argument("--study", type=Path, help="Study folder that decides what may run")
+    purpose.add_argument(
+        "--exploratory", action="store_true", help="Not a step of a study, so not a result either"
+    )
+    run.add_argument("--step", choices=("short", "sweep", "confirm", "rescore"), help="Study step")
+    run.add_argument("command", nargs="*", help="Script and its arguments, after --")
 
     for name, text in (("watch", "Pick up a run again"), ("destroy", "End a run now")):
         commands.add_parser(name, help=text).add_argument("name")
@@ -1097,8 +1218,18 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
         if not re.fullmatch(r"[0-9a-fA-F]{64}", args.dataset_sha256):
             parser.error("--dataset_sha256 must have 64 hexadecimal digits")
         args.dataset_sha256 = args.dataset_sha256.lower()
+    if args.action == "run" and args.study and (args.command or not args.step):
+        parser.error("--study needs --step, and takes the command from the plan")
+    if args.action == "run" and args.step == "rescore" and not args.upload:
+        parser.error("rescore needs --upload with the models of the sweep and the confirmation")
+    if args.action == "run" and args.exploratory and (args.step or not args.command):
+        parser.error("--exploratory needs a command and no --step")
     if getattr(args, "upload", None) and not args.upload.is_dir():
         parser.error(f"{args.upload} is not a folder")
+    if getattr(args, "upload", None):
+        links = [path for path in args.upload.rglob("*") if path.is_symlink()]
+        if links:
+            parser.error(f"{links[0]} is a link, the machine would not get the file behind it")
     return args
 
 
@@ -1113,6 +1244,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     args = _parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s")
+    if args.action == "run" and args.study:
+        apply_study(args)
     client = connect_to_vast()
 
     if args.action in ("watch", "destroy"):
@@ -1173,16 +1306,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     except LookupError as error:
         logger.error("%s", error)
         return 1
+    purpose = f"{args.study.resolve().name}/{args.step}" if args.study else "exploratory"
+    label = f"{purpose}/{args.claim}" if args.study else args.name
+    if args.study and (claim := find_claim(client, label)) is not None:
+        logger.error("machine %d already works on %s", claim, purpose)
+        return 1
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
     tries = 0
+    spent = 0.0
     for offer in offers:
         if tries == MAX_TRIES:
             break
+        if spent + offer.cost(limits) > limits.max_cost:
+            logger.warning("offer %d does not fit what is left of the limit", offer.id)
+            continue
         host_secret = secrets.token_hex(32)
         script = startup_script(
-            commit, args.command, limits.max_hours, host_secret, dataset, args.upload is not None
+            commit,
+            args.command,
+            limits.max_hours,
+            host_secret,
+            dataset,
+            args.upload is not None,
+            CLAIM_SECONDS if args.study else 0,
         )
         try:
             rental = rent(
@@ -1191,7 +1339,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 script,
                 public_key,
                 disk,
-                args.name,
+                label,
                 limits.max_hours,
                 host_secret,
                 dataset,
@@ -1201,12 +1349,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             logger.warning("%s", error)
             continue
         tries += 1
+        rental = replace(rental, purpose=purpose)
         rental.save(run_dir / RECORD_NAME)
         logger.info("rented machine %d with offer %d", rental.instance_id, offer.id)
+        if args.study:
+            try:
+                claim = find_claim(client, label, rental.instance_id)
+            except BaseException:
+                destroy(client, rental.instance_id)
+                raise
+            if claim is not None:
+                logger.error("machine %d started on %s at the same time", claim, purpose)
+                destroy(client, rental.instance_id)
+                return 1
         try:
             return watch(client, rental, args.key, run_dir)
         except StartError as error:
-            logger.warning("%s", error)
+            started = rental.ends_at - 3600 * limits.max_hours
+            spent += (time.time() - started) / 3600 * offer.hourly
+            spent += offer.download_price * limits.download_gb
+            logger.warning("%s; $%.2f counted against the budget", error, spent)
     logger.error("no machine started")
     return 1
 
