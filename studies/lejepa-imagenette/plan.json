@@ -140,6 +140,7 @@
   "known_limits": [
     "The val images were scored many times while the earlier settings were compared",
     "Trials of 30 epochs favour settings that start fast, which may not hold at 100",
-    "Every trial has one seed, so the sweep can pick a lucky one. The new seeds are there for that"
+    "Every trial has one seed, so the sweep can pick a lucky one. The new seeds are there for that",
+    "The two arms also differ in the starting learning rate, AdamW's beta2 (0.999 against 0.95), and gradient clipping (none against 1). None of the three is searched, so the study cannot say whether they cause a gap"
   ]
 }

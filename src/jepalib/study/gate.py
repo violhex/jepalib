@@ -18,7 +18,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from itertools import combinations
+from itertools import combinations, pairwise
 from pathlib import Path
 from statistics import fmean
 from typing import Any
@@ -27,6 +27,8 @@ MATCH_PARTS = ("loss", "gradients", "inputs", "schedule")
 MIN_CONFIRM_SEEDS = 3
 MIN_TRIALS = 10
 SIGNIFICANCE = 0.05
+SETUP_HOURS = 0.25
+TIME_MARGIN = 1.1
 METRICS = ("knn_top1", "linear_top1")
 SOURCES = ("paper", "official_code", "independent_code")
 WRITTEN_FIELDS = (
@@ -38,6 +40,7 @@ WRITTEN_FIELDS = (
     "data_bias",
     "misuse",
 )
+UNHASHED = ("study/__init__.py", "study/gate.py", "study/report.py")
 RERUN_KEYS = ("arm", "part", "against", "name")
 PLANNED_FLAGS = ("--epochs", "--seed", "--path_to_data", "--working_directory", "--experiment_name")
 DIGEST = re.compile(r"[0-9a-f]{16}")
@@ -213,7 +216,10 @@ class Plan:
                 found.append(f"arm {arm.name} needs the source of its earlier models")
             if arm.models and len(arm.models) < MIN_CONFIRM_SEEDS:
                 found.append(f"arm {arm.name} needs {MIN_CONFIRM_SEEDS} earlier models")
-            if not all(SHA256.fullmatch(digest) for digest in arm.models.values()):
+            digests = set(arm.models.values())
+            if len(digests) != len(arm.models) or not all(
+                SHA256.fullmatch(digest) and digest.strip("0") for digest in digests
+            ):
                 found.append(f"arm {arm.name} needs the SHA-256 of every earlier model")
         for name in SOURCES:
             excused = name == "independent_code" and self.no_independent_code_because
@@ -228,6 +234,10 @@ class Plan:
             found.append("every step needs at least one epoch")
         if not self.sweep_seeds or len(set(self.confirm_seeds)) < MIN_CONFIRM_SEEDS:
             found.append(f"the plan needs sweep seeds and {MIN_CONFIRM_SEEDS} confirmation seeds")
+        if len(set(self.confirm_seeds)) != len(self.confirm_seeds):
+            found.append("a confirmation seed appears twice")
+        if any(after - before != 1 for before, after in pairwise(self.sweep_seeds)):
+            found.append("the sweep seeds must count up by one")
         used = set(self.sweep_seeds) | {int(seed) for arm in self.arms for seed in arm.models}
         if used & set(self.confirm_seeds):
             found.append("confirmation seeds must not appear in the sweep or in earlier runs")
@@ -327,7 +337,7 @@ class Study:
         Returns:
             The content of the file.
         """
-        evidence: dict[str, Any] = json.loads(self.path(step).read_text(encoding="utf-8"))
+        evidence: dict[str, Any] = json.loads(self.path(step).read_bytes())
         return evidence
 
     def status(self) -> list[StepStatus]:
@@ -345,6 +355,8 @@ class Study:
                 evidence = self.read(step)
                 problems = self._stamp_problems(step, evidence)
                 problems += _CHECKS[step](self, evidence)
+            except FileNotFoundError as error:
+                problems = [f"{Path(error.filename).name} is missing"]
             except (KeyError, TypeError, ValueError, AttributeError) as error:
                 problems = [f"the file cannot be read as evidence: {error!r}"]
             blocked = next((status.step for status in statuses if not status.passed), None)
@@ -457,7 +469,7 @@ def read_plan(path: Path) -> Plan:
         StudyError: If the plan is missing, has unknown fields, or is incomplete.
     """
     try:
-        record: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        record: dict[str, Any] = json.loads(path.read_bytes())
         record["arms"] = tuple(
             Arm(**{**arm, "flags": tuple(arm.get("flags", ()))}) for arm in record["arms"]
         )
@@ -475,7 +487,10 @@ def read_plan(path: Path) -> Plan:
 
 
 def digest_code() -> str:
-    """Hash the source code that decides results, which is all of the package but this folder.
+    """Hash the source code that decides results.
+
+    The files that only check and report evidence are left out, since they are applied anew each
+    time.
 
     Returns:
         A short hash, the same on Windows and Linux.
@@ -484,7 +499,7 @@ def digest_code() -> str:
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*.py"), key=lambda path: path.relative_to(root).as_posix()):
         name = path.relative_to(root).as_posix()
-        if not name.startswith("study/"):
+        if name not in UNHASHED:
             digest.update(name.encode())
             digest.update(path.read_text(encoding="utf-8").encode())
     return digest.hexdigest()[:16]
@@ -520,9 +535,10 @@ def verdict(candidate: Sequence[float], reference: Sequence[float], min_gain: fl
     """
     gain = fmean(candidate) - fmean(reference)
     limit = SIGNIFICANCE + 1e-9
-    if gain >= min_gain and permutation_p_value(candidate, reference) <= limit:
+    smallest = min_gain - 1e-9
+    if gain >= smallest and permutation_p_value(candidate, reference) <= limit:
         return "better"
-    if -gain >= min_gain and permutation_p_value(reference, candidate) <= limit:
+    if -gain >= smallest and permutation_p_value(reference, candidate) <= limit:
         return "worse"
     return "no clear difference"
 
@@ -653,14 +669,19 @@ def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
             found.append(f"{arm.name}: effective_rank is {trained['effective_rank']:.3g}")
         if evidence["arms"][arm.name]["sweep_trials"] < 1:
             found.append(f"{arm.name}: the sweep itself was not tried")
+        if not all(0 < run[name] < math.inf for name in ("seconds_per_epoch", "scoring_seconds")):
+            found.append(f"{arm.name}: the run was not timed")
     runs = {name: result["run"] for name, result in evidence["arms"].items()}
+    growth = sum(plan.confirm_images[split] for split in ("train", "val")) / sum(
+        plan.tuning_images[split] for split in ("train", "dev")
+    )
     hours = {
         Step.SWEEP: sum(
             _run_hours(runs[arm.name], plan.sweep_epochs) * plan.trials * len(plan.sweep_seeds)
             for arm in plan.tuned_arms
         ),
         Step.CONFIRM: sum(
-            _run_hours(runs[arm.name], plan.confirm_epochs) * len(plan.confirm_seeds)
+            growth * _run_hours(runs[arm.name], plan.confirm_epochs) * len(plan.confirm_seeds)
             for arm in plan.arms_to_run
         ),
         Step.RESCORE: sum(
@@ -671,10 +692,12 @@ def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
             )
             for arm in plan.arms
         )
+        * growth
         * max(run["scoring_seconds"] for run in runs.values())
         / 3600,
     }
-    for step, needed in hours.items():
+    for step, running in hours.items():
+        needed = SETUP_HOURS + TIME_MARGIN * running
         if needed > plan.max_hours[step]:
             found.append(
                 f"{step} would take {needed:.1f} h, the plan allows {plan.max_hours[step]}"
@@ -716,17 +739,27 @@ def _check_sweep(study: Study, evidence: Mapping[str, Any]) -> list[str]:
         found.append("the epochs or seeds are not those of the plan")
     for arm in plan.tuned_arms:
         trials = evidence["arms"][arm.name]["trials"]
-        finished = [trial for trial in trials if math.isfinite(trial["metrics"]["knn_top1"])]
-        settings = {json.dumps(trial["params"], sort_keys=True) for trial in finished}
-        if len(finished) != plan.trials or len(settings) != plan.trials:
+        settings = {json.dumps(trial["params"], sort_keys=True) for trial in trials}
+        if len(trials) != plan.trials or len(settings) != plan.trials:
             found.append(
-                f"{arm.name}: {len(settings)} different settings finished, "
+                f"{arm.name}: {len(settings)} different settings were tried, "
                 f"the plan asks for {plan.trials}"
             )
-        for trial in finished:
-            failed = trial["metrics"].get("train_loss") == math.inf
-            if len(trial["models"]) != (0 if failed else len(plan.sweep_seeds)):
+        working = [trial for trial in trials if math.isfinite(trial["metrics"]["train_loss"])]
+        if 2 * len(working) < plan.trials:
+            found.append(f"{arm.name}: only {len(working)} of {plan.trials} trials worked")
+        for trial in trials:
+            expected = len(plan.sweep_seeds) if trial in working else 0
+            if len(trial["models"]) != expected:
                 found.append(f"{arm.name}: a trial has {len(trial['models'])} saved models")
+            if not math.isfinite(trial["metrics"]["knn_top1"]):
+                found.append(f"{arm.name}: a trial has no finite score")
+        space = evidence["arms"][arm.name]["space"]
+        for trial in trials:
+            for group, values in trial["params"].items():
+                for name, value in values.items():
+                    if not space[group][name]["low"] <= value <= space[group][name]["high"]:
+                        found.append(f"{arm.name}: {name} {value:g} is outside the search range")
     return found + _model_problems(
         digest for arm in plan.tuned_arms for models in study.trial_models(arm) for digest in models
     )
@@ -755,11 +788,13 @@ def _check_confirm(study: Study, evidence: Mapping[str, Any]) -> list[str]:
         if arm.tuned and result["params"] != study.best_params(arm):
             found.append(f"{arm.name}: the settings are not the best ones of the sweep")
         for run in result["runs"]:
-            if not all(math.isfinite(run["trained"][name]) for name in METRICS):
+            if "error" in run:
+                found.append(f"{arm.name}: seed {run['seed']} failed: {run['error']}")
+            elif not all(math.isfinite(run["trained"][name]) for name in METRICS):
                 found.append(f"{arm.name}: seed {run['seed']} has no finite score")
-    return found + _model_problems(
-        digest for arm in plan.arms for digest in study.models(arm).values()
-    )
+    if found:
+        return found
+    return _model_problems(digest for arm in plan.arms for digest in study.models(arm).values())
 
 
 def _check_rescore(study: Study, evidence: Mapping[str, Any]) -> list[str]:
@@ -779,7 +814,7 @@ def _check_rescore(study: Study, evidence: Mapping[str, Any]) -> list[str]:
             found.append(f"the images are not those of the {step} step")
     for arm in plan.arms:
         result = evidence["arms"][arm.name]
-        if {run["seed"]: run["model"] for run in result["val"]} != study.models(arm):
+        if [(run["seed"], run["model"]) for run in result["val"]] != [*study.models(arm).items()]:
             found.append(f"{arm.name}: these are not the models of the confirmation")
             continue
         if [trial["models"] for trial in result["dev"]] != study.trial_models(arm):
@@ -883,7 +918,7 @@ def _canonical(path: Path) -> bytes:
     Returns:
         The content as compact JSON with sorted keys.
     """
-    return json.dumps(json.loads(path.read_text(encoding="utf-8")), sort_keys=True).encode()
+    return json.dumps(json.loads(path.read_bytes()), sort_keys=True).encode()
 
 
 _CHECKS: Mapping[Step, Callable[[Study, Mapping[str, Any]], list[str]]] = {

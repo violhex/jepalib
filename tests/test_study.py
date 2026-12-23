@@ -21,12 +21,13 @@ from jepalib.study import (
     StudyError,
     add_evidence,
     format_report,
+    gate,
     redo,
     review_form,
     write_match,
 )
 from jepalib.study import runner as study_runner
-from jepalib.study.gate import MATCH_PARTS, permutation_p_value, verdict
+from jepalib.study.gate import MATCH_PARTS, digest_code, permutation_p_value, verdict
 from jepalib.study.runner import hash_file
 from jepalib.tuning.sweep import run_trial
 
@@ -145,17 +146,26 @@ def add_review(root: Path, step: Step, reviewer: str = "grace", passed: bool = T
     return add_evidence(study, step, path)
 
 
-def add_sweep(root: Path, count: int = TRIALS, **changes: Any) -> list[str]:
+def add_sweep(
+    root: Path,
+    count: int = TRIALS,
+    diverged: int = 1,
+    space: dict[str, Any] | None = None,
+    **changes: Any,
+) -> list[str]:
     study = Study(root)
     trials = [
         {
             "params": {"training": {"learning_rate": 1e-3 * (index + 1)}},
-            "metrics": {"knn_top1": 0.1 * index, "train_loss": math.inf if index == 0 else 1.0},
-            "models": [digest(f"trial {index}")] if index else [],
+            "metrics": {
+                "knn_top1": 0.1 * index,
+                "train_loss": math.inf if index < diverged else 1.0,
+            },
+            "models": [digest(f"trial {index}")] if index >= diverged else [],
         }
         for index in range(count)
     ]
-    space = {"training": {"learning_rate": {"low": 1e-3, "high": 1e-2, "log": True}}}
+    space = space or {"training": {"learning_rate": {"low": 1e-3, "high": 1e-2, "log": True}}}
     evidence = {
         **study.stamp(Step.SWEEP),
         "data": study.read(Step.SHORT)["data"],
@@ -308,6 +318,8 @@ def test_complete_study_reports_a_verdict(root: Path) -> None:
         ({"tolerances": {}}, "tolerance for loss"),
         ({"max_cost": {}}, "max_cost"),
         ({"max_rescore_gap": 0.01}, "max_rescore_gap"),
+        ({"confirm_seeds": [10, 11, 12, 12]}, "appears twice"),
+        ({"sweep_seeds": [0, 5]}, "count up by one"),
     ],
 )
 def test_incomplete_plan_is_refused(root: Path, change: dict[str, Any], problem: str) -> None:
@@ -323,10 +335,11 @@ def test_plan_cannot_bring_scores(root: Path) -> None:
     with pytest.raises(StudyError, match="scores"):
         Study(root)
     plan = make_plan()
-    plan["arms"][1]["models"]["0"] = "0.9"
-    write_plan(root, plan)
-    with pytest.raises(StudyError, match="SHA-256"):
-        Study(root)
+    for value in ("0.9", "0" * 64, plan["arms"][1]["models"]["1"]):
+        plan["arms"][1]["models"]["0"] = value
+        write_plan(root, plan)
+        with pytest.raises(StudyError, match="SHA-256"):
+            Study(root)
 
 
 def test_reviewer_has_to_get_the_same_numbers(root: Path) -> None:
@@ -371,6 +384,8 @@ def test_author_cannot_review_and_doubts_block(root: Path) -> None:
         {"trained": {"embedding_std": 0.0, "effective_rank": 5.0}},
         {"trained": {"embedding_std": 0.5, "effective_rank": float("nan")}},
         {"seconds_per_epoch": 3600.0},
+        {"seconds_per_epoch": math.nan},
+        {"seconds_per_epoch": 1000.0},
     ],
 )
 def test_broken_or_slow_short_run_blocks_the_sweep(root: Path, changes: dict[str, Any]) -> None:
@@ -392,6 +407,11 @@ def score_another_model(evidence: dict[str, Any]) -> None:
     evidence["arms"]["old"]["val"][0]["model"] = digest("another")
 
 
+def repeat_a_model(evidence: dict[str, Any]) -> None:
+    rows = evidence["arms"]["old"]["val"]
+    rows += [{**rows[0], "scores": {"knn_top1": 0.1, "linear_top1": 0.1}}] * 9
+
+
 def skip_a_trial(evidence: dict[str, Any]) -> None:
     evidence["arms"]["tuned"]["dev"].pop()
 
@@ -410,6 +430,7 @@ def leave_out_a_number(evidence: dict[str, Any]) -> None:
         (claim_confirmed_score, "linear_top1 of seed 10 was given as 0.6000"),
         (claim_trial_score, "knn_top1 of trial 3 was given as 0.3000"),
         (score_another_model, "not the models of the confirmation"),
+        (repeat_a_model, "not the models of the confirmation"),
         (skip_a_trial, "not the models of the sweep"),
         (use_other_images, "not those of the confirm step"),
         (leave_out_a_number, "no finite score"),
@@ -431,7 +452,16 @@ def test_every_run_needs_a_model_of_its_own(root: Path) -> None:
     assert add_confirm(root, runs=runs) == ["two runs have the same model"]
 
 
-@pytest.mark.parametrize("changes", [{"count": 9}, {"split": "val"}, {"seeds": [5]}])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"count": 9},
+        {"split": "val"},
+        {"seeds": [5]},
+        {"space": {"training": {"learning_rate": {"low": 1e-3, "high": 2e-3, "log": True}}}},
+        {"diverged": 6},
+    ],
+)
 def test_unequal_sweep_blocks_the_confirmation(root: Path, changes: dict[str, Any]) -> None:
     advance(root, Step.SHORT)
     assert add_sweep(root, **changes)
@@ -459,6 +489,62 @@ def test_later_changes_undo_the_steps(root: Path) -> None:
     assert all(not status.passed for status in Study(root, code="0" * 16).status())
 
 
+def test_damaged_folders_are_described_instead_of_crashing(root: Path) -> None:
+    advance(root, Step.FINAL_REVIEW)
+    plan = root / "plan.json"
+    plan.write_text(plan.read_text(), encoding="utf-16")
+    assert passed(root) == list(Step)
+    (root / "sweep.json").unlink()
+    problems = {status.step: status.problems for status in Study(root).status()}
+    assert "sweep.json is missing" in problems[Step.RESCORE]
+    redo(Study(root), Step.CONFIRM, "the sweep is gone")
+    (root / "superseded" / ".DS_Store").touch()
+    advance_from_sweep(root)
+    assert "01-confirm: the sweep is gone" in format_report(Study(root))
+
+
+def advance_from_sweep(root: Path) -> None:
+    assert add_sweep(root) == []
+    assert add_confirm(root) == []
+    assert add_rescore(root) == []
+
+
+def test_scoring_code_is_part_of_the_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = Path(gate.__file__).parents[1]
+    copy = tmp_path / "jepalib"
+    shutil.copytree(source, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(gate, "__file__", str(copy / "study" / "gate.py"))
+    before = digest_code()
+    for name, changes in (("report.py", False), ("runner.py", True)):
+        path = copy / "study" / name
+        path.write_text(path.read_text() + "\n")
+        assert (digest_code() != before) == changes
+
+
+def test_diverged_confirmation_keeps_the_other_seeds(
+    root: Path, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def train_and_score(*args: Any) -> dict[str, Any]:
+        seed = args[2].seed
+        if seed == 11:
+            raise FloatingPointError("the loss is nan")
+        return {"seed": seed, "trained": {"knn_top1": 0.6, "linear_top1": 0.6}}
+
+    monkeypatch.setattr(study_runner, "train_and_score", train_and_score)
+    monkeypatch.setattr(study_runner, "_keep_model", lambda *args: digest(str(args[1].seed)))
+    advance(root, Step.SWEEP)
+    folders = ["--path_to_data", str(data), "--working_directory", str(tmp_path / "work")]
+    main(["study", "run", str(root), "confirm", *folders, "--output", str(tmp_path / "out")])
+    evidence = tmp_path / "out" / "confirm.json"
+    runs = json.loads(evidence.read_text())["arms"]["tuned"]["runs"]
+    assert [run["seed"] for run in runs] == [10, 11, 12]
+    assert add_evidence(Study(root), Step.CONFIRM, evidence) == [
+        "tuned: seed 11 failed: the loss is nan"
+    ]
+
+
 def test_redo_keeps_the_old_evidence_and_its_reason(root: Path) -> None:
     advance(root, Step.RESCORE)
     with pytest.raises(StudyError, match="already has evidence"):
@@ -481,6 +567,8 @@ def test_verdict_needs_a_gain_beyond_chance() -> None:
     assert permutation_p_value([3, 4, 5], [0, 1, 2]) == pytest.approx(0.05)
     assert verdict([0.83, 0.84, 0.85], [0.80, 0.81, 0.82], 0.01) == "better"
     assert verdict([0.80, 0.81, 0.82], [0.83, 0.84, 0.85], 0.01) == "worse"
+    assert verdict([0.35] * 3, [0.34] * 3, 0.01) == "better"
+    assert verdict([0.351, 0.35, 0.349], [0.341, 0.34, 0.339], 0.01) == "better"
     assert verdict([0.81, 0.84, 0.85], [0.80, 0.81, 0.82], 0.01) == "no clear difference"
     assert verdict([0.803, 0.804, 0.805], [0.80, 0.801, 0.802], 0.01) == "no clear difference"
 
@@ -488,16 +576,14 @@ def test_verdict_needs_a_gain_beyond_chance() -> None:
 def test_invented_scores_do_not_survive_real_models(
     root: Path, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fake_sweep(*args: Any) -> None:
-        recipe, model_config, config, sweep_config, knn_config, _ = args
-        trials = []
+    def fake_sweep(*args: Any, on_trial_end: Callable[[dict[str, Any]], None]) -> None:
+        recipe, model_config, config, sweep_config, knn_config = args
         for index in range(sweep_config.num_trials):
-            params = {"training": {"learning_rate": 1.1e-4 * (index + 1)}}
+            params = {"training": {"learning_rate": 3.1e-4 * (index + 1)}}
             name = f"{config.experiment_name}/trial_{index}"
             trial = replace(config, experiment_name=name)
             metrics = run_trial(params, recipe, model_config, trial, knn_config, sweep_config.seeds)
-            trials.append({"params": params, "metrics": metrics, "experiment_name": name})
-        (config.run_dir / "sweep_trials.json").write_text(json.dumps(trials))
+            on_trial_end({"params": params, "metrics": metrics, "experiment_name": name})
 
     monkeypatch.setattr(study_runner, "sweep", fake_sweep)
     work, out, models = tmp_path / "work", tmp_path / "out", tmp_path / "models"
@@ -576,13 +662,28 @@ def test_rental_takes_command_and_limits_from_the_plan(
     root.mkdir(parents=True)
     write_plan(root, make_plan())
     advance(root, Step.MATCH_REVIEW)
-    for command in (["init", "-q"], ["add", "."]):
+    for command in (["init", "-q"], ["add", "studies"]):
         subprocess.run(["git", *command], check=True, cwd=tmp_path)
-    args = Namespace(study=root, step="short", commit=None, command=[], max_hours=9, max_cost=9)
+    models = tmp_path / "my_models"
+    models.mkdir()
+    (models / "a.safetensors").touch()
+    args = Namespace(
+        study=root, step="short", commit=None, command=[], max_hours=9, max_cost=9, upload=models
+    )
+    with pytest.raises(SystemExit, match=r"study_imagenette.sh does not exist"):
+        vast.apply_study(args)
+    script = tmp_path / "scripts" / "study_imagenette.sh"
+    script.parent.mkdir()
+    script.touch()
     with pytest.raises(SystemExit, match="commit and push"):
         vast.apply_study(args)
     identity = ["-c", "user.name=a", "-c", "user.email=a@b.c"]
-    subprocess.run(["git", *identity, "commit", "-qm", "x"], check=True, cwd=tmp_path)
+    for command in (["add", "scripts"], [*identity, "commit", "-qm", "x"]):
+        subprocess.run(["git", *command], check=True, cwd=tmp_path)
+    with pytest.raises(SystemExit, match="commit and push"):
+        vast.apply_study(args)
+    command = ["update-ref", "refs/remotes/origin/main", "HEAD"]
+    subprocess.run(["git", *command], check=True, cwd=tmp_path)
     vast.apply_study(args)
     assert args.command == ["scripts/study_imagenette.sh", "studies/tuning", "short"]
     assert (args.max_hours, args.max_cost) == (1, 1)

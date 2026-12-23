@@ -131,7 +131,7 @@ def redo(study: Study, step: Step, reason: str) -> Path:
         raise StudyError(f"{step} has no evidence to set aside")
     parent = study.root / SUPERSEDED
     parent.mkdir(exist_ok=True)
-    folder = parent / f"{len(list(parent.iterdir())) + 1:02d}-{step}"
+    folder = parent / f"{sum(path.is_dir() for path in parent.iterdir()) + 1:02d}-{step}"
     folder.mkdir()
     for path in old:
         path.rename(folder / path.name)
@@ -249,7 +249,7 @@ def _format_settings(study: Study) -> list[str]:
 
 
 def _failed_trials(study: Study) -> list[str]:
-    """Collect the settings whose loss stopped being finite.
+    """Collect the settings that did not train to the end.
 
     Args:
         study: The study.
@@ -259,10 +259,10 @@ def _failed_trials(study: Study) -> list[str]:
     """
     arms = study.read(Step.SWEEP)["arms"]
     return [
-        f"{arm.name}: {json.dumps(trial['params'])}"
+        f"{arm.name}: {json.dumps(trial['params'])}, {trial.get('error', 'no finite loss')}"
         for arm in study.plan.tuned_arms
         for trial in arms[arm.name]["trials"]
-        if not math.isfinite(trial["metrics"].get("train_loss", 0.0))
+        if not math.isfinite(trial["metrics"]["train_loss"])
     ]
 
 
@@ -281,4 +281,5 @@ def _repeated_steps(study: Study) -> list[str]:
     return [
         f"{path.name}: {(path / 'reason.txt').read_text(encoding='utf-8').strip()}"
         for path in sorted(folder.iterdir())
+        if path.is_dir()
     ]

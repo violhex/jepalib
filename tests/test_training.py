@@ -1,12 +1,14 @@
+import json
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import torch
 from accelerate.state import AcceleratorState, GradientState
 
 import jepalib
+from jepalib.base import SearchRange
 from jepalib.evaluation import KNNConfig, evaluate_knn, score_knn
 from jepalib.training import (
     EpochResult,
@@ -16,7 +18,7 @@ from jepalib.training import (
     load_model,
     weight_decay_at,
 )
-from jepalib.tuning.sweep import replace_fields, run_trial
+from jepalib.tuning.sweep import SweepConfig, replace_fields, run_trial, sweep
 from jepalib.variants.ijepa import IJEPA, IJEPAConfig
 from jepalib.variants.lejepa import LeJEPAConfig
 
@@ -254,6 +256,32 @@ def test_diverging_setting_loses_instead_of_ending_the_sweep(
         seeds=1,
     )
     assert metrics["knn_top1"] == 0.0
+
+
+def test_real_sweep_reports_every_trial_when_it_ends(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig
+) -> None:
+    pytest.importorskip("ray")
+    ended: list[dict[str, Any]] = []
+    sweep(
+        jepalib.get_recipe("ijepa"),
+        tiny_config,
+        training_config,
+        SweepConfig(num_trials=4, seeds=1, cpus_per_trial=10_000, gpus_per_trial=0),
+        KNNConfig(k=1),
+        {"training": {"epochs": SearchRange(low=-1, high=2, integer=True)}},
+        on_trial_end=ended.append,
+    )
+    assert json.loads((training_config.run_dir / "sweep_trials.json").read_text()) == ended
+    assert len(ended) == 4
+    assert {trial["params"]["training"]["epochs"] > 0 for trial in ended} == {True, False}
+    for trial in ended:
+        epochs = trial["params"]["training"]["epochs"]
+        run_dir = training_config.working_directory / trial["experiment_name"] / "seed_0"
+        weights = run_dir / f"checkpoint_{epochs - 1}" / "model.safetensors"
+        worked = epochs > 0
+        assert weights.is_file() == worked
+        assert ("error" in trial) != worked
 
 
 def test_swept_fields_reach_nested_configurations() -> None:

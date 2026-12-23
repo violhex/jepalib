@@ -261,7 +261,9 @@ def _run_short(
         if arm.tuned:
             name = f"{config.experiment_name}/sweep"
             trial = replace(config, epochs=1, experiment_name=name)
-            result["sweep_trials"] = len(_sweep_arm(study, recipe, model_config, trial, 1)[0])
+            tried: list[dict[str, Any]] = []
+            _sweep_arm(study, recipe, model_config, trial, 1, tried.append)
+            result["sweep_trials"] = sum("error" not in item for item in tried)
             save()
 
 
@@ -286,15 +288,29 @@ def _run_sweep(
     for arm in plan.tuned_arms:
         recipe, model_config, config = configure(arm)
         config = replace(config, epochs=plan.sweep_epochs, seed=plan.sweep_seeds[0])
-        trials, space = _sweep_arm(study, recipe, model_config, config, plan.trials)
-        for trial in trials:
+        config = replace(config, save_checkpoint_interval=plan.sweep_epochs)
+        trials: list[dict[str, Any]] = []
+        evidence["arms"][arm.name] = {
+            "flags": list(arm.flags),
+            "space": _describe_space(recipe),
+            "trials": trials,
+        }
+
+        def record(
+            trial: dict[str, Any],
+            config: TrainingConfig = config,
+            trials: list[dict[str, Any]] = trials,
+        ) -> None:
+            """Save a trial and its models as soon as it ends."""
             finished = math.isfinite(trial["metrics"]["train_loss"])
-            trial["models"] = [
+            models = [
                 keep(replace(config, experiment_name=f"{trial['experiment_name']}/seed_{seed}"))
                 for seed in (plan.sweep_seeds if finished else ())
             ]
-        evidence["arms"][arm.name] = {"flags": list(arm.flags), "space": space, "trials": trials}
-        save()
+            trials.append({**trial, "models": models})
+            save()
+
+        _sweep_arm(study, recipe, model_config, config, plan.trials, record)
 
 
 def _run_confirm(
@@ -324,13 +340,18 @@ def _run_confirm(
             config = replace(
                 replace_fields(config, params.get("training", {})),
                 epochs=plan.confirm_epochs,
+                save_checkpoint_interval=plan.confirm_epochs,
                 seed=seed,
                 experiment_name=f"{config.experiment_name}/seed_{seed}",
             )
             model_config = replace_fields(model_config, params.get("model", {}))
             knn_config = _knn_config(study, "val")
-            run = train_and_score(recipe, model_config, config, knn_config)
-            result["runs"].append({**run, "model": keep(config)})
+            try:
+                run = train_and_score(recipe, model_config, config, knn_config)
+                result["runs"].append({**run, "model": keep(config)})
+            except FloatingPointError as error:
+                logger.warning("seed %d of %s diverged: %s", seed, arm.name, error)
+                result["runs"].append({"seed": seed, "error": str(error)})
             save()
 
 
@@ -355,7 +376,7 @@ def _run_rescore(
         folder: Folder with the weights.
 
     Raises:
-        StudyError: If a model is missing.
+        StudyError: If a model is missing or does not fit its arm.
     """
     files = {hash_file(path): path for path in sorted(folder.rglob("*.safetensors"))}
     arms = study.plan.arms
@@ -364,18 +385,33 @@ def _run_rescore(
     if missing := [digest for digest in needed if digest not in files]:
         raise StudyError(f"{folder} lacks {len(missing)} models: {', '.join(missing)}")
 
+    def load(
+        arm: Arm, digest: str, params: Mapping[str, Mapping[str, float]]
+    ) -> tuple[JEPAModel, Any]:
+        """Load one saved model with the settings of its run."""
+        recipe, model_config, _ = configure(arm)
+        model_config = replace_fields(model_config, params.get("model", {}))
+        model = recipe.build_model(model_config)
+        try:
+            model.load_state_dict(load_file(files[digest]))
+        except RuntimeError as error:
+            raise StudyError(f"{files[digest]} does not fit arm {arm.name}: {error}") from error
+        return model, model_config
+
     def score(
         arm: Arm, digest: str, params: Mapping[str, Mapping[str, float]], split: str
     ) -> dict[str, float]:
-        """Score one saved model with the settings of its run."""
-        recipe, model_config, config = configure(arm)
-        model_config = replace_fields(model_config, params.get("model", {}))
+        """Score one saved model."""
+        recipe, _, config = configure(arm)
         if split == "dev":
             config = replace(config, path_to_data=tuning_data)
-        model = recipe.build_model(model_config)
-        model.load_state_dict(load_file(files[digest]))
+        model, model_config = load(arm, digest, params)
         model.to("cuda" if torch.cuda.is_available() else "cpu")
         return _score(model, recipe, model_config, config, _knn_config(study, split))
+
+    for arm in arms:
+        for digest in study.models(arm).values():
+            load(arm, digest, study.best_params(arm) if arm.tuned else {})
 
     for arm in arms:
         best = study.best_params(arm) if arm.tuned else {}
@@ -397,8 +433,13 @@ def _run_rescore(
 
 
 def _sweep_arm(
-    study: Study, recipe: Recipe[Any], model_config: Any, config: TrainingConfig, trials: int
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, dict[str, Any]]]]:
+    study: Study,
+    recipe: Recipe[Any],
+    model_config: Any,
+    config: TrainingConfig,
+    trials: int,
+    on_trial_end: Callable[[dict[str, Any]], None],
+) -> None:
     """Sweep one arm on the dev split.
 
     Args:
@@ -407,11 +448,8 @@ def _sweep_arm(
         model_config: Configuration that the arm starts from.
         config: Configuration of the run that the arm starts from.
         trials: Number of trials.
-
-    Returns:
-        Every finished trial, and the lowest and highest value of every swept field.
+        on_trial_end: Function that gets every trial when it ends.
     """
-    space = recipe.search_space()
     seeds = len(study.plan.sweep_seeds)
     sweep(
         recipe,
@@ -419,14 +457,23 @@ def _sweep_arm(
         config,
         SweepConfig(num_trials=trials, seeds=seeds, cpus_per_trial=max(1, config.num_workers)),
         _knn_config(study, "dev"),
-        space,
+        on_trial_end=on_trial_end,
     )
-    finished = json.loads((config.run_dir / "sweep_trials.json").read_text(encoding="utf-8"))
-    ranges = {
+
+
+def _describe_space(recipe: Recipe[Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Write down the lowest and highest value of every swept field.
+
+    Args:
+        recipe: Recipe of the variant.
+
+    Returns:
+        The ranges by group and field.
+    """
+    return {
         group: {name: asdict(item) for name, item in fields.items()}
-        for group, fields in space.items()
+        for group, fields in recipe.search_space().items()
     }
-    return finished, ranges
 
 
 def _knn_config(study: Study, split: str) -> KNNConfig:

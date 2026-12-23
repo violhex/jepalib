@@ -483,8 +483,15 @@ def apply_study(args: Namespace) -> None:
         raise SystemExit(f"error: {error}") from error
     if not root.is_relative_to(ROOT):
         raise SystemExit(f"error: {root} is outside this repository")
-    if _git("status", "--porcelain", "--", ".") or (
-        args.commit and _git("rev-parse", args.commit) != _git("rev-parse", "HEAD")
+    if not (ROOT / study.plan.script).is_file():
+        raise SystemExit(f"error: {study.plan.script} does not exist")
+    checked = ["."]
+    if args.upload and args.upload.resolve().is_relative_to(ROOT):
+        checked.append(f":(exclude){args.upload.resolve().relative_to(ROOT).as_posix()}")
+    if (
+        _git("status", "--porcelain", "--", *checked)
+        or (args.commit and _git("rev-parse", args.commit) != _git("rev-parse", "HEAD"))
+        or not _git("branch", "--remotes", "--contains", "HEAD")
     ):
         raise SystemExit("error: commit and push first, the machine runs the current commit")
 

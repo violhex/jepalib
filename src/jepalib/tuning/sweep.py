@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from statistics import fmean, pstdev
@@ -121,6 +121,7 @@ def sweep[ConfigT](
     config: SweepConfig | None = None,
     knn_config: KNNConfig | None = None,
     space: SearchSpace | None = None,
+    on_trial_end: Callable[[dict[str, Any]], None] | None = None,
 ) -> SweepResult:
     """Search for the setting with the highest k-NN accuracy.
 
@@ -135,10 +136,13 @@ def sweep[ConfigT](
         config: Size and resources of the sweep, or None for the defaults.
         knn_config: Configuration of the evaluation, or None for the defaults.
         space: Ranges to search, or None for those of the recipe.
+        on_trial_end: Function called with every trial when it ends, or None. A trial has its
+            params, metrics, and experiment_name. One that failed twice has an accuracy of zero, an
+            infinite loss, and an error.
 
     Returns:
-        The best setting, which is also written to sweep.json in the run folder. Every finished
-        trial is in sweep_trials.json.
+        The best setting, which is also written to sweep.json in the run folder. Every trial is in
+        sweep_trials.json.
 
     Raises:
         ImportError: If the tune extra is not installed.
@@ -146,6 +150,7 @@ def sweep[ConfigT](
     """
     os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
     try:
+        import ray
         from ray import tune
         from ray.tune.search.optuna import OptunaSearch
     except ImportError as error:
@@ -168,6 +173,45 @@ def sweep[ConfigT](
         scores = run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
         return {**scores, "experiment_name": trial_config.experiment_name}
 
+    trials: list[dict[str, Any]] = []
+    names = (METRIC, f"{METRIC}_std", "train_loss")
+
+    class Record(tune.Callback):
+        """Collects every trial when it ends."""
+
+        def on_trial_complete(
+            self, iteration: int, trials: list[Any], trial: Any, **info: Any
+        ) -> None:
+            """Record a trial that returned its scores."""
+            result = trial.last_result
+            self.add(
+                {
+                    "params": trial.config,
+                    "metrics": {name: result[name] for name in names},
+                    "experiment_name": result["experiment_name"],
+                }
+            )
+
+        def on_trial_error(
+            self, iteration: int, trials: list[Any], trial: Any, **info: Any
+        ) -> None:
+            """Record a trial that failed twice."""
+            reason = (trial.get_error() or "unknown error").strip().splitlines()[-1]
+            self.add(
+                {
+                    "params": trial.config,
+                    "metrics": dict(zip(names, (0.0, 0.0, math.inf), strict=True)),
+                    "experiment_name": f"{base.experiment_name}/{trial}",
+                    "error": str(reason),
+                }
+            )
+
+        def add(self, record: dict[str, Any]) -> None:
+            """Keep a record and pass it on."""
+            trials.append(record)
+            if on_trial_end:
+                on_trial_end(record)
+
     def to_domain(search_range: SearchRange) -> Any:
         """Convert a range to its Ray Tune equivalent."""
         if search_range.integer:
@@ -180,8 +224,14 @@ def sweep[ConfigT](
     if gpus is None:
         gpus = 1.0 if torch.cuda.is_available() else 0.0
 
+    if not ray.is_initialized():
+        ray.init()
+    cpus = min(config.cpus_per_trial, int(ray.cluster_resources()["CPU"]))
+    if cpus < config.cpus_per_trial:
+        logger.warning("this machine has only %d CPUs for a trial", cpus)
+
     tuner = tune.Tuner(
-        tune.with_resources(trainable, {"cpu": config.cpus_per_trial, "gpu": gpus}),
+        tune.with_resources(trainable, {"cpu": cpus, "gpu": gpus}),
         param_space={
             group: {name: to_domain(value) for name, value in ranges.items()}
             for group, ranges in space.items()
@@ -196,6 +246,7 @@ def sweep[ConfigT](
             name="ray",
             storage_path=str(base.run_dir),
             failure_config=tune.FailureConfig(max_failures=1),
+            callbacks=[Record()],
         ),
     )
     results = tuner.fit()
@@ -206,18 +257,8 @@ def sweep[ConfigT](
 
     result = SweepResult(
         params=best.config,
-        metrics={name: best.metrics[name] for name in (METRIC, f"{METRIC}_std", "train_loss")},
+        metrics={name: best.metrics[name] for name in names},
     )
-    names = (METRIC, f"{METRIC}_std", "train_loss")
-    trials = [
-        {
-            "params": trial.config,
-            "metrics": {name: trial.metrics[name] for name in names},
-            "experiment_name": trial.metrics["experiment_name"],
-        }
-        for trial in (results[index] for index in range(len(results)))
-        if trial.metrics is not None and METRIC in trial.metrics
-    ]
     trials_path = base.run_dir / "sweep_trials.json"
     trials_path.write_text(json.dumps(trials, indent=2), encoding="utf-8")
     path = base.run_dir / "sweep.json"
