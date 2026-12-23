@@ -1,7 +1,9 @@
 import os
+import signal
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -42,6 +44,8 @@ case "$1 $2" in
         touch -d yesterday work_dir/lejepa_sweep/ray/earlier/result.json
         sleep 0.05
         echo finished >work_dir/lejepa_sweep/ray/trial/result.json
+        if [[ -e fail_sweep ]]; then exit 1; fi
+        if [[ -e slow_sweep ]]; then exec sleep 30; fi
         touch work_dir/lejepa_sweep/sweep.json
         ;;
     'python -') cat >/dev/null; echo "initialize ${*:3}" >>calls ;;
@@ -259,14 +263,59 @@ def test_only_one_sweep_runs_at_a_time(tmp_path: Path, commands: Path) -> None:
 def test_failed_sweep_leaves_no_earlier_results(tmp_path: Path, commands: Path) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     commands.mkdir(exist_ok=True)
-    (commands / "sweep.json").write_text("earlier sweep")
-    (tmp_path / "stop").touch()
+    run_dir = tmp_path / "work_dir" / "lejepa_sweep"
+    run_dir.mkdir(parents=True)
     script = ["bash", SCRIPTS / "sweep_imagenette.sh", "4", "20"]
-    assert subprocess.run(script, cwd=tmp_path, capture_output=True, timeout=60).returncode
-    assert not (commands / "sweep.json").exists()
+    for failure, sweeps in (("stop", 0), ("fail_sweep", 1)):
+        for path in (commands / "sweep.json", commands / "gpu.csv", run_dir / "sweep.json"):
+            path.write_text("earlier sweep")
+        (commands / "lejepa_sweep.log").write_text("earlier sweep")
+        (tmp_path / failure).touch()
+        assert subprocess.run(script, cwd=tmp_path, capture_output=True, timeout=60).returncode
+        (tmp_path / failure).unlink()
+        calls = (tmp_path / "calls").read_text().splitlines()
+        assert sum(call.startswith("sweep ") for call in calls) == sweeps
+        assert not (commands / "sweep.json").exists()
+        assert not any("earlier sweep" in path.read_text() for path in commands.iterdir())
 
 
-@pytest.mark.parametrize("flag", ["--val_split=val", "--experiment_name=x", "--work=elsewhere"])
+def test_results_folder_takes_one_sweep_at_a_time(tmp_path: Path, commands: Path) -> None:
+    commands.mkdir()
+    script = ["flock", commands, "bash", SCRIPTS / "sweep_imagenette.sh", "4", "20"]
+    result = subprocess.run(script, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1
+    assert "another sweep is writing" in result.stderr
+
+
+def test_collector_of_a_killed_sweep_ends(
+    tmp_path: Path, commands: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / DATA).mkdir(parents=True)
+    (tmp_path / "slow_sweep").touch()
+    monkeypatch.setenv("COLLECT_SECONDS", "0.2")
+    script = ["bash", SCRIPTS / "sweep_imagenette.sh", "4", "20"]
+    collected = commands / "finished_trials.jsonl"
+    lock = ["flock", "--nonblock", "work_dir/lejepa_sweep.lock", "true"]
+    with subprocess.Popen(
+        script,
+        cwd=tmp_path,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    ) as running:
+        give_up_at = time.monotonic() + 30
+        while not (collected.exists() and collected.read_text()):
+            assert time.monotonic() < give_up_at
+            time.sleep(0.05)
+        assert subprocess.run(lock, cwd=tmp_path).returncode == 1
+        os.killpg(running.pid, signal.SIGKILL)
+    time.sleep(1)
+    assert subprocess.run(lock, cwd=tmp_path).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "flag", ["--val_split=val", "--work=elsewhere", "--learn=1e-3", "--drop_path=0.3"]
+)
 def test_sweep_keeps_its_own_settings(tmp_path: Path, commands: Path, flag: str) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     (tmp_path / "data" / "imagenette_dev").mkdir()
