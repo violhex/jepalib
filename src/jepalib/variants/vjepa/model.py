@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from jepalib.base import JEPAModel
+from jepalib.evaluation import collapse_metrics
 from jepalib.nn import Predictor, VideoTransformer, gather_tokens, sincos_3d
 from jepalib.variants.vjepa.config import VJEPAConfig
 from jepalib.variants.vjepa.masking import TubeMasks, VJEPABatch
@@ -80,9 +81,9 @@ class VJEPA(JEPAModel):
         long_range_loss = self._masked_loss(batch.clips, targets, batch.long_range)
 
         self._metrics = {
-            "target_std": targets.detach().std(0).mean(),
             "short_range_hidden": batch.short_range.hidden_share.mean(),
             "long_range_hidden": batch.long_range.hidden_share.mean(),
+            **collapse_metrics(targets),
         }
         return 0.5 * (short_range_loss + long_range_loss)
 
@@ -131,9 +132,8 @@ class VJEPA(JEPAModel):
             total_steps: Number of optimizer steps that the schedules are stretched over.
 
         Returns:
-            The momentum that was used, the hidden fraction of both masks, and the standard
-            deviation of the targets across the batch at each position. A collapsed model has one
-            near zero.
+            The momentum that was used, the hidden fraction of both masks, and the collapse
+            metrics of the target representations.
         """
         momentum = self.config.target.momentum(step, total_steps)
         self.config.target.update(self.target_encoder, self.context_encoder, momentum)
