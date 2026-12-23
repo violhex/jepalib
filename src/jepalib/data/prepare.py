@@ -12,8 +12,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -21,7 +22,8 @@ logger = logging.getLogger(__name__)
 
 RECORD_NAME = "dataset.json"
 SPLITS = ("train", "dev", "val")
-PARQUET_SPLITS = {"train": ("train",), "val": ("validation", "val", "test")}
+PARQUET_SPLITS = {"train": ("train",), "val": ("validation", "val")}
+SYNSET = re.compile(r"_(n\d{8})\.\w+$")
 IMAGE_SUFFIXES = {b"\xff\xd8\xff": ".jpg", b"\x89PNG": ".png"}
 
 
@@ -40,7 +42,12 @@ class PreparedDataset:
     fingerprint: str
 
 
-def prepare_images(source: Path, output: Path, dev_images_per_class: int = 50) -> PreparedDataset:
+def prepare_images(
+    source: Path,
+    output: Path,
+    dev_images_per_class: int = 50,
+    classes: Collection[str] | None = None,
+) -> PreparedDataset:
     """Write a labelled dataset as train, dev, and val folders with one subfolder per class.
 
     The images are copied byte for byte. Interrupted runs can be repeated.
@@ -50,24 +57,32 @@ def prepare_images(source: Path, output: Path, dev_images_per_class: int = 50) -
             Hugging Face image dataset. It is only read.
         output: Folder to write.
         dev_images_per_class: Training images per class that move to the dev split.
+        classes: Names of the classes to keep, or None for all. ImageNet classes are named by their
+            synset, such as n01440764.
 
     Returns:
         The identity of the dataset, which is also written to dataset.json.
 
     Raises:
         FileExistsError: If output already holds a prepared dataset.
-        ValueError: If the splits hold different classes, or if a class is too small.
+        ValueError: If the splits hold different classes, if a class is too small, or if one of the
+            requested classes is missing.
     """
     if (output / RECORD_NAME).exists():
         raise FileExistsError(f"{output} already holds a prepared dataset")
     if dev_images_per_class < 1:
         raise ValueError(f"dev_images_per_class must be positive, got {dev_images_per_class}")
 
+    wanted = None if classes is None else set(classes)
+    found: dict[str, set[str]] = {"train": set(), "val": set()}
     val_digests: set[str] = set()
     train_digests: dict[str, set[str]] = defaultdict(set)
     skipped = 0
     for split in ("val", "train"):
         for class_name, content in _read_split(source, split):
+            if wanted is not None and class_name not in wanted:
+                continue
+            found[split].add(class_name)
             digest = hashlib.sha256(content).hexdigest()[:32]
             if split == "val":
                 val_digests.add(digest)
@@ -80,6 +95,11 @@ def prepare_images(source: Path, output: Path, dev_images_per_class: int = 50) -
             folder = output / split / class_name
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"{digest}{_image_suffix(content)}").write_bytes(content)
+        if wanted is not None and wanted != found[split]:
+            missing = sorted(wanted - found[split])
+            raise ValueError(
+                f"{len(missing)} requested classes have no {split} images, such as {missing[0]}"
+            )
     if skipped:
         logger.info("dropped %d training images that also appear elsewhere", skipped)
 
@@ -163,6 +183,9 @@ def _read_split(source: Path, split: str) -> Iterator[tuple[str, bytes]]:
 def _read_parquet(files: list[Path]) -> Iterator[tuple[str, bytes]]:
     """Read the images of Parquet files written by Hugging Face Datasets.
 
+    ImageNet files carry their synset in the image name, which then names the class. Other classes
+    are named after their label.
+
     Args:
         files: Files with an image column and a label column.
 
@@ -183,7 +206,9 @@ def _read_parquet(files: list[Path]) -> Iterator[tuple[str, bytes]]:
         with pq.ParquetFile(path) as table:
             for batch in table.iter_batches(batch_size=256, columns=["image", "label"]):
                 for row in batch.to_pylist():
-                    yield f"class_{row['label']:04d}", row["image"]["bytes"]
+                    synset = SYNSET.search(row["image"]["path"] or "")
+                    name = synset[1] if synset else f"class_{row['label']:04d}"
+                    yield name, row["image"]["bytes"]
 
 
 def _image_suffix(content: bytes) -> str:
