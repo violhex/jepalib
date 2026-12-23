@@ -4,6 +4,7 @@ uv run python scripts/check_flags.py 2 train lejepa --epochs 5 --seed 0 --learni
 """
 
 import sys
+from argparse import Namespace
 from collections.abc import Sequence
 
 from jepalib import get_recipe
@@ -30,21 +31,33 @@ def changed_flags(count: int, command: Sequence[str], flags: Sequence[str]) -> l
 def searched_flags(variant: str, flags: Sequence[str]) -> list[str]:
     """Find the flags that a sweep would silently replace with the values it tries.
 
+    A given flag wins over an earlier one, so putting both ends of the searched range in front
+    shows which flags are given, whatever their value and however they are abbreviated.
+
     Args:
         variant: Name of the variant.
         flags: All flags of the sweep.
 
     Returns:
-        The searched flags that have another value than their default.
+        The searched flags among them.
     """
-    parser = build_parser()
-    given = parser.parse_args(["sweep", variant, *flags])
-    required = ("experiment_name", "path_to_data", "working_directory")
-    paths = [f"--{name}={getattr(given, name)}" for name in required]
-    default = parser.parse_args(["sweep", variant, *paths])
-    space = get_recipe(variant).search_space()
-    names = [field.rpartition(".")[2] for ranges in space.values() for field in ranges]
-    return [f"--{name}" for name in names if getattr(given, name) != getattr(default, name)]
+    ranges = {
+        name.rpartition(".")[2]: limits
+        for group in get_recipe(variant).search_space().values()
+        for name, limits in group.items()
+    }
+
+    def parse(end: str) -> Namespace:
+        """Parse the flags after one end, low or high, of every searched range."""
+        values = {name: getattr(limits, end) for name, limits in ranges.items()}
+        first = [
+            f"--{name}={round(value) if ranges[name].integer else value}"
+            for name, value in values.items()
+        ]
+        return build_parser().parse_args(["sweep", variant, *first, *flags])
+
+    low, high = parse("low"), parse("high")
+    return [f"--{name}" for name in ranges if getattr(low, name) == getattr(high, name)]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

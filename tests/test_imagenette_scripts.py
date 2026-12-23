@@ -39,11 +39,7 @@ case "$1 $2" in
         ;;
     'jepalib sweep')
         echo "sweep ${*:3}" >>calls
-        mkdir -p work_dir/lejepa_sweep/ray/{earlier,trial}
-        echo earlier >work_dir/lejepa_sweep/ray/earlier/result.json
-        touch -d yesterday work_dir/lejepa_sweep/ray/earlier/result.json
-        sleep 0.05
-        echo finished >work_dir/lejepa_sweep/ray/trial/result.json
+        echo finished >work_dir/lejepa_sweep/finished_trials.jsonl
         if [[ -e fail_sweep ]]; then exit 1; fi
         if [[ -e slow_sweep ]]; then exec sleep 30; fi
         touch work_dir/lejepa_sweep/sweep.json
@@ -96,7 +92,7 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
             archive.addfile(directory)
 
     monkeypatch.setenv("UPLOAD_DIR", "uploaded models")
-    models = ("seed0/last", "seed0/checkpoint_1", "seed/0_last")
+    models = ("seed0/last", "seed0/checkpoint_1", "seed/0_last", ".hidden/last")
     for model in models:
         checkpoint = tmp_path / "uploaded models" / model
         checkpoint.mkdir(parents=True)
@@ -161,7 +157,7 @@ def test_score_leaves_no_checkpoint_out(
     script = ["bash", SCRIPTS / "score.sh"]
     result = subprocess.run(script, cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert result.returncode == 1
-    assert f"models/{folder}/model.safetensors" in result.stderr
+    assert f"scored: {folder}/model.safetensors" in result.stderr
     assert "good" not in result.stderr
     assert not (tmp_path / "calls").exists()
 
@@ -171,7 +167,7 @@ def test_score_refuses_names_that_cannot_be_copied_back(
 ) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     monkeypatch.setenv("UPLOAD_DIR", "models")
-    for name in ("lambda0.05_seed0", "odd\\name"):
+    for name in ("lambda0.05_seed0", "odd\\name", "odd name"):
         checkpoint = tmp_path / "models" / name / "last"
         checkpoint.mkdir(parents=True)
         (checkpoint / "model.safetensors").touch()
@@ -179,7 +175,11 @@ def test_score_refuses_names_that_cannot_be_copied_back(
         ["bash", SCRIPTS / "score.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=10
     )
     assert result.returncode == 1
-    assert "rename odd\\name/last/model.safetensors" in result.stderr
+    lines = result.stderr.splitlines()
+    assert [line.split(":")[0] for line in lines] == [
+        "rename odd name/last/model.safetensors",
+        "rename odd\\name/last/model.safetensors",
+    ]
     assert not (tmp_path / "calls").exists()
 
 
@@ -210,6 +210,16 @@ def test_imagenette_scores_before_and_after_training(tmp_path: Path, commands: P
     assert calls[4:] == [f"evaluate {trained}"] * 2
     for flags in (f"--path_to_data {DATA}", "--epochs 2", "--seed 7", "--drop_path 0.1"):
         assert f" {flags} " in training
+
+
+@pytest.mark.parametrize(("setting", "precision"), [({}, "bf16"), ({"PRECISION": "no"}, "no")])
+def test_imagenette_trains_in_the_chosen_precision(
+    tmp_path: Path, commands: Path, setting: dict[str, str], precision: str
+) -> None:
+    (tmp_path / DATA).mkdir(parents=True)
+    script = ["bash", SCRIPTS / "imagenette.sh", "2", "7"]
+    subprocess.run(script, cwd=tmp_path, check=True, timeout=10, env=os.environ | setting)
+    assert f" --mixed_precision {precision} " in (tmp_path / "calls").read_text()
 
 
 def test_imagenette_does_not_score_an_earlier_checkpoint(tmp_path: Path, commands: Path) -> None:
@@ -259,6 +269,7 @@ def test_sweep_prepares_the_data_completely_and_ranks_on_dev(
     for flags in ("--val_split dev", "--num_trials 4", "--epochs 20", "--seeds 2"):
         assert f" {flags} " in f"{sweep} "
     assert (commands / "finished_trials.jsonl").read_text() == "finished\n"
+    assert "imagenette_dev" in (commands / "sweep_dataset.json").read_text()
     assert (commands / "sweep.json").exists()
     assert not (commands / "sweep.json.part").exists()
 
@@ -304,14 +315,11 @@ def test_results_folder_takes_one_sweep_at_a_time(tmp_path: Path, commands: Path
     assert "another sweep is writing" in result.stderr
 
 
-def test_collector_of_a_killed_sweep_ends(
-    tmp_path: Path, commands: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_killed_sweep_keeps_its_finished_trials(tmp_path: Path, commands: Path) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     (tmp_path / "slow_sweep").touch()
-    monkeypatch.setenv("COLLECT_SECONDS", "0.2")
     script = ["bash", SCRIPTS / "sweep_imagenette.sh", "4", "20"]
-    collected = commands / "finished_trials.jsonl"
+    finished = commands / "finished_trials.jsonl"
     lock = ["flock", "--nonblock", "work_dir/lejepa_sweep.lock", "true"]
     with subprocess.Popen(
         script,
@@ -321,17 +329,18 @@ def test_collector_of_a_killed_sweep_ends(
         start_new_session=True,
     ) as running:
         give_up_at = time.monotonic() + 30
-        while not (collected.exists() and collected.read_text()):
+        while not (finished.exists() and finished.read_text()):
             assert time.monotonic() < give_up_at
             time.sleep(0.05)
         assert subprocess.run(lock, cwd=tmp_path).returncode == 1
         os.killpg(running.pid, signal.SIGKILL)
-    time.sleep(1)
+    assert finished.read_text() == "finished\n"
+    assert not finished.is_symlink()
     assert subprocess.run(lock, cwd=tmp_path).returncode == 0
 
 
 @pytest.mark.parametrize(
-    "flag", ["--val_split=val", "--work=elsewhere", "--learn=1e-3", "--drop_path=0.3"]
+    "flag", ["--val_split=val", "--work=elsewhere", "--learn=1e-3", "--drop_path=0.1"]
 )
 def test_sweep_keeps_its_own_settings(tmp_path: Path, commands: Path, flag: str) -> None:
     (tmp_path / DATA).mkdir(parents=True)

@@ -3,7 +3,7 @@
 #
 # Usage: scripts/imagenette.sh EPOCHS SEED... [-- JEPALIB_FLAG...]
 # Trains on the images of $TRAIN_SIZE pixels (default: 320) and always scores on 320.
-# Finished files appear in $RESULTS_DIR (default: results).
+# Trains in $PRECISION (default: bf16). Finished files appear in $RESULTS_DIR (default: results).
 set -euo pipefail
 
 epochs=$1
@@ -76,7 +76,7 @@ PYTHON
     score "work_dir/${name}_untrained/initial" "${name}_untrained"
 
     uv run --no-sync accelerate launch --num_processes 1 --num_machines 1 --dynamo_backend no \
-        --mixed_precision bf16 -m jepalib train lejepa "${flags[@]}" \
+        --mixed_precision "${PRECISION:-bf16}" -m jepalib train lejepa "${flags[@]}" \
         2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
     score "work_dir/$name/$checkpoint" "${name}_eval"

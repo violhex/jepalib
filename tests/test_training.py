@@ -16,7 +16,13 @@ from jepalib.training import (
     load_model,
     weight_decay_at,
 )
-from jepalib.tuning.sweep import SweepResult, _write_results, replace_fields, run_trial
+from jepalib.tuning.sweep import (
+    SweepResult,
+    _record_trial,
+    _write_results,
+    replace_fields,
+    run_trial,
+)
 from jepalib.variants.ijepa import IJEPAConfig
 from jepalib.variants.lejepa import LeJEPAConfig
 
@@ -184,6 +190,18 @@ def test_sweep_results_are_replaced_together(
         _write_results(tmp_path, result, [], {"variant": "ijepa"})
     assert '"variant": "ijepa"' in caplog.text
     assert [path.read_text() for path in tmp_path.iterdir()] == [written]
+
+
+def test_finished_trials_are_added_to_a_file(tmp_path: Path) -> None:
+    path = tmp_path / "finished_trials.jsonl"
+    trials = [
+        {"params": {"training": {"learning_rate": rate}}, "metrics": {"knn_top1": 0.5}}
+        for rate in (1e-3, 2e-3)
+    ]
+    for trial in trials:
+        _record_trial(path, trial["params"], trial["metrics"])
+    assert [json.loads(line) for line in path.read_text().splitlines()] == trials
+    _record_trial(tmp_path / "missing" / "file", {}, {})
 
 
 def test_swept_fields_reach_nested_configurations() -> None:

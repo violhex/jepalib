@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 METRIC = "knn_top1"
 RESULTS_NAME = "sweep.json"
+TRIALS_NAME = "finished_trials.jsonl"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -136,7 +137,8 @@ def sweep[ConfigT](
 
     Returns:
         The best setting, which is also written to sweep.json in the run folder, next to every
-        finished trial and to all settings that training the winner again needs.
+        finished trial and to all settings that training the winner again needs. While the sweep
+        runs, finished_trials.jsonl gets a line for every trial that finishes.
 
     Raises:
         ImportError: If the tune extra is not installed.
@@ -169,7 +171,9 @@ def sweep[ConfigT](
         preload_workers()
         trial_name = tune.get_context().get_trial_name()
         trial_config = replace(base, experiment_name=f"{base.experiment_name}/{trial_name}")
-        return run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
+        metrics = run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
+        _record_trial(base.run_dir / TRIALS_NAME, params, metrics)
+        return metrics
 
     def to_domain(search_range: SearchRange) -> Any:
         """Convert a range to its Ray Tune equivalent."""
@@ -206,6 +210,8 @@ def sweep[ConfigT](
         ),
         run_config=tune.RunConfig(name="ray", storage_path=str(base.run_dir)),
     )
+    base.run_dir.mkdir(parents=True, exist_ok=True)
+    (base.run_dir / TRIALS_NAME).write_text("", encoding="utf-8")
     results = tuner.fit()
     best = results.get_best_result()
 
@@ -229,6 +235,7 @@ def sweep[ConfigT](
         "training": asdict(replace_fields(training_config, result.params.get("training", {}))),
         "evaluation": asdict(knn_config),
         "seeds": config.seeds,
+        "mixed_precision": os.environ.get("ACCELERATE_MIXED_PRECISION", "no"),
     }
     _write_results(base.run_dir, result, trials, winner)
     return result
@@ -287,6 +294,23 @@ def _write_results(
     except OSError:
         logger.error("could not write %s, its content is:\n%s", path, text)
         raise
+
+
+def _record_trial(path: Path, params: Mapping[str, Any], metrics: Mapping[str, float]) -> None:
+    """Add a finished trial to a file, so that it survives a sweep that is stopped.
+
+    Ray keeps the result as well, so a full disk only causes a warning.
+
+    Args:
+        path: File with one JSON object per line.
+        params: Values of the swept fields, grouped as in the search space.
+        metrics: Metrics of the trial.
+    """
+    try:
+        with path.open("a", encoding="utf-8") as file:
+            file.write(json.dumps({"params": params, "metrics": metrics}) + "\n")
+    except OSError as error:
+        logger.warning("could not add a trial to %s: %s", path, error)
 
 
 def _record_loss(losses: list[float], result: EpochResult) -> None:
