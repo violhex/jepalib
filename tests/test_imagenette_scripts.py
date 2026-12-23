@@ -42,7 +42,7 @@ case "$1 $2" in
         touch -d yesterday work_dir/lejepa_sweep/ray/earlier/result.json
         sleep 0.05
         echo finished >work_dir/lejepa_sweep/ray/trial/result.json
-        touch work_dir/lejepa_sweep/sweep{,_trials}.json
+        touch work_dir/lejepa_sweep/sweep.json
         ;;
     'python -') cat >/dev/null; echo "initialize ${*:3}" >>calls ;;
     'jepalib evaluate') echo "evaluate $3" >>calls; printf '%s\\n' "${@:3}" ;;
@@ -221,7 +221,32 @@ def test_sweep_prepares_the_data_completely_and_ranks_on_dev(
     for flags in ("--val_split dev", "--num_trials 4", "--epochs 20", "--seeds 2"):
         assert f" {flags} " in f"{sweep} "
     assert (commands / "finished_trials.jsonl").read_text() == "finished\n"
-    assert (commands / "sweep.json").exists() and (commands / "sweep_trials.json").exists()
+    assert (commands / "sweep.json").exists()
+    assert not (commands / "sweep.json.part").exists()
+
+
+def test_only_one_sweep_runs_at_a_time(tmp_path: Path, commands: Path) -> None:
+    (tmp_path / "work_dir").mkdir()
+    commands.mkdir(exist_ok=True)
+    (commands / "sweep.json").write_text("running sweep")
+    script = ["flock", "work_dir/lejepa_sweep.lock", "bash", SCRIPTS / "sweep_imagenette.sh"]
+    result = subprocess.run(
+        [*script, "4", "20"], cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 1
+    assert "another sweep is running" in result.stderr
+    assert (commands / "sweep.json").read_text() == "running sweep"
+    assert not (tmp_path / "calls").exists()
+
+
+def test_failed_sweep_leaves_no_earlier_results(tmp_path: Path, commands: Path) -> None:
+    (tmp_path / DATA).mkdir(parents=True)
+    commands.mkdir(exist_ok=True)
+    (commands / "sweep.json").write_text("earlier sweep")
+    (tmp_path / "stop").touch()
+    script = ["bash", SCRIPTS / "sweep_imagenette.sh", "4", "20"]
+    assert subprocess.run(script, cwd=tmp_path, capture_output=True, timeout=60).returncode
+    assert not (commands / "sweep.json").exists()
 
 
 @pytest.mark.parametrize("flag", ["--val_split=val", "--experiment_name=x", "--work=elsewhere"])

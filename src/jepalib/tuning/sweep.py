@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -22,8 +21,7 @@ from jepalib.training import EpochResult, TrainingConfig, train
 logger = logging.getLogger(__name__)
 
 METRIC = "knn_top1"
-BEST_NAME = "sweep.json"
-TRIALS_NAME = "sweep_trials.json"
+RESULTS_NAME = "sweep.json"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -136,8 +134,8 @@ def sweep[ConfigT](
         space: Ranges to search, or None for those of the recipe.
 
     Returns:
-        The best setting, which is also written to sweep.json in the run folder. Every finished
-        trial is in sweep_trials.json.
+        The best setting, which is also written to sweep.json in the run folder, next to every
+        finished trial.
 
     Raises:
         ImportError: If the tune extra is not installed.
@@ -253,36 +251,24 @@ def replace_fields[ConfigT](config: ConfigT, changes: Mapping[str, float]) -> Co
 
 
 def _write_results(run_dir: Path, result: SweepResult, trials: Sequence[Mapping[str, Any]]) -> None:
-    """Replace the best setting of an earlier sweep, then the list of all trials.
+    """Replace the results of an earlier sweep.
 
-    The best setting does not depend on the longer list: if only that cannot be written, the
-    error is logged and no list is left, because an earlier one belongs to other trials.
+    The best setting and all trials share one file that only appears once it is complete, so they
+    always belong to the same sweep.
 
     Args:
         run_dir: Folder of the sweep.
         result: Best setting.
         trials: Settings and metrics of every finished trial.
     """
-    _replace_text(run_dir / BEST_NAME, json.dumps(asdict(result), indent=2))
-    path = run_dir / TRIALS_NAME
-    try:
-        _replace_text(path, json.dumps(trials, indent=2))
-    except OSError:
-        logger.exception("could not write %s", path)
-        with suppress(OSError):
-            path.unlink(missing_ok=True)
-
-
-def _replace_text(path: Path, text: str) -> None:
-    """Write a file that only appears under its name once it is complete.
-
-    Args:
-        path: File to write or replace.
-        text: New content.
-    """
+    path = run_dir / RESULTS_NAME
     part = path.with_name(f"{path.name}.part")
-    part.write_text(text, encoding="utf-8")
-    part.replace(path)
+    try:
+        part.write_text(json.dumps(asdict(result) | {"trials": trials}, indent=2), encoding="utf-8")
+        part.replace(path)
+    except OSError:
+        part.unlink(missing_ok=True)
+        raise
 
 
 def _record_loss(losses: list[float], result: EpochResult) -> None:
