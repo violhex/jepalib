@@ -1,8 +1,8 @@
-"""Command line of the package: list, train, evaluate, sweep, and convert variants."""
+"""Command line of the package: train, evaluate, sweep, benchmark, and convert variants."""
 
 import logging
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import MISSING, fields
 from pathlib import Path
 from types import UnionType
@@ -10,11 +10,15 @@ from typing import Any, get_args, get_type_hints
 
 import torch
 
+from jepalib.benchmark import PROTOCOLS, Protocol, compare, find_results, run_benchmark
+from jepalib.data.prepare import prepare_images
 from jepalib.evaluation import (
+    AttentiveProbeConfig,
     KNNConfig,
     LinearProbeConfig,
     collapse_metrics,
     collect_features,
+    score_attentive,
     score_knn,
     score_linear,
 )
@@ -26,18 +30,27 @@ from jepalib.variants.ijepa import load_official_checkpoint
 
 logger = logging.getLogger(__name__)
 
+BENCHMARK_VARIANTS = ("ijepa", "lejepa")
+PROTOCOL_FIELDS = ("epochs", "warmup_epochs", "seed", "resume_from_checkpoint")
 
-def add_config_arguments(parser: ArgumentParser, config_type: type[Any]) -> None:
+
+def add_config_arguments(
+    parser: ArgumentParser, config_type: type[Any], skip: Collection[str] = ()
+) -> None:
     """Add one flag for every field of a flat configuration dataclass.
 
     Args:
         parser: Parser to extend in place.
         config_type: Dataclass with int, float, str, bool, or Path fields, optionally None.
+        skip: Names of fields that get no flag and keep their defaults.
     """
     group = parser.add_argument_group(config_type.__name__)
     hints = get_type_hints(config_type)
 
     for item in fields(config_type):
+        if item.name in skip:
+            parser.set_defaults(**{item.name: item.default})
+            continue
         value_type = hints[item.name]
         if isinstance(value_type, UnionType):
             value_type = next(arg for arg in get_args(value_type) if arg is not type(None))
@@ -89,13 +102,19 @@ def build_parser() -> ArgumentParser:
     evaluate = commands.add_parser(
         "evaluate",
         parents=[logging_options],
-        help="Score a checkpoint with k-NN and a linear probe",
+        help="Score a checkpoint with k-NN, a linear probe, and optionally an attentive probe",
     )
     evaluate.add_argument("checkpoint", type=Path, help="Checkpoint folder inside a run folder")
     evaluate.add_argument("--path_to_data", required=True, type=Path, help="Data root")
     evaluate.add_argument("--num_workers", default=16, type=int, help="Data loading processes")
+    evaluate.add_argument(
+        "--attentive",
+        action="store_true",
+        help="Also train an attentive probe, which keeps every token in memory",
+    )
     add_config_arguments(evaluate, KNNConfig)
     add_config_arguments(evaluate, LinearProbeConfig)
+    add_config_arguments(evaluate, AttentiveProbeConfig)
 
     convert = commands.add_parser(
         "convert", parents=[logging_options], help="Convert official weights to a checkpoint"
@@ -121,7 +140,61 @@ def build_parser() -> ArgumentParser:
                 add_config_arguments(variant, SweepConfig)
                 add_config_arguments(variant, KNNConfig)
 
+    _add_benchmark_commands(commands, logging_options)
     return parser
+
+
+def _add_benchmark_commands(commands: Any, logging_options: ArgumentParser) -> None:
+    """Add the commands that prepare, run, and compare benchmarks.
+
+    Args:
+        commands: Subcommands of the package, extended in place.
+        logging_options: Parser with the logging flags.
+    """
+    prepare = commands.add_parser(
+        "prepare", parents=[logging_options], help="Split a labelled image dataset for a benchmark"
+    )
+    prepare.add_argument("source", type=Path, help="Folder with train and val images, or Parquet")
+    prepare.add_argument("--output", required=True, type=Path, help="New data root to write")
+    prepare.add_argument(
+        "--dev_images_per_class",
+        default=50,
+        type=int,
+        help="Training images per class set aside for choosing hyperparameters",
+    )
+
+    compare_runs = commands.add_parser("compare", help="Compare finished benchmark runs")
+    compare_runs.add_argument("runs", nargs="+", type=Path, help="Folders with benchmark runs")
+
+    protocols = commands.add_parser(
+        "benchmark", help="Train and score a variant under shared conditions"
+    ).add_subparsers(dest="protocol", required=True)
+    for protocol in PROTOCOLS.values():
+        variants = protocols.add_parser(protocol.name, help=protocol.summary).add_subparsers(
+            dest="variant", required=True
+        )
+        for name in BENCHMARK_VARIANTS:
+            _add_benchmark_variant(variants, protocol, name, logging_options)
+
+
+def _add_benchmark_variant(
+    variants: Any, protocol: Protocol, name: str, logging_options: ArgumentParser
+) -> None:
+    """Add the command that benchmarks one variant.
+
+    Args:
+        variants: Subcommands of the protocol, extended in place.
+        protocol: Conditions of the benchmark.
+        name: Name of the variant.
+        logging_options: Parser with the logging flags.
+    """
+    recipe = get_recipe(name)
+    variant = variants.add_parser(name, parents=[logging_options], help=recipe.summary)
+    add_config_arguments(variant, TrainingConfig, skip=PROTOCOL_FIELDS)
+    recipe.add_arguments(variant)
+    variant.set_defaults(
+        **recipe.training_defaults, **protocol.variant_flags, **protocol.adapted_flags(name)
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -135,11 +208,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         for name in list_variants():
             print(f"{name}: {get_recipe(name).summary}")
         return
+    if args.command == "compare":
+        print(compare(find_results(args.runs)))
+        return
 
     configure_logging(args.log_level)
 
     if args.command == "evaluate":
         _evaluate(args)
+        return
+    if args.command == "prepare":
+        prepare_images(args.source, args.output, args.dev_images_per_class)
         return
     if args.command == "convert":
         model = load_official_checkpoint(args.source)
@@ -152,6 +231,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     training_config = config_from_args(TrainingConfig, args)
     if args.command == "train":
         train(recipe, model_config, training_config)
+    elif args.command == "benchmark":
+        results = run_benchmark(recipe, model_config, training_config, PROTOCOLS[args.protocol])
+        print(compare(results))
     else:
         sweep(
             recipe,
@@ -163,7 +245,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 
 def _evaluate(args: Namespace) -> None:
-    """Score a checkpoint with k-NN, a linear probe, and the collapse metrics.
+    """Score a checkpoint with k-NN, the probes, and the collapse metrics.
 
     Args:
         args: Parsed flags of the evaluate command.
@@ -179,6 +261,7 @@ def _evaluate(args: Namespace) -> None:
         args.path_to_data,
         knn_config,
         num_workers=args.num_workers,
+        keep_tokens=args.attentive,
     )
 
     knn = score_knn(
@@ -210,3 +293,19 @@ def _evaluate(args: Namespace) -> None:
         device=next(model.parameters()).device,
     )
     logger.info("linear top1=%.4f top5=%.4f penalty=%g", linear.top1, linear.top5, linear.penalty)
+
+    if features.train_tokens is not None and features.val_tokens is not None:
+        attentive = score_attentive(
+            features.train_tokens,
+            features.train_labels,
+            features.val_tokens,
+            features.val_labels,
+            config_from_args(AttentiveProbeConfig, args),
+            device=next(model.parameters()).device,
+        )
+        logger.info(
+            "attentive top1=%.4f top5=%.4f learning_rate=%g",
+            attentive.top1,
+            attentive.top5,
+            attentive.learning_rate,
+        )
