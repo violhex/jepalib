@@ -30,13 +30,18 @@ from jepalib.evaluation import (
     score_linear,
 )
 from jepalib.training import EpochResult, TrainingConfig, train
-from jepalib.training.checkpoints import checkpoint_epoch, checkpoint_name
+from jepalib.training.checkpoints import (
+    CONFIG_NAME,
+    WEIGHTS_NAME,
+    checkpoint_epoch,
+    checkpoint_name,
+)
 
 logger = logging.getLogger(__name__)
 
 PLAN_NAME = "plan.json"
 RESULT_NAME = "result.json"
-CHECKPOINT_FILES = ("model.safetensors", "optimizer.bin", "random_states_0.pkl")
+CHECKPOINT_FILES = (WEIGHTS_NAME, "optimizer.bin", "random_states_0.pkl")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -174,9 +179,10 @@ def run_benchmark[ConfigT](
         path = seed_config.run_dir / RESULT_NAME
         if path.exists():
             logger.info("seed %d is already finished", seed)
-            weights = seed_config.run_dir / checkpoint_name(plan.epochs - 1) / "model.safetensors"
-            if not weights.exists():
-                logger.warning("its result is kept, but its trained weights are not in %s", weights)
+            weights = seed_config.run_dir / checkpoint_name(plan.epochs - 1) / WEIGHTS_NAME
+            for needed in (weights, seed_config.run_dir / CONFIG_NAME):
+                if not needed.exists():
+                    logger.warning("its result is kept, but to load its model %s is needed", needed)
             result = read_result(path)
             if result.settings_digest is None:
                 result = replace(
@@ -230,7 +236,7 @@ def measure_cost[ConfigT](
 
     config: Any = model_config
     model = recipe.build_model(model_config).to(device)
-    return run_preflight(model, batches, steps, batch_size, config.image_size)
+    return run_preflight(model, batches, batch_size, config.image_size, steps)
 
 
 def score_encoder[ConfigT](

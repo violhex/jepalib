@@ -23,16 +23,20 @@ class PreflightError(RuntimeError):
 
 
 def run_preflight(
-    model: JEPAModel, batches: Iterable[Any], steps: int, batch_size: int, image_size: int
+    model: JEPAModel,
+    batches: Iterable[Any],
+    batch_size: int,
+    image_size: int,
+    steps: int | None = None,
 ) -> float:
     """Train a copy of a model for a few steps and check that every part takes part.
 
     Args:
         model: Model to check. It is not changed.
         batches: Training batches on the device of the model, one per step.
-        steps: Number of batches.
         batch_size: Number of images in each batch.
         image_size: Height and width of the encoder input in pixels.
+        steps: Number of batches, or None to load them all and count them.
 
     Returns:
         Floating point operations of the forward and backward pass per image.
@@ -41,6 +45,9 @@ def run_preflight(
         PreflightError: If the encoder ignores part of the image, the loss is not finite, a
             parameter gets no gradient, or training does not change the evaluated encoder.
     """
+    if steps is None:
+        batches = list(batches)
+        steps = len(batches)
     model = copy.deepcopy(model)
     device = next(model.parameters()).device
     generator = torch.Generator().manual_seed(0)

@@ -308,7 +308,8 @@ class Trainer[ConfigT]:
         The forward pass is repeated with the same weights and batches. If it is finite this time,
         the inputs and weights are not enough to explain the failure. Every process repeats all of
         its batches, because the processes wait for each other in LeJEPA's loss. The saved state is
-        from before that, since batch normalization changes in every forward pass.
+        from before that, since batch normalization changes in every forward pass. A process that
+        cannot repeat its batches stops without waiting for the others, which may be waiting for it.
 
         Args:
             epoch: Index of the epoch.
@@ -333,7 +334,8 @@ class Trainer[ConfigT]:
             fallback = "unknown, because the forward pass could not be repeated"
         if is_saved:
             self._save_failure({"model": state, "batches": batches})
-        self.accelerator.wait_for_everyone()
+        if len(modules) == len(batches):
+            self.accelerator.wait_for_everyone()
 
         origin = next(
             (

@@ -102,7 +102,8 @@ def compare(results: Sequence[SeedResult]) -> str:
 def _verdict(results: Sequence[SeedResult]) -> str:
     """Say whether training helped with every scorer and every seed.
 
-    A protocol can get more seeds after a run, so its own list counts before the one in the results.
+    A protocol can get more seeds after a run, so its own list counts too, not only the ones in the
+    results.
 
     Args:
         results: Results of one run.
@@ -121,12 +122,11 @@ def _verdict(results: Sequence[SeedResult]) -> str:
     if failed:
         return f"no ({', '.join(failed)})"
     protocol = PROTOCOLS.get(results[0].protocol)
+    planned = {seed for result in results for seed in result.planned_seeds or ()}
     if protocol is not None and protocol.digest == results[0].protocol_digest:
-        planned = set(protocol.seeds)
+        planned |= set(protocol.seeds)
     elif any(result.planned_seeds is None for result in results):
         return "seeds unknown"
-    else:
-        planned = {seed for result in results for seed in result.planned_seeds or ()}
     return "yes" if planned <= {result.seed for result in results} else "not all seeds yet"
 
 

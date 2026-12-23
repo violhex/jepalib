@@ -63,7 +63,7 @@ def test_preflight_passes_and_measures_cost(tiny_config: IJEPAConfig) -> None:
     torch.manual_seed(0)
     model = IJEPA(tiny_config)
     before = {name: value.clone() for name, value in model.state_dict().items()}
-    flops = run_preflight(model, make_batches(tiny_config), steps=2, batch_size=4, image_size=32)
+    flops = run_preflight(model, make_batches(tiny_config), batch_size=4, image_size=32)
     assert flops > 0
     for name, value in model.state_dict().items():
         torch.testing.assert_close(value, before[name], rtol=0, atol=0)
@@ -85,7 +85,7 @@ def test_preflight_catches_planted_bugs(
     model = IJEPA(tiny_config)
     plant(model)
     with pytest.raises(PreflightError, match=message):
-        run_preflight(model, make_batches(tiny_config), steps=2, batch_size=4, image_size=32)
+        run_preflight(model, make_batches(tiny_config), batch_size=4, image_size=32)
 
 
 def make_tokens(count: int, seed: int) -> tuple[Tensor, Tensor]:
@@ -273,11 +273,11 @@ def test_benchmark_spends_the_budget_and_continues(
     monkeypatch.setattr("jepalib.benchmark.runner.train", fail)
     assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
     assert find_results([benchmark_config.working_directory]) == results
-    assert "trained weights are not in" not in caplog.text
+    assert "to load its model" not in caplog.text
     last = benchmark_config.run_dir / "seed_0" / f"checkpoint_{plan['epochs'] - 1}"
     (last / "model.safetensors").unlink()
     assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
-    assert caplog.text.count("trained weights are not in") == 1
+    assert caplog.text.count("to load its model") == 1
 
     more_workers = replace(benchmark_config, num_workers=benchmark_config.num_workers + 1)
     assert run_benchmark(recipe, tiny_config, more_workers, TINY) == results
@@ -377,6 +377,8 @@ def test_compare_knows_seeds_that_a_protocol_got_later() -> None:
     results = [make_result(seed, 0.3, **conditions) for seed in smoke.seeds]
     assert compare(results[:1]).endswith("| not all seeds yet |")
     assert compare(results).endswith("| yes |")
+    more_planned = [replace(result, planned_seeds=(0, 1, 2)) for result in results]
+    assert compare(more_planned).endswith("| not all seeds yet |")
 
 
 def test_compare_does_not_rank_variants() -> None:
