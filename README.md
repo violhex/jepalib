@@ -14,7 +14,7 @@ The easy way to cheat is to map everything to the same vector (collapse), so eve
 
 ## Status
 
-v0.1.0. Tested on CPU only, no GPU or full ImageNet run yet, so there are no results to report. LeJEPA also got a 12 epoch run on 2,500 Imagenette images, just to see that it does not collapse. V-JEPA has only seen generated clips and a few fake videos, no real ones.
+v0.1.0. LeJEPA has been trained on a GPU, on Imagenette, see [First results](#first-results). No full ImageNet run yet. V-JEPA has only seen generated clips and a few fake videos, no real ones.
 
 - [x] I-JEPA
 - [x] LeJEPA
@@ -27,7 +27,8 @@ v0.1.0. Tested on CPU only, no GPU or full ImageNet run yet, so there are no res
 - [x] Loading the official I-JEPA weights
 - [x] Sweeps with Ray Tune + Optuna
 - [x] Checking the official I-JEPA weights against published values
-- [ ] First full training run
+- [x] First GPU training run (LeJEPA on Imagenette)
+- [ ] First full ImageNet run
 - [ ] More variants
 
 ## Setup
@@ -37,6 +38,8 @@ Needs Python 3.14+ and [uv](https://docs.astral.sh/uv/).
 ```bash
 uv sync
 ```
+
+On Windows this installs a CPU-only PyTorch. To train on a GPU, get the CUDA build from [pytorch.org](https://pytorch.org/get-started/locally/).
 
 Optional extras: `uv sync --extra tune` for sweeps, `--extra video` for V-JEPA on video files, `--extra wandb` or `--extra mlflow` for tracking.
 
@@ -277,6 +280,32 @@ ImageNet is the bigger test, 79.3% (Table 1), with `jepalib evaluate`. Not run y
 The weights are non-commercial (CC BY-NC 4.0). They are not in this repo, and neither is anything converted from them.
 
 The two losses come from the same code that `train` runs, so the loss, the masks and the starting point agree with theirs. That is not a full training run, which is still to do.
+
+## First results
+
+Does LeJEPA learn something, and is SIGReg what prevents collapse? I trained it on Imagenette with SIGReg (λ = 0.05) and without (λ = 0), three seeds each. The pass marks were fixed before the first run.
+
+k-NN accuracy on frozen features, 100 training and 50 validation images per class:
+
+| Seed | Untrained | λ = 0.05 | λ = 0 |
+| --- | --- | --- | --- |
+| 0 | 26.6% | **80.0%** | 30.8% |
+| 1 | 27.4% | **81.0%** | 28.6% |
+| 2 | 24.8% | **80.8%** | 20.6% |
+
+Last epoch, about the same for every seed:
+
+| | Expected | λ = 0.05 | λ = 0 |
+| --- | --- | --- | --- |
+| `embedding_std` | 0.8 to 1.2 with SIGReg, below 0.05 without | 0.95 to 0.96 | 0.0008 |
+| SIGReg loss | below 10 with SIGReg, about 105 without | 2.5 | 104.7 |
+
+With all images instead of 100 and 50 per class, λ = 0.05 gets 82.5% to 82.9%.
+
+- ViT-S/8 at 128x128 with 48 pixel small crops, batch size 256, 100 epochs, bf16, on an RTX 3060 with 12 GB. About 2.8 hours per run.
+- Batch size 256 only fit with activation checkpointing, which was in my test script and is not an option here yet.
+- This was the code of commit `4adb4f7`, before the defaults moved to the official recipe: 15 warmup epochs instead of 1, gradient clipping at 1, and no stochastic depth. The new defaults have not been run like this.
+- Imagenette is 10 easy classes. This shows that the training works, not how good LeJEPA is.
 
 ## Sweeps
 
