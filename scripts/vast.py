@@ -29,6 +29,7 @@ import importlib.util
 import json
 import logging
 import math
+import re
 import shlex
 import subprocess
 import sys
@@ -40,6 +41,7 @@ from dataclasses import asdict, dataclass, replace
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, Self
+from uuid import uuid4
 
 logger = logging.getLogger("vast")
 
@@ -55,6 +57,7 @@ LINK_FILE = f"{WORKSPACE}/dataset_link"
 DATASET_DIR = f"{WORKSPACE}/dataset"
 UPLOAD_DIR = f"{WORKSPACE}/upload"
 MAX_TRIES = 3
+TRANSFER_TRIES = 5
 RECORD_NAME = "rental.json"
 REFUSED_STATUSES = frozenset({400, 404, 410})
 FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
@@ -383,25 +386,37 @@ class Machine:
     def upload(self, folder: Path) -> None:
         """Send a folder to the machine, unless it is there already.
 
+        The archive ends with an empty file of a random name. The folder only gets its final name
+        when that file has arrived, so an interrupted transfer never looks complete.
+
         Args:
             folder: Folder whose content the job finds in UPLOAD_DIR.
 
         Raises:
             CalledProcessError: If the folder does not arrive completely.
+            OSError: If a file cannot be read or the connection breaks.
         """
         if self.run(f"test -d {UPLOAD_DIR} && echo ready || true").strip():
             return
         part = f"{UPLOAD_DIR}.part"
-        command = f"rm -rf {part} && mkdir {part} && tar -x -C {part} && mv {part} {UPLOAD_DIR}"
+        last = f".complete-{uuid4().hex}"
+        command = (
+            f"rm -rf {part} && mkdir {part} && tar -x -C {part} && "
+            f"rm {part}/{last} && mv {part} {UPLOAD_DIR}"
+        )
         process = subprocess.Popen(
             ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
             stdin=subprocess.PIPE,
             cwd=self.run_dir,
         )
         assert process.stdin is not None
-        with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
-            archive.add(folder, ".")
-        if code := process.wait():
+        try:
+            with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
+                archive.add(folder, ".")
+                archive.addfile(tarfile.TarInfo(last))
+        finally:
+            code = process.wait()
+        if code:
             raise subprocess.CalledProcessError(code, "ssh")
         logger.info("sent %s", folder)
 
@@ -699,6 +714,32 @@ def connect(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: 
     raise StartError(f"machine {rental.instance_id} did not start in time: {problem}")
 
 
+def send_inputs(machine: Machine, rental: Rental, wait: float) -> None:
+    """Send what the job waits for, and try again after a lost connection.
+
+    Args:
+        machine: Machine that runs the job.
+        rental: Rental that names the dataset and the folder to send.
+        wait: Seconds between tries.
+
+    Raises:
+        SubprocessError: If the last try fails on the machine or in SSH.
+        OSError: If the last try fails to read a file or loses the connection.
+    """
+    for tries_left in reversed(range(TRANSFER_TRIES)):
+        try:
+            if rental.dataset:
+                machine.send_link(rental.dataset)
+            if rental.upload:
+                machine.upload(Path(rental.upload))
+            return
+        except (subprocess.SubprocessError, OSError) as error:
+            if not tries_left or time.time() >= rental.ends_at:
+                raise
+            logger.warning("could not send the inputs, trying again: %s", error)
+        time.sleep(wait)
+
+
 def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float = 30.0) -> int:
     """Copy results while the job runs, then destroy the machine.
 
@@ -724,10 +765,7 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
     try:
         machine = connect(client, rental, key, run_dir, wait)
         logger.info("the job is running")
-        if rental.dataset:
-            machine.send_link(rental.dataset)
-        if rental.upload:
-            machine.upload(Path(rental.upload))
+        send_inputs(machine, rental, wait)
         while time.time() < rental.ends_at:
             try:
                 if find_instance(client, rental.instance_id) is None:
@@ -822,6 +860,18 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def _folder_gigabytes(folder: Path) -> float:
+    """Add up the files of a folder.
+
+    Args:
+        folder: Folder to measure.
+
+    Returns:
+        The size in GB.
+    """
+    return sum(path.lstat().st_size for path in folder.rglob("*") if path.is_file()) / 1e9
+
+
 def _parse_args(argv: Sequence[str] | None) -> Namespace:
     """Parse the command line.
 
@@ -838,7 +888,9 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
 
     search = ArgumentParser(add_help=False)
     search.add_argument("--gpu", default="RTX_4090", help="GPU name, with underscores")
-    search.add_argument("--disk", type=int, default=40, help="Disk space in GB, without --dataset")
+    search.add_argument(
+        "--disk", type=int, default=40, help="Disk space in GB, without --dataset and --upload"
+    )
     search.add_argument("--min_cores", type=int, default=12, help="Fewest virtual CPUs")
     search.add_argument("--min_ghz", type=float, default=0.0, help="Lowest CPU clock rate")
     search.add_argument("--max_price", type=float, default=0.7, help="Dollars per hour")
@@ -866,6 +918,10 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     args = parser.parse_args(argv)
     if getattr(args, "dataset", None) and not args.dataset_sha256:
         parser.error("--dataset needs --dataset_sha256")
+    if getattr(args, "dataset_sha256", None):
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", args.dataset_sha256):
+            parser.error("--dataset_sha256 must have 64 hexadecimal digits")
+        args.dataset_sha256 = args.dataset_sha256.lower()
     if args.action == "run" and args.study and (args.command or not args.step):
         parser.error("--study needs --step, and takes the command from the plan")
     if args.action == "run" and args.exploratory and (args.step or not args.command):
@@ -903,15 +959,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         dataset = Dataset(uri=args.dataset, sha256=args.dataset_sha256, profile=args.aws_profile)
         dataset_gb = dataset.gigabytes()
         logger.info("dataset: %.1f GB", dataset_gb)
+    upload = getattr(args, "upload", None)
+    upload_gb = _folder_gigabytes(upload) if upload else 0.0
+    if upload:
+        logger.info("upload: %.1f GB", upload_gb)
     limits = Limits(
         max_price=args.max_price,
         max_hours=args.max_hours,
         max_cost=args.max_cost,
-        download_gb=DOWNLOAD_GB + dataset_gb,
+        download_gb=DOWNLOAD_GB + dataset_gb + upload_gb,
         min_cores=args.min_cores,
         min_ghz=args.min_ghz,
     )
-    disk = args.disk + math.ceil(dataset_gb * 1.1)
+    disk = args.disk + math.ceil((dataset_gb + upload_gb) * 1.1)
     offers = find_offers(client, args.gpu, disk, limits)
     for offer in offers[:10]:
         logger.info(
