@@ -56,6 +56,23 @@ def test_embeddings_stay_with_their_image(tiny_lejepa_config: LeJEPAConfig) -> N
     torch.testing.assert_close(model.embed(batch)[:, 2:3], single)
 
 
+def test_checkpointing_gives_the_same_gradients(tiny_lejepa_config: LeJEPAConfig) -> None:
+    batch = make_batch(tiny_lejepa_config)
+    gradients = []
+    for checkpoint_activations in (False, True):
+        encoder = replace(
+            tiny_lejepa_config.encoder,
+            depth=3,
+            drop_path=0.5,
+            checkpoint_activations=checkpoint_activations,
+        )
+        torch.manual_seed(0)
+        model = LeJEPA(replace(tiny_lejepa_config, encoder=encoder))
+        model(batch).backward()
+        gradients.append([param.grad for param in model.trainable_parameters()])
+    torch.testing.assert_close(gradients[0], gradients[1], rtol=0, atol=0)
+
+
 def test_gradients_reach_every_trainable_parameter(tiny_lejepa_config: LeJEPAConfig) -> None:
     model = LeJEPA(tiny_lejepa_config)
     model(make_batch(tiny_lejepa_config)).backward()

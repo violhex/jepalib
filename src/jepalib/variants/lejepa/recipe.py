@@ -1,6 +1,6 @@
 """How to build, train, and sweep LeJEPA."""
 
-from argparse import ArgumentParser, Namespace
+from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, override
@@ -99,6 +99,12 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
         group.add_argument(
             "--drop_path", default=0.1, type=float, help="Stochastic depth of the last block"
         )
+        group.add_argument(
+            "--checkpoint_activations",
+            default=False,
+            action=BooleanOptionalAction,
+            help="Recompute activations in the backward pass to save memory",
+        )
         group.add_argument("--projector_hidden_dim", default=2048, type=int)
         group.add_argument("--projector_output_dim", default=64, type=int)
         group.add_argument("--projector_num_layers", default=3, type=int)
@@ -132,6 +138,7 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
                 depth=args.encoder_depth,
                 num_heads=args.encoder_num_heads,
                 drop_path=args.drop_path,
+                checkpoint_activations=args.checkpoint_activations,
             ),
             projector=ProjectorConfig(
                 hidden_dim=args.projector_hidden_dim,

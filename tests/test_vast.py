@@ -1,0 +1,139 @@
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+
+SCRIPT = Path(__file__).parents[1] / "scripts" / "vast.py"
+
+
+@pytest.fixture
+def vast(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    spec = importlib.util.spec_from_file_location("vast", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "vast", module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
+    return module
+
+
+class FakeVast:
+    def __init__(self, status: str = "running", failed_destroys: int = 0) -> None:
+        self.status = status
+        self.failed_destroys = failed_destroys
+        self.rented = {7}
+
+    def show_instances(self) -> list[dict[str, Any]]:
+        state = {"actual_status": self.status, "ssh_host": "host", "ssh_port": 22}
+        return [state | {"id": id} for id in self.rented]
+
+    def destroy_instance(self, id: int) -> dict[str, Any]:
+        if self.failed_destroys:
+            self.failed_destroys -= 1
+            raise ConnectionError("no network")
+        self.rented.discard(id)
+        return {"success": True}
+
+    def create_instance(self, id: int, **options: Any) -> dict[str, Any]:
+        return {"success": True, "new_contract": 7}
+
+    def attach_ssh(self, instance_id: int, ssh_key: str) -> dict[str, Any]:
+        raise ConnectionError("no network")
+
+    def search_offers(self, query: str, order: str, storage: float) -> list[dict[str, Any]]:
+        offer = {"gpu_name": "RTX 4090", "cpu_cores_effective": 16, "geolocation": None}
+        return [
+            offer | {"id": 1, "machine_id": 1, "dph_total": 0.30, "inet_down_cost": 0.05},
+            offer | {"id": 2, "machine_id": 2, "dph_total": 0.40, "inet_down_cost": 0.0},
+            offer | {"id": 3, "machine_id": 3, "dph_total": 0.30, "inet_down_cost": 0.5},
+            offer | {"id": 4, "machine_id": 2, "dph_total": 0.45, "inet_down_cost": 0.0},
+        ]
+
+
+def rental(vast: ModuleType, seconds: float) -> Any:
+    return vast.Rental(instance_id=7, ends_at=vast.time.time() + seconds, hourly=0.4)
+
+
+def test_offers_are_ranked_by_total_cost(vast: ModuleType) -> None:
+    limits = vast.Limits(max_price=0.5, max_hours=1.0, max_cost=1.0)
+    offers = vast.find_offers(FakeVast(), "RTX_4090", 40, limits)
+    assert [offer.id for offer in offers] == [2, 1]
+
+
+def test_direct_address_comes_before_the_relay(vast: ModuleType) -> None:
+    relay = {"ssh_host": "relay", "ssh_port": 10}
+    direct = {"public_ipaddr": "1.2.3.4", "ports": {"22/tcp": [{"HostPort": "40"}]}}
+    assert vast.ssh_addresses(relay | direct) == [("1.2.3.4", 40), ("relay", 10)]
+    assert vast.ssh_addresses(relay | {"ports": None}) == [("relay", 10)]
+
+
+def test_failed_start_destroys_the_machine(vast: ModuleType, tmp_path: Path) -> None:
+    client = FakeVast(status="exited", failed_destroys=2)
+    with pytest.raises(RuntimeError, match="exited"):
+        vast.watch(client, rental(vast, 60), tmp_path / "key", tmp_path)
+    assert not client.rented
+
+
+def test_timeout_destroys_the_machine(vast: ModuleType, tmp_path: Path) -> None:
+    client = FakeVast()
+    with pytest.raises(vast.StartError):
+        vast.watch(client, rental(vast, -1), tmp_path / "key", tmp_path)
+    assert not client.rented
+
+
+def test_failed_key_destroys_the_machine(vast: ModuleType) -> None:
+    client = FakeVast()
+    offer = vast.find_offers(
+        client, "RTX_4090", 40, vast.Limits(max_price=1, max_hours=1, max_cost=9)
+    )[0]
+    with pytest.raises(ConnectionError):
+        vast.rent(client, offer, "", "key", 40, "run", 1.0)
+    assert not client.rented
+
+
+def test_undestroyed_machine_is_reported(vast: ModuleType) -> None:
+    client = FakeVast(failed_destroys=100)
+    with pytest.raises(RuntimeError, match="may still be running"):
+        vast.destroy(client, 7)
+
+
+def test_two_factor_session_is_preferred(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = tmp_path / "vast_tfa_key"
+    modules = {
+        "vastai": SimpleNamespace(VastAI=lambda api_key: api_key),
+        "vastai.cli.util": SimpleNamespace(TFAKEY_FILE=str(session)),
+    }
+    monkeypatch.setattr(vast, "import_module", modules.__getitem__)
+    assert vast.connect_to_vast() is None
+    session.write_text("session\n")
+    assert vast.connect_to_vast() == "session"
+
+
+def test_next_machine_is_tried_after_a_failed_start(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tried: list[int] = []
+
+    def rent(client: Any, offer: Any, *args: Any) -> Any:
+        tried.append(offer.id)
+        return rental(vast, 60)
+
+    def watch(*args: Any) -> int:
+        if len(tried) == 1:
+            raise vast.StartError("no image")
+        return 0
+
+    client = FakeVast()
+    monkeypatch.setattr(client, "show_user", lambda: {"credit": 5.0}, raising=False)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
+    monkeypatch.setattr(vast, "rent", rent)
+    monkeypatch.setattr(vast, "watch", watch)
+    argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
+    assert vast.main(argv) == 0
+    assert tried == [2, 1]

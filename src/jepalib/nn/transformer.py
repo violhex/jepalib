@@ -8,6 +8,7 @@ from typing import cast
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -25,6 +26,9 @@ class TransformerConfig:
         drop_path: Probability that the last block skips a residual layer for a sample while
             training. It grows linearly from zero at the first block.
         fused_attention: Whether to use PyTorch's fused scaled dot-product attention.
+        checkpoint_activations: Whether to recompute the activations of every block in the backward
+            pass instead of keeping them. Training is slower, takes far less memory, and gives the
+            same result.
     """
 
     embed_dim: int = 768
@@ -36,6 +40,7 @@ class TransformerConfig:
     mlp_p: float = 0.0
     drop_path: float = 0.0
     fused_attention: bool = True
+    checkpoint_activations: bool = False
 
     def __post_init__(self) -> None:
         """Validate the dimensions."""
@@ -174,9 +179,23 @@ class TransformerBlock(nn.Module):
         self.norm2 = nn.LayerNorm(config.embed_dim, eps=1e-6)
         self.mlp = MLP(config)
         self.drop_path = DropPath(drop_path)
+        self.checkpoint_activations = config.checkpoint_activations
 
     def forward(self, tokens: Tensor) -> Tensor:
         """Apply the residual attention and MLP layers.
+
+        Args:
+            tokens: Input tokens with shape (B, N, D).
+
+        Returns:
+            Transformed tokens with shape (B, N, D).
+        """
+        if self.checkpoint_activations and torch.is_grad_enabled():
+            return checkpoint(self._add_residuals, tokens, use_reentrant=False)
+        return self._add_residuals(tokens)
+
+    def _add_residuals(self, tokens: Tensor) -> Tensor:
+        """Add the output of the attention and MLP layers to the tokens.
 
         Args:
             tokens: Input tokens with shape (B, N, D).
