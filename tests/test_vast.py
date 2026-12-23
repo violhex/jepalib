@@ -97,13 +97,13 @@ def test_failed_key_destroys_the_machine(vast: ModuleType) -> None:
     assert not client.rented
 
 
-@pytest.mark.parametrize("status", [404, 410])
+@pytest.mark.parametrize("status", [400, 404, 410])
 def test_gone_offer_is_told_apart(
     vast: ModuleType, monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
     def create_instance(id: int, **options: Any) -> dict[str, Any]:
         error = ConnectionError("refused")
-        error.__dict__["response"] = SimpleNamespace(status_code=status)
+        error.__dict__["response"] = SimpleNamespace(status_code=status, text="no")
         raise error
 
     client = FakeVast()
