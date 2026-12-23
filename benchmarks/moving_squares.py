@@ -484,8 +484,8 @@ def train_resumable(
 def export_model(model: VJEPA, variant: str, weights_dir: Path) -> None:
     """Save a trained model, unless a complete copy is there already.
 
-    An interrupted export leaves the configuration or the weights without the other one. The model
-    was just rebuilt from its archive, so such leftovers are replaced.
+    An interrupted export leaves the configuration or the weights without the other one, and is
+    repeated.
 
     Args:
         model: Trained model.
@@ -493,12 +493,8 @@ def export_model(model: VJEPA, variant: str, weights_dir: Path) -> None:
         weights_dir: Folder for the configuration and the weights.
     """
     name = checkpoint_name(NUM_EPOCHS - 1)
-    has_config = (weights_dir / CONFIG_NAME).exists()
-    if has_config and (weights_dir / name).exists():
-        return
-    if not has_config:
-        shutil.rmtree(weights_dir / name, ignore_errors=True)
-    save_model(model, variant, model.config, weights_dir, name)
+    if not ((weights_dir / CONFIG_NAME).exists() and (weights_dir / name).exists()):
+        save_model(model, variant, model.config, weights_dir, name)
 
 
 def load_results(path: Path) -> dict[str, dict[str, ProbeResult]]:

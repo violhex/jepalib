@@ -206,6 +206,7 @@ def test_only_one_program_uses_a_run_folder(
 
 FAILING_CHECK = "def fail(*_, **__): raise FileExistsError('refused')\n"
 FAILING_CHECK += "if os.environ['RANK'] == '0': trainer_module.{} = fail\n"
+ANY_TRACKER = "trainer_module.Trainer._trackers = lambda _: ['tensorboard']\n"
 
 
 @pytest.mark.parametrize(
@@ -214,8 +215,9 @@ FAILING_CHECK += "if os.environ['RANK'] == '0': trainer_module.{} = fail\n"
         (True, ""),
         (False, FAILING_CHECK.format("check_run_folder")),
         (False, FAILING_CHECK.format("save_run_config")),
+        (False, FAILING_CHECK.format("Trainer._init_trackers") + ANY_TRACKER),
     ],
-    ids=["in_use", "check", "save"],
+    ids=["in_use", "check", "save", "trackers"],
 )
 def test_every_process_learns_that_the_main_one_failed(
     tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path, in_use: bool, setup: str
@@ -291,6 +293,24 @@ def test_interrupted_export_can_be_repeated(
             patch.setattr(checkpoints, step, Mock(side_effect=KeyboardInterrupt))
             save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "checkpoint_0")
     load_model(save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "checkpoint_0"))
+
+
+def test_weights_of_an_earlier_interrupted_export_are_set_aside(
+    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path
+) -> None:
+    model = LeJEPA(tiny_lejepa_config)
+    save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "official")
+    (tmp_path / "config.json").unlink()
+    with pytest.raises(FileExistsError, match="already holds a run"):
+        save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "other")
+    load_model(save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "official"))
+    [earlier] = tmp_path.glob("official.*.part")
+    assert (earlier / "model.safetensors").is_file()
+
+    (tmp_path / "config.json").unlink()
+    (tmp_path / "official" / "optimizer.bin").touch()
+    with pytest.raises(FileExistsError, match="already holds a run"):
+        save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "official")
 
 
 def test_folder_of_an_unknown_variant_is_refused(

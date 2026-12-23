@@ -84,7 +84,7 @@ class Trainer[ConfigT]:
         )
         self._run_on_main(self._check_run_folder)
         if trackers:
-            self._init_trackers(recipe.name, model_config)
+            self._run_on_main(partial(self._init_trackers, recipe.name, model_config))
 
         self._save_run_config = partial(save_run_config, recipe.name, model_config, config)
         if config.seed is not None:

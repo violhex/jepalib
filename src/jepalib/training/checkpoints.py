@@ -108,6 +108,9 @@ def check_run_folder(variant: str, model_config: Any, run_dir: Path, *, resuming
 def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path, name: str) -> Path:
     """Write a model that load_model and the evaluate command can read.
 
+    Earlier versions wrote the weights before the configuration. Weights with this name and without
+    a configuration therefore come from an interrupted export, and are set aside.
+
     Args:
         model: Model to write.
         variant: Name of the variant.
@@ -133,6 +136,8 @@ def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path,
     checkpoint = run_dir / name
     part = run_dir / f"{name}.{uuid4().hex}{PART_SUFFIX}"
     with claim_folder(run_dir):
+        if not (run_dir / CONFIG_NAME).exists() and _holds_only_weights(checkpoint):
+            checkpoint.replace(run_dir / f"{name}.{uuid4().hex}{PART_SUFFIX}")
         if any(_holds_weights(path) for path in run_dir.glob("*")):
             raise FileExistsError(f"{run_dir} already holds a run")
         part.mkdir()
@@ -184,6 +189,18 @@ def _holds_weights(folder: Path) -> bool:
     if UNFINISHED_NAME.fullmatch(folder.name):
         return False
     return folder.name.startswith("checkpoint_") or (folder / WEIGHTS_NAME).is_file()
+
+
+def _holds_only_weights(folder: Path) -> bool:
+    """Recognize what save_model leaves behind, unlike the trainer, which also saves its state.
+
+    Args:
+        folder: Folder that may not exist.
+
+    Returns:
+        Whether the folder exists and holds nothing but weights.
+    """
+    return folder.is_dir() and {path.name for path in folder.iterdir()} <= {WEIGHTS_NAME}
 
 
 def _model_settings(config: Any) -> dict[str, Any]:
