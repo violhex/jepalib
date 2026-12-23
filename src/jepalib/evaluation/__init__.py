@@ -19,6 +19,9 @@ from jepalib.evaluation.linear import (
     evaluate_linear,
     score_linear,
 )
+from jepalib.evaluation.retrieval import RetrievalResult, score_retrieval
+from jepalib.evaluation.state import score_states
+from jepalib.evaluation.surprise import SurpriseResult, score_surprise, swap_endings
 
 __all__ = [
     "AttentiveProbeConfig",
@@ -29,6 +32,8 @@ __all__ = [
     "LabelledFeatures",
     "LinearProbeConfig",
     "LinearProbeResult",
+    "RetrievalResult",
+    "SurpriseResult",
     "collapse_metrics",
     "collect_features",
     "effective_rank",
@@ -38,4 +43,8 @@ __all__ = [
     "score_attentive",
     "score_knn",
     "score_linear",
+    "score_retrieval",
+    "score_states",
+    "score_surprise",
+    "swap_endings",
 ]

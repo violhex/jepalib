@@ -120,6 +120,44 @@ class VJEPA(JEPAModel):
             images = images.unsqueeze(2).expand(-1, -1, self.config.tubelet_size, -1, -1)
         return self.target_encoder(images, num_layers=num_layers)
 
+    @torch.no_grad()
+    def surprise(self, clips: Tensor, num_context_steps: int, mask_index: int = 1) -> Tensor:
+        """Predict the end of clips from their beginning and measure the error.
+
+        The context encoder only sees the first time steps, and the predictor fills in the rest.
+        Training hides the same patches in every time step instead, so predicting the future is
+        something the model was never trained for.
+
+        Args:
+            clips: Clips with shape (B, C, T, H, W), as long as the ones used for training.
+            num_context_steps: Number of time steps to show.
+            mask_index: Index of the mask token that stands for the future, by default the one of
+                the long-range masks.
+
+        Returns:
+            Mean absolute error of every future time step with shape (B, steps - context steps).
+
+        Raises:
+            ValueError: If the context is empty or leaves nothing to predict, or if the clips do
+                not have the size used for training.
+        """
+        num_steps, grid_size = self.config.num_steps, self.config.grid_size
+        size = (self.config.num_frames, self.config.image_size, self.config.image_size)
+        if clips.shape[2:] != size:
+            raise ValueError(f"expected clips of size {size}, got {tuple(clips.shape[2:])}")
+        if not 0 < num_context_steps < num_steps:
+            raise ValueError(
+                f"num_context_steps must be between 0 and {num_steps}, got {num_context_steps}"
+            )
+
+        ids = torch.arange(num_steps * grid_size**2, device=clips.device).expand(len(clips), -1)
+        context_ids, future_ids = ids.tensor_split([num_context_steps * grid_size**2], dim=1)
+        context_tokens = self.context_encoder(clips, context_ids)
+        predictions = self.predictor(context_tokens, context_ids, future_ids, mask_index)
+        targets = gather_tokens(normalize_targets(self.encode_targets(clips)), future_ids)
+        errors = (predictions.float() - targets).abs().mean(-1)
+        return errors.unflatten(1, (-1, grid_size**2)).mean(-1)
+
     @override
     def trainable_parameters(self) -> list[nn.Parameter]:
         """List the parameters of the context encoder and the predictor.

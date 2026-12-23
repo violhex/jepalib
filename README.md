@@ -254,6 +254,43 @@ I also planted five bugs that do not crash (`benchmarks/planted_bugs.py`, one se
 
 The healthy runs ended at a loss of 0.05 to 0.08 for I-JEPA and 0.70 for LeJEPA. Two of the last three bugs are far below that, so the loss alone would have picked the broken models. The two I-JEPA ones are weaker evidence, because the healthy run did not pass either at this size. What separates them is the linear probe: 8 points up when healthy, 1 to 2 points down with a bug.
 
+## What did it learn?
+
+These models output vectors, so you cannot ask them. You can test them though. `benchmarks/inspect_vjepa.py` asks a V-JEPA trained by `moving_squares.py` three questions where the right answer is known, because the clips are generated:
+
+| Question | How | What it does not prove |
+| --- | --- | --- |
+| What can be read from the features? | a linear probe for position, direction, size and brightness, after every block (`score_states`) | that the model uses any of it |
+| Can it tell two clips of the same kind apart? | find the same scene again under different noise, scored in bits (`score_retrieval`) | that it knows what makes them different |
+| Does it notice when something impossible happens? | the square jumps or turns around halfway (`score_surprise`) | that it understands physics |
+
+```bash
+uv run python benchmarks/inspect_vjepa.py work_dir/moving_squares_*/vjepa_*/checkpoint_19 --output work_dir/inspection.json
+```
+
+Things that would fool you, and what is done about them:
+
+- An untrained encoder already knows a lot, so every checkpoint is shown next to one.
+- Impossible clips can just be harder to predict. Here two normal clips swap their endings, so every beginning and ending shows up once on each side.
+- Being surprised by a change is not the same as being surprised by something impossible. `recolor` changes the brightness and breaks no law of motion, and `copying` is what you get by predicting that nothing changes.
+- Predicting the future is not what V-JEPA trains on. It fills in patches that are hidden in every frame.
+- A class probe can look great on features that only keep the class. [This paper](https://arxiv.org/abs/2608.20516) has one at 87% with 0 bits.
+
+What came out for three tiny V-JEPAs (3 blocks, 64 dimensions, 4,000 steps on a CPU), last block, untrained copy in brackets:
+
+| | Seed 0 | Seed 1 | Seed 2 |
+| --- | --- | --- | --- |
+| Direction, R² | 0.48 (0.15) | 0.55 (0.23) | 0.75 (0.17) |
+| Position, R² | 0.85 (0.80) | 0.90 (0.81) | 0.89 (0.82) |
+| Same scene, of 8.5 bits | 7.4 (8.2) | 7.3 (8.1) | 8.2 (8.3) |
+| Surprised by a jump, chance is 50% | 85% (59%) | 64% (59%) | 80% (50%) |
+| Surprised by a turn | 49% (48%) | 57% (45%) | 60% (49%) |
+| Surprised by a new brightness | 61% (54%) | 95% (66%) | 93% (59%) |
+
+So training taught it motion, which is the point of V-JEPA. The surprise says much less: two of the three seeds react more to a new brightness than to a jump, so mostly it notices that something changed. The models are tiny, so this tests the tests more than it tests V-JEPA.
+
+The three scores only need tensors, so they work for the other variants too. For your own video model you need something like `VJEPA.surprise`.
+
 ## Official I-JEPA weights
 
 Meta released [four I-JEPA checkpoints](https://github.com/facebookresearch/ijepa#pretrained-models). Download one, then turn it into a checkpoint that everything here can read:
@@ -332,7 +369,7 @@ The ranking uses the validation labels, so report final numbers on images the sw
 | `nn/` | image and video Transformers and their parts, predictor, EMA target, SIGReg |
 | `data/` | image and video transforms, video reading |
 | `training/` | config, schedules, training loop, checkpoints |
-| `evaluation/` | k-NN, linear and attentive probe, collapse metrics |
+| `evaluation/` | k-NN, linear and attentive probe, collapse metrics, state probe, retrieval, surprise |
 | `tuning/` | sweeps |
 | `benchmark/` | protocols, checks before training, runner, comparison |
 | `variants/ijepa/` | config, masking, model, recipe, reader for the official weights |
@@ -373,6 +410,8 @@ The V-JEPA code is also written from the paper, for the same reason. It reuses t
 - [LeJEPA] https://arxiv.org/abs/2511.08544
 - [V-JEPA] https://arxiv.org/abs/2404.08471
 - [V-JEPA 2] https://arxiv.org/abs/2506.09985
+- [Intuitive physics in V-JEPA] https://arxiv.org/abs/2502.11831
+- [Retrieval in bits] https://arxiv.org/abs/2608.20516
 
 ## License
 
