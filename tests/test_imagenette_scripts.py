@@ -149,6 +149,23 @@ def test_score_needs_a_checkpoint(
     assert [path.name for path in commands.iterdir()] == ["dataset.json"]
 
 
+@pytest.mark.parametrize("folder", ["run", "benchmark/lejepa/seed_0/checkpoint_1"])
+def test_score_leaves_no_checkpoint_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: Path, folder: str
+) -> None:
+    (tmp_path / DATA).mkdir(parents=True)
+    monkeypatch.setenv("UPLOAD_DIR", "models")
+    for name in ("good/last", folder):
+        (tmp_path / "models" / name).mkdir(parents=True)
+        (tmp_path / "models" / name / "model.safetensors").touch()
+    script = ["bash", SCRIPTS / "score.sh"]
+    result = subprocess.run(script, cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1
+    assert f"models/{folder}/model.safetensors" in result.stderr
+    assert "good" not in result.stderr
+    assert not (tmp_path / "calls").exists()
+
+
 def test_score_refuses_names_that_cannot_be_copied_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: Path
 ) -> None:
