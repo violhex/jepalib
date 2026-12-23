@@ -132,9 +132,9 @@
   "min_effective_rank": 5,
   "script": "scripts/study_imagenette.sh",
   "max_cost": {
-    "short": 0.25,
-    "sweep": 1.9,
-    "confirm": 1.35,
+    "short": 0.3,
+    "sweep": 2.1,
+    "confirm": 1.5,
     "rescore": 0.45
   },
   "max_hours": {
