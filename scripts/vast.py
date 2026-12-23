@@ -173,7 +173,7 @@ class Machine:
         self.run_dir = run_dir
         self.options = [
             "-i",
-            str(key),
+            str(key.resolve()),
             "-o",
             "IdentitiesOnly=yes",
             "-o",
@@ -185,7 +185,7 @@ class Machine:
             "-o",
             "StrictHostKeyChecking=accept-new",
             "-o",
-            f'UserKnownHostsFile="{(run_dir / "known_hosts").as_posix()}"',
+            "UserKnownHostsFile=known_hosts",
         ]
 
     def run(self, command: str) -> str:
@@ -205,6 +205,7 @@ class Machine:
             encoding="utf-8",
             errors="replace",
             timeout=300,
+            cwd=self.run_dir,
         ).stdout
 
     def download(self, source: str, target: Path) -> None:
@@ -212,7 +213,7 @@ class Machine:
 
         Args:
             source: Path on the machine.
-            target: Path on this computer.
+            target: Path inside the run folder.
         """
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
@@ -223,13 +224,13 @@ class Machine:
                 "-P",
                 str(self.port),
                 f"root@{self.host}:{source}",
-                target.name,
+                f"./{target.relative_to(self.run_dir).as_posix()}",
             ],
             check=True,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=1800,
-            cwd=target.parent,
+            cwd=self.run_dir,
         )
 
     def exit_code(self) -> int | None:
