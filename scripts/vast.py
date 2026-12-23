@@ -41,6 +41,7 @@ RECORD_NAME = "rental.json"
 FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
 
 ONSTART = """\
+touch ~/.no_auto_tmux
 mkdir -p {workspace}/results
 cd {workspace}
 [ -f deadline ] || echo $(( $(date +%s) + {seconds} )) > deadline

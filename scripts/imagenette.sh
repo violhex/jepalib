@@ -18,6 +18,7 @@ fi
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
 
+df -h /dev/shm
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv --loop=10 \
     >"$results/gpu.csv" &
@@ -41,7 +42,7 @@ parser = ArgumentParser()
 recipe.add_arguments(parser)
 flags = "--img_size 128 --patch_size 8 --small_crop_size 48 --encoder_embed_dim 384"
 config = recipe.config_from_args(parser.parse_args([*flags.split(), "--encoder_num_heads", "6"]))
-set_seed(int(seed), device_specific=True)
+set_seed(int(seed))
 save_model(recipe.build_model(config), "lejepa", config, Path("work_dir", f"{name}_untrained"), "initial")
 PYTHON
     uv run --no-sync jepalib evaluate "work_dir/${name}_untrained/initial" \
