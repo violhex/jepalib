@@ -157,14 +157,15 @@ def test_two_factor_session_is_preferred(
     assert vast.connect_to_vast() == "session"
 
 
-def test_next_machine_is_tried_after_a_failed_start(
-    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("download_price", [0.0, 0.04])
+def test_retry_reserves_the_failed_rentals_download_budget(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, download_price: float
 ) -> None:
     tried: list[int] = []
 
     def rent(client: Any, offer: Any, *args: Any) -> Any:
         tried.append(offer.id)
-        return rental(vast, 60)
+        return rental(vast, 3600)
 
     def watch(*args: Any) -> int:
         if len(tried) == 1:
@@ -172,6 +173,9 @@ def test_next_machine_is_tried_after_a_failed_start(
         return 0
 
     client = FakeVast()
+    offers = client.search_offers("", "", 40)[:2]
+    offers[1].update(dph_total=0.1, inet_down_cost=download_price)
+    monkeypatch.setattr(client, "search_offers", lambda **kwargs: offers)
     monkeypatch.setattr(client, "show_user", lambda: {"credit": 5.0}, raising=False)
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
@@ -186,12 +190,14 @@ def test_next_machine_is_tried_after_a_failed_start(
         "a",
         "--commit",
         "abc",
+        "--max_cost",
+        "1.0",
         "--exploratory",
         "--",
         "job.sh",
     ]
-    assert vast.main(argv) == 0
-    assert tried == [2, 1]
+    assert vast.main(argv) == (1 if download_price else 0)
+    assert tried == ([2] if download_price else [2, 1])
 
 
 def test_failed_starts_count_towards_the_limit(

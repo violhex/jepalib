@@ -1308,7 +1308,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         except StartError as error:
             started = rental.ends_at - 3600 * limits.max_hours
             spent += (time.time() - started) / 3600 * offer.hourly
-            logger.warning("%s, about $%.2f are spent", error, spent)
+            spent += offer.download_price * limits.download_gb
+            logger.warning("%s; $%.2f counted against the budget", error, spent)
     logger.error("no machine started")
     return 1
 

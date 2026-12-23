@@ -424,7 +424,7 @@ A study answers one question, like "does tuning beat the published settings?", i
 | --- | --- |
 | `match` | loss, gradients, inputs and schedule side by side with the official code, within tolerances fixed beforehand, and a list of every difference that remains |
 | `match_review` | somebody else read the sources and ran the comparison again, and got the same numbers |
-| `short` | a few epochs: the loss falls, nothing collapses, the sweep starts, and the rest fits the planned hours |
+| `short` | at least two epochs: the loss falls, nothing collapses, the sweep starts, and the rest fits the planned hours |
 | `sweep` | the same number of trials for every tuned arm, ranked on the `dev` split |
 | `confirm` | the best setting trained again with seeds that were never used, scored on `val` |
 | `rescore` | another process loads every saved model of the sweep and the confirmation and gets the same scores |
@@ -432,10 +432,20 @@ A study answers one question, like "does tuning beat the published settings?", i
 
 Everything is decided in `studies/<name>/plan.json` before the first run: the question, the result I expect and what would prove me wrong, the arms, the metric, the smallest gain that matters, trials, seeds, and what each step may cost.
 
+Once `short` has passed, run the sweep, confirmation, and rescore in order. Commit and push the
+study evidence before each rental so the machine can read the earlier steps from the checkout.
+
 ```bash
 uv run jepalib study status studies/my-study
+# Commit and push the study with its passing short evidence.
 uv run --no-project scripts/vast.py run --name my_sweep --study studies/my-study --step sweep
 uv run jepalib study add studies/my-study sweep vast_runs/my_sweep/results/sweep.json
+# Commit and push the sweep evidence.
+uv run --no-project scripts/vast.py run --name my_confirm --study studies/my-study --step confirm
+uv run jepalib study add studies/my-study confirm vast_runs/my_confirm/results/confirm.json
+# Commit and push the confirmation evidence.
+# Put the saved sweep and confirmation models in my_models,
+# along with any earlier models named by the plan.
 uv run --no-project scripts/vast.py run --name again --study studies/my-study --step rescore --upload my_models
 uv run jepalib study add studies/my-study rescore vast_runs/again/results/rescore.json
 uv run jepalib study report studies/my-study

@@ -231,8 +231,10 @@ class Plan:
                 found.append(f"the plan needs a positive tolerance for {part}")
         if self.trials < MIN_TRIALS:
             found.append(f"a sweep needs at least {MIN_TRIALS} trials")
-        if min(self.sweep_epochs, self.short_epochs, self.confirm_epochs) < 1:
-            found.append("every step needs at least one epoch")
+        if min(self.sweep_epochs, self.confirm_epochs) < 1:
+            found.append("the sweep and confirmation need at least one epoch")
+        if self.short_epochs < 2:
+            found.append("short_epochs must be at least two to check that the loss falls")
         if not self.sweep_seeds or len(set(self.confirm_seeds)) < MIN_CONFIRM_SEEDS:
             found.append(f"the plan needs sweep seeds and {MIN_CONFIRM_SEEDS} confirmation seeds")
         if len(set(self.confirm_seeds)) != len(self.confirm_seeds):
@@ -726,18 +728,18 @@ def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
     """
     plan = study.plan
     found = _data_problems(evidence["data"], plan.tuning_images)
-    for arm in plan.tuned_arms:
+    for arm in plan.arms_to_run:
         run = evidence["arms"][arm.name]["run"]
         losses, trained = run["losses"], run["trained"]
         if len(losses) != plan.short_epochs or not all(map(math.isfinite, losses)):
             found.append(f"{arm.name}: the loss is not finite for all {plan.short_epochs} epochs")
-        elif len(losses) > 1 and losses[-1] >= losses[0]:
+        elif losses[-1] >= losses[0]:
             found.append(f"{arm.name}: the loss did not fall")
         if not trained["embedding_std"] >= plan.min_embedding_std:
             found.append(f"{arm.name}: embedding_std is {trained['embedding_std']:.3g}")
         if not trained["effective_rank"] >= plan.min_effective_rank:
             found.append(f"{arm.name}: effective_rank is {trained['effective_rank']:.3g}")
-        if evidence["arms"][arm.name]["sweep_trials"] < 1:
+        if arm.tuned and evidence["arms"][arm.name]["sweep_trials"] < 1:
             found.append(f"{arm.name}: the sweep itself was not tried")
         if not all(0 < run[name] < math.inf for name in ("seconds_per_epoch", "scoring_seconds")):
             found.append(f"{arm.name}: the run was not timed")

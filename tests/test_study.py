@@ -179,7 +179,7 @@ def add_sweep(
     return add_evidence(study, Step.SWEEP, path)
 
 
-def add_short(root: Path, **changes: Any) -> list[str]:
+def add_short(root: Path, *, untuned: dict[str, Any] | None = None, **changes: Any) -> list[str]:
     study = Study(root)
     run = {
         "losses": [1.0, 0.5],
@@ -193,6 +193,8 @@ def add_short(root: Path, **changes: Any) -> list[str]:
         "data": {"images": {"train": 16, "dev": 8, "val": 8}, "fingerprint": "0" * 16},
         "arms": {"tuned": {"run": run, "sweep_trials": 1}},
     }
+    if untuned is not None:
+        evidence["arms"]["old"] = {"run": run | untuned, "sweep_trials": 0}
     path = root.parent / "short.json"
     path.write_text(json.dumps(evidence))
     return add_evidence(study, Step.SHORT, path)
@@ -322,6 +324,7 @@ def test_complete_study_reports_a_verdict(root: Path) -> None:
         ({"metric": "loss"}, "metric must be one of"),
         ({"min_gain": 0, "max_rescore_gap": 0}, "min_gain must be positive"),
         ({"sweep_epochs": 0}, "at least one epoch"),
+        ({"short_epochs": 1}, "short_epochs must be at least two"),
         ({"tuning_images": {"train": 16}}, "tuning_images needs train, dev"),
     ],
 )
@@ -537,6 +540,20 @@ def test_broken_or_slow_short_run_blocks_the_sweep(root: Path, changes: dict[str
         Study(root).require_ready(Step.SWEEP)
 
 
+@pytest.mark.parametrize("embedding_std", [0.0, 0.5])
+def test_short_checks_untuned_arms_without_requiring_a_sweep(
+    root: Path, embedding_std: float
+) -> None:
+    plan = make_plan()
+    del plan["arms"][1]["models"]
+    write_plan(root, plan)
+    advance(root, Step.MATCH_REVIEW)
+    problems = add_short(
+        root, untuned={"trained": {"embedding_std": embedding_std, "effective_rank": 5.0}}
+    )
+    assert problems == (["old: embedding_std is 0"] if embedding_std == 0 else [])
+
+
 def claim_confirmed_score(evidence: dict[str, Any]) -> None:
     evidence["arms"]["tuned"]["val"][0]["scores"] = {"knn_top1": 0.6, "linear_top1": 0.5}
 
@@ -688,11 +705,15 @@ def test_study_fingerprint_ignores_non_images(data: Path) -> None:
 
 def test_study_fingerprint_notices_other_images_of_the_same_size(data: Path) -> None:
     before = study_runner.describe_data(data)
-    image = data / "val" / "class_0" / "0.png"
+    image = data / "val" / "class_0" / "session" / "extra.png"
+    image.parent.mkdir()
+    shutil.copyfile(image.parent.parent / "0.png", image)
+    nested = study_runner.describe_data(data)
+    assert nested["images"]["val"] == before["images"]["val"] + 1
     content = bytearray(image.read_bytes())
     content[-20] ^= 1
     image.write_bytes(content)
-    assert study_runner.describe_data(data)["fingerprint"] != before["fingerprint"]
+    assert study_runner.describe_data(data)["fingerprint"] != nested["fingerprint"]
 
 
 def test_best_trial_skips_failed_trials_and_preserves_tie_order(root: Path) -> None:
