@@ -289,8 +289,8 @@ class Study:
             StudyError: If the plan is missing or incomplete.
         """
         self.root = root
-        self.code = code if code is not None else digest_code()
         self.plan = read_plan(root / "plan.json")
+        self.code = code if code is not None else digest_code(root, self.plan.script)
 
     def path(self, step: Step) -> Path:
         """Locate the evidence of a step.
@@ -507,11 +507,15 @@ def read_plan(path: Path) -> Plan:
     return plan
 
 
-def digest_code() -> str:
+def digest_code(study_root: Path | None = None, script: str | None = None) -> str:
     """Hash the source code that decides results.
 
     The files that only check and report evidence are left out, since they are applied anew each
     time.
+
+    Args:
+        study_root: Folder containing the study's comparison script, if present.
+        script: Checkout-relative path of the plan's training script.
 
     Returns:
         A short hash, the same on Windows and Linux.
@@ -523,6 +527,16 @@ def digest_code() -> str:
         if name not in UNHASHED:
             digest.update(name.encode())
             digest.update(path.read_text(encoding="utf-8").encode())
+    producers = []
+    if study_root is not None:
+        producers.append(("comparison", study_root.resolve(), Path("compare.py")))
+    if script is not None and not Path(script).is_absolute() and root.parent.name == "src":
+        producers.append(("training", root.parents[1], Path(script)))
+    for role, base, relative in producers:
+        path = (base / relative).resolve()
+        if path.is_relative_to(base) and path.is_file():
+            digest.update(f"\0{role}\0".encode())
+            digest.update(hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).digest())
     return digest.hexdigest()[:16]
 
 
@@ -539,8 +553,10 @@ def permutation_p_value(candidate: Sequence[float], reference: Sequence[float]) 
     """
     scores = [*candidate, *reference]
     observed = math.fsum(candidate)
-    sums = [math.fsum(group) for group in combinations(scores, len(candidate))]
-    return sum(total >= observed - 1e-12 for total in sums) / len(sums)
+    extreme = sum(
+        math.fsum(group) >= observed - 1e-12 for group in combinations(scores, len(candidate))
+    )
+    return extreme / math.comb(len(scores), len(candidate))
 
 
 def verdict(candidate: Sequence[float], reference: Sequence[float], min_gain: float) -> str:
@@ -919,7 +935,7 @@ def _data_problems(data: Mapping[str, Any], expected: Mapping[str, int]) -> list
 
 
 def _best_trial(trials: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Pick the trial with the highest k-NN accuracy.
+    """Pick the successful trial with the highest k-NN accuracy.
 
     Args:
         trials: Finished trials.
@@ -927,7 +943,8 @@ def _best_trial(trials: Sequence[dict[str, Any]]) -> dict[str, Any]:
     Returns:
         The first of the best ones.
     """
-    return max(trials, key=lambda trial: trial["metrics"]["knn_top1"])
+    working = (trial for trial in trials if math.isfinite(trial["metrics"]["train_loss"]))
+    return max(working, key=lambda trial: trial["metrics"]["knn_top1"])
 
 
 def _canonical(path: Path) -> bytes:

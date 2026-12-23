@@ -36,6 +36,7 @@ def test_splits_have_independent_medians_and_empty_splits_are_reported(tmp_path:
     (root / "test").mkdir()
     (root / "README.txt").touch()
     (root / "train" / "cat" / ".DS_Store").touch()
+    (root / "train" / "cat" / "cache.jpg").mkdir()
 
     result = subprocess.run(
         [sys.executable, SCRIPT, root], check=True, capture_output=True, text=True, timeout=60

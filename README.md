@@ -437,6 +437,7 @@ uv run jepalib study status studies/my-study
 uv run --no-project scripts/vast.py run --name my_sweep --study studies/my-study --step sweep
 uv run jepalib study add studies/my-study sweep vast_runs/my_sweep/results/sweep.json
 uv run --no-project scripts/vast.py run --name again --study studies/my-study --step rescore --upload my_models
+uv run jepalib study add studies/my-study rescore vast_runs/again/results/rescore.json
 uv run jepalib study report studies/my-study
 ```
 

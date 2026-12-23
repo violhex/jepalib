@@ -500,23 +500,43 @@ def apply_study(args: Namespace) -> None:
         raise SystemExit(f"error: {error}") from error
     if not root.is_relative_to(ROOT):
         raise SystemExit(f"error: {root} is outside this repository")
-    if not (ROOT / study.plan.script).is_file():
+    planned = Path(study.plan.script)
+    script = (ROOT / planned).resolve()
+    if planned.is_absolute() or not script.is_relative_to(ROOT):
+        raise SystemExit(f"error: {study.plan.script} must be relative to this repository")
+    if not script.is_file():
         raise SystemExit(f"error: {study.plan.script} does not exist")
-    checked = ["."]
-    if args.upload and args.upload.resolve().is_relative_to(ROOT):
-        checked.append(f":(exclude){args.upload.resolve().relative_to(ROOT).as_posix()}")
+    relative = script.relative_to(ROOT).as_posix()
+    untracked = ["."]
+    if args.upload and (upload := args.upload.resolve()).is_relative_to(ROOT):
+        untracked.append(f":(exclude,literal){upload.relative_to(ROOT).as_posix()}")
+    dirty = "error: commit and push first, the machine runs the current commit"
     if (
-        _git("status", "--porcelain", "--", *checked)
-        or (args.commit and _git("rev-parse", args.commit) != commit)
+        _git("status", "--porcelain", "--untracked-files=no")
+        or _git("ls-files", "--others", "--exclude-standard", "--", *untracked)
         or not _git("branch", "--remotes", "--contains", commit)
         or _git("rev-parse", "HEAD") != commit
     ):
-        raise SystemExit("error: commit and push first, the machine runs the current commit")
+        raise SystemExit(dirty)
+    if args.commit:
+        try:
+            named = _git("rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}")
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(dirty) from error
+        if named != commit:
+            raise SystemExit(dirty)
+    mode = _git("--literal-pathspecs", "ls-tree", "--format=%(objectmode)", commit, "--", relative)
+    if mode not in ("100644", "100755"):
+        raise SystemExit(f"error: {relative} is not a regular file in the selected commit")
 
-    args.commit = commit
     args.max_hours = study.plan.max_hours[args.step]
     args.max_cost = study.plan.max_cost[args.step]
-    args.command = [study.plan.script, root.relative_to(ROOT).as_posix(), args.step]
+    args.commit = commit
+    args.command = [
+        f"./{relative}" if relative.startswith("-") else relative,
+        root.relative_to(ROOT).as_posix(),
+        args.step,
+    ]
 
 
 def _git(*command: str) -> str:

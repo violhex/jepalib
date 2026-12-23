@@ -27,7 +27,7 @@ from jepalib.study import (
     write_match,
 )
 from jepalib.study import runner as study_runner
-from jepalib.study.gate import MATCH_PARTS, digest_code, permutation_p_value, verdict
+from jepalib.study.gate import MATCH_PARTS, permutation_p_value, verdict
 from jepalib.study.runner import hash_file
 from jepalib.tuning.sweep import run_trial
 
@@ -640,20 +640,90 @@ def advance_from_sweep(root: Path) -> None:
 
 
 def test_scoring_code_is_part_of_the_digest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = Path(gate.__file__).parents[1]
-    copy = tmp_path / "jepalib"
+    copy = tmp_path / "src" / "jepalib"
     shutil.copytree(source, copy, ignore=shutil.ignore_patterns("__pycache__"))
     monkeypatch.setattr(gate, "__file__", str(copy / "study" / "gate.py"))
-    before = digest_code()
-    for name, changes in (("report.py", False), ("runner.py", True)):
-        path = copy / "study" / name
-        path.write_text(path.read_text() + "\n")
-        assert (digest_code() != before) == changes
-    before = digest_code()
+    compare = root / "compare.py"
+    script = tmp_path / make_plan()["script"]
+    script.parent.mkdir()
+    for path in (compare, script):
+        path.touch()
+    advance(root, Step.MATCH)
+    for path, changes in (
+        (copy / "study" / "report.py", False),
+        (copy / "study" / "runner.py", True),
+        (compare, True),
+        (script, True),
+    ):
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")
+        assert passed(root) == ([] if changes else [Step.MATCH])
+        path.write_bytes(original)
     (copy / "base.py").rename(copy / "bases.py")
-    assert digest_code() != before
+    assert passed(root) == []
+
+
+def test_study_fingerprint_ignores_non_images(data: Path) -> None:
+    before = study_runner.describe_data(data)
+    folder = data / "train" / "class_0"
+    (folder / ".DS_Store").touch()
+    (folder / "cache.jpg").mkdir()
+    assert study_runner.describe_data(data) == before
+
+
+def test_study_fingerprint_notices_other_images_of_the_same_size(data: Path) -> None:
+    before = study_runner.describe_data(data)
+    image = data / "val" / "class_0" / "0.png"
+    content = bytearray(image.read_bytes())
+    content[-20] ^= 1
+    image.write_bytes(content)
+    assert study_runner.describe_data(data)["fingerprint"] != before["fingerprint"]
+
+
+def test_best_trial_skips_failed_trials_and_preserves_tie_order(root: Path) -> None:
+    advance(root, Step.SHORT)
+    assert add_sweep(root) == []
+    study = Study(root)
+    evidence = study.read(Step.SWEEP)
+    for trial in evidence["arms"]["tuned"]["trials"]:
+        trial["metrics"]["knn_top1"] = 0
+    study.path(Step.SWEEP).write_text(json.dumps(evidence))
+    assert Step.SWEEP in passed(root)
+    assert study.best_params(study.plan.tuned_arms[0]) == {"training": {"learning_rate": 0.002}}
+
+
+def test_failed_write_preserves_the_last_completed_seed(
+    root: Path, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    advance(root, Step.SWEEP)
+    output = tmp_path / "out"
+
+    def confirm(*args: Any) -> None:
+        evidence, save = args[-3:-1]
+        evidence["completed"] = [10]
+        save()
+        evidence["completed"].append(11)
+        save()
+
+    dump = json.dump
+
+    def interrupt(record: dict[str, Any], file: Any, **kwargs: Any) -> None:
+        if record["completed"] == [10, 11]:
+            file.write("{")
+            raise OSError("disk is full")
+        dump(record, file, **kwargs)
+
+    monkeypatch.setattr(study_runner, "_run_confirm", confirm)
+    monkeypatch.setattr(study_runner.json, "dump", interrupt)
+    folders = ["--path_to_data", str(data), "--working_directory", str(tmp_path)]
+    with pytest.raises(OSError, match="disk is full"):
+        main(["study", "run", str(root), "confirm", *folders, "--output", str(output)])
+    evidence = output / "confirm.json"
+    assert json.loads(evidence.read_text())["completed"] == [10]
+    assert list(output.iterdir()) == [evidence]
 
 
 def test_diverged_confirmation_keeps_the_other_seeds(
@@ -827,3 +897,37 @@ def test_rental_takes_command_and_limits_from_the_plan(
     assert (args.max_hours, args.max_cost) == (1, 1)
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=tmp_path)
     assert args.commit == head.strip()
+
+    args.upload = tmp_path
+    script.write_text("# local edits")
+    with pytest.raises(SystemExit, match="commit and push"):
+        vast.apply_study(args)
+    script.write_text("")
+    vast.apply_study(args)
+
+    for command in (
+        ["rm", "--cached", "-q", "scripts/study_imagenette.sh"],
+        [*identity, "commit", "-qm", "remove the runner"],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ):
+        subprocess.run(["git", *command], check=True, cwd=tmp_path)
+    args.commit = "HEAD"
+    with pytest.raises(SystemExit, match="not a regular file in the selected commit"):
+        vast.apply_study(args)
+
+
+@pytest.mark.parametrize("absolute", [True, False])
+def test_rental_rejects_non_checkout_script(
+    vast: ModuleType, root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool
+) -> None:
+    checkout = tmp_path / "repo"
+    root.rename(checkout)
+    script = tmp_path / "script.sh"
+    script.touch()
+    monkeypatch.setattr(vast, "ROOT", checkout)
+    monkeypatch.setattr(vast, "_git", lambda *command: "")
+    plan_path = str(script) if absolute else "../script.sh"
+    write_plan(checkout, make_plan() | {"script": plan_path})
+    advance(checkout, Step.MATCH_REVIEW)
+    with pytest.raises(SystemExit, match="must be relative to this repository"):
+        vast.apply_study(Namespace(study=checkout, step="short"))
