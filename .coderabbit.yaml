@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  auto_review:
+    drafts: true
+  path_filters:
+    - "!uv.lock"
+  path_instructions:
+    - path: "src/**/*.py"
+      instructions: |
+        This library reimplements published JEPA methods, so correctness of the method comes first.
+        Look for mistakes that do not crash: missing or misplaced stop-gradients, wrong EMA direction,
+        mask or patch index errors, wrong normalization axes, and differences between docstring and code.
+        Checkpoint keys, the order of trainable parameters and the order of random number calls must
+        not change by accident, because older checkpoints have to resume.
+        Functions need full type hints and Google-style docstrings, without `# type: ignore`.
+    - path: "tests/**/*.py"
+      instructions: |
+        Check that a test would fail if the behavior it names were broken.
+    - path: "pyproject.toml"
+      instructions: |
+        The version stays in 0.x and moves in small steps, for example 0.1.0 to 0.1.1.
+        Flag a jump to a whole number such as 1.0.0 or 2.0.0.
+        When the version changes, uv.lock and the Status section of README.md must show the same one.
