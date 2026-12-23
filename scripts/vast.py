@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import shlex
 import subprocess
 import tarfile
@@ -33,7 +34,9 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from importlib import import_module
 from pathlib import Path, PurePosixPath
+from threading import Timer
 from typing import Any, Protocol, Self
+from uuid import uuid4
 
 logger = logging.getLogger("vast")
 
@@ -47,7 +50,10 @@ LINK_FILE = f"{WORKSPACE}/dataset_link"
 DATASET_DIR = f"{WORKSPACE}/dataset"
 UPLOAD_DIR = f"{WORKSPACE}/upload"
 MAX_TRIES = 3
+TRANSFER_TRIES = 5
+SSH_FAILED = 255
 RECORD_NAME = "rental.json"
+FETCHER = "scripts/fetch_dataset.sh"
 REFUSED_STATUSES = frozenset({400, 404, 410})
 FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
 
@@ -370,28 +376,53 @@ class Machine:
         )
         logger.info("sent the link to %s", dataset.uri)
 
-    def upload(self, folder: Path) -> None:
+    def upload(self, folder: Path, seconds: float) -> None:
         """Send a folder to the machine, unless it is there already.
+
+        The archive ends with an empty file of a random name. The folder only gets its final name
+        when that file has arrived, so an interrupted transfer never looks complete.
 
         Args:
             folder: Folder whose content the job finds in UPLOAD_DIR.
+            seconds: Time after which the transfer is given up.
 
         Raises:
             CalledProcessError: If the folder does not arrive completely.
+            TimeoutExpired: If the transfer takes too long.
+            OSError: If a file cannot be read, or if the folder changes in the meantime.
         """
         if self.run(f"test -d {UPLOAD_DIR} && echo ready || true").strip():
             return
         part = f"{UPLOAD_DIR}.part"
-        command = f"rm -rf {part} && mkdir {part} && tar -x -C {part} && mv {part} {UPLOAD_DIR}"
+        last = f".complete-{uuid4().hex}"
+        command = (
+            f"rm -rf {part} && mkdir {part} && tar -x -C {part} && "
+            f"rm {part}/{last} && mv {part} {UPLOAD_DIR}"
+        )
+        before = _file_states(folder)
         process = subprocess.Popen(
             ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
             stdin=subprocess.PIPE,
             cwd=self.run_dir,
         )
         assert process.stdin is not None
-        with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
-            archive.add(folder, ".")
-        if code := process.wait():
+        ends_at = time.monotonic() + seconds
+        timer = Timer(max(0.0, seconds), process.kill)
+        timer.start()
+        try:
+            with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
+                archive.add(folder, ".")
+                if _file_states(folder) != before:
+                    raise OSError(f"{folder} changed while it was sent")
+                archive.addfile(tarfile.TarInfo(last))
+        except BrokenPipeError:
+            logger.warning("the machine stopped reading %s", folder)
+        finally:
+            code = process.wait()
+            timer.cancel()
+        if code and time.monotonic() >= ends_at:
+            raise subprocess.TimeoutExpired("ssh", seconds)
+        if code:
             raise subprocess.CalledProcessError(code, "ssh")
         logger.info("sent %s", folder)
 
@@ -644,12 +675,42 @@ def connect(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: 
     raise StartError(f"machine {rental.instance_id} did not start in time: {problem}")
 
 
+def send_inputs(machine: Machine, rental: Rental) -> bool:
+    """Send what the job waits for, unless it is there already.
+
+    Args:
+        machine: Machine that runs the job.
+        rental: Rental that names the dataset and the folder to send.
+
+    Returns:
+        Whether everything arrived. If not, the connection was lost and a later try may work.
+
+    Raises:
+        CalledProcessError: If the machine itself refuses the inputs.
+        OSError: If the folder cannot be read or changes in the meantime.
+    """
+    try:
+        if rental.dataset:
+            machine.send_link(rental.dataset)
+        if rental.upload:
+            machine.upload(Path(rental.upload), rental.ends_at - time.time())
+    except subprocess.TimeoutExpired as error:
+        logger.warning("could not send the inputs, trying again: %s", error)
+        return False
+    except subprocess.CalledProcessError as error:
+        if error.returncode != SSH_FAILED:
+            raise
+        logger.warning("could not send the inputs, trying again: %s", error)
+        return False
+    return True
+
+
 def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float = 30.0) -> int:
     """Copy results while the job runs, then destroy the machine.
 
     Every check also asks Vast.ai about the machine. That notices when it is gone, and keeps a
-    two-factor session from expiring. An interruption with Ctrl+C leaves the machine running, so
-    that watch can be called again.
+    two-factor session from expiring. A lost connection does not end the run. An interruption with
+    Ctrl+C leaves the machine running, so that watch can be called again.
 
     Args:
         client: Vast.ai client.
@@ -665,20 +726,28 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
         StartError: If the machine does not get ready.
         LookupError: If the machine disappears.
         TimeoutError: If the job runs out of time.
+        CalledProcessError: If the machine keeps refusing the inputs of the job.
+        OSError: If the folder to upload stays unreadable.
     """
     try:
         machine = connect(client, rental, key, run_dir, wait)
         logger.info("the job is running")
-        if rental.dataset:
-            machine.send_link(rental.dataset)
-        if rental.upload:
-            machine.upload(Path(rental.upload))
+        delivered = False
+        failures = 0
         while time.time() < rental.ends_at:
             try:
                 if find_instance(client, rental.instance_id) is None:
                     raise LookupError(f"machine {rental.instance_id} no longer exists")
             except OSError as error:
                 logger.warning("could not reach Vast.ai: %s", error)
+            if not delivered:
+                try:
+                    delivered = send_inputs(machine, rental)
+                except (subprocess.CalledProcessError, OSError) as error:
+                    failures += 1
+                    if failures == TRANSFER_TRIES:
+                        raise
+                    logger.warning("sending the inputs failed, trying again: %s", error)
             try:
                 code = machine.exit_code()
                 machine.sync_results()
@@ -740,7 +809,7 @@ def startup_script(
     fetch = ""
     if dataset:
         digest = shlex.quote(dataset.sha256)
-        fetch = f"bash scripts/fetch_dataset.sh {LINK_FILE} {digest} {DATASET_DIR}\n"
+        fetch = f"bash {FETCHER} {LINK_FILE} {digest} {DATASET_DIR}\n"
         fetch += f"export DATASET_DIR={DATASET_DIR}\n"
     if wait_for_upload:
         fetch += f"until [ -d {UPLOAD_DIR} ]; do sleep 5; done\nexport UPLOAD_DIR={UPLOAD_DIR}\n"
@@ -767,6 +836,45 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def _file_states(folder: Path) -> dict[Path, tuple[int, int]]:
+    """List what changes when a file in a folder is written.
+
+    Args:
+        folder: Folder to look at.
+
+    Returns:
+        The size and the time of the last change for every path.
+    """
+    states = ((path, path.lstat()) for path in folder.rglob("*"))
+    return {path: (state.st_size, state.st_mtime_ns) for path, state in states}
+
+
+def _has_file(commit: str, path: str) -> bool:
+    """Look for a file in a commit of this repository.
+
+    Args:
+        commit: Commit to look in.
+        path: Path of the file from the root of the repository.
+
+    Returns:
+        Whether the commit is known here and has the file.
+    """
+    command = ["git", "cat-file", "-e", f"{commit}:{path}"]
+    return not subprocess.run(command, cwd=Path(__file__).parent, capture_output=True).returncode
+
+
+def _folder_gigabytes(folder: Path) -> float:
+    """Add up the files of a folder.
+
+    Args:
+        folder: Folder to measure.
+
+    Returns:
+        The size in GB.
+    """
+    return sum(path.lstat().st_size for path in folder.rglob("*") if path.is_file()) / 1e9
+
+
 def _parse_args(argv: Sequence[str] | None) -> Namespace:
     """Parse the command line.
 
@@ -783,7 +891,9 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
 
     search = ArgumentParser(add_help=False)
     search.add_argument("--gpu", default="RTX_4090", help="GPU name, with underscores")
-    search.add_argument("--disk", type=int, default=40, help="Disk space in GB, without --dataset")
+    search.add_argument(
+        "--disk", type=int, default=40, help="Disk space in GB, without --dataset and --upload"
+    )
     search.add_argument("--min_cores", type=int, default=12, help="Fewest virtual CPUs")
     search.add_argument("--min_ghz", type=float, default=0.0, help="Lowest CPU clock rate")
     search.add_argument("--max_price", type=float, default=0.7, help="Dollars per hour")
@@ -805,6 +915,10 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     args = parser.parse_args(argv)
     if getattr(args, "dataset", None) and not args.dataset_sha256:
         parser.error("--dataset needs --dataset_sha256")
+    if getattr(args, "dataset_sha256", None):
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", args.dataset_sha256):
+            parser.error("--dataset_sha256 must have 64 hexadecimal digits")
+        args.dataset_sha256 = args.dataset_sha256.lower()
     if getattr(args, "upload", None) and not args.upload.is_dir():
         parser.error(f"{args.upload} is not a folder")
     return args
@@ -836,15 +950,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         dataset = Dataset(uri=args.dataset, sha256=args.dataset_sha256, profile=args.aws_profile)
         dataset_gb = dataset.gigabytes()
         logger.info("dataset: %.1f GB", dataset_gb)
+    upload = getattr(args, "upload", None)
+    upload_gb = _folder_gigabytes(upload) if upload else 0.0
+    if upload:
+        logger.info("upload: %.1f GB", upload_gb)
     limits = Limits(
         max_price=args.max_price,
         max_hours=args.max_hours,
         max_cost=args.max_cost,
-        download_gb=DOWNLOAD_GB + dataset_gb,
+        download_gb=DOWNLOAD_GB + dataset_gb + upload_gb,
         min_cores=args.min_cores,
         min_ghz=args.min_ghz,
     )
-    disk = args.disk + math.ceil(dataset_gb * 1.1)
+    disk = args.disk + math.ceil((dataset_gb + upload_gb) * 1.1)
     offers = find_offers(client, args.gpu, disk, limits)
     for offer in offers[:10]:
         logger.info(
@@ -872,6 +990,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     commit = args.commit or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).parent
     )
+    if dataset and not _has_file(commit.strip(), FETCHER):
+        logger.error(
+            "%s has no %s to load the dataset with, or was not fetched", commit.strip(), FETCHER
+        )
+        return 1
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
