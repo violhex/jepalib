@@ -167,7 +167,7 @@ def test_training_stops_before_a_broken_step_changes_the_weights(
     module_name: str | None,
     origin: str,
 ) -> None:
-    config = replace(training_config, gradient_accumulation_steps=2)
+    config = replace(training_config, gradient_accumulation_steps=2, save_failed_step=True)
     trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
     model = cast(IJEPA, trainer.model)
     broken_batch: list[torch.Tensor] = []
@@ -252,6 +252,7 @@ def test_training_says_when_a_failure_does_not_repeat(
     )
     with pytest.raises(FloatingPointError, match="nothing when the forward pass is repeated"):
         trainer.fit()
+    assert not (training_config.run_dir / "non_finite.pt").exists()
 
 
 def test_resumed_training_repeats_the_same_steps(

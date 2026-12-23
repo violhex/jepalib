@@ -55,6 +55,7 @@ train() {
         --path_to_data "$data" \
         --working_directory "$results" \
         --save_checkpoint_interval 20 \
+        --save_failed_step \
         --num_workers "${WORKERS:-24}" \
         --seeds "$1" 2>&1 | stdbuf -oL tr '\r' '\n' | tee -a "$results/${variant}_seed$1.log"
 }

@@ -472,6 +472,7 @@ def _digest_settings(variant: str, model_config: Any, training_config: TrainingC
         "save_checkpoint_interval",
         "num_workers",
         "seed",
+        "save_failed_step",
         "log_wandb",
         "log_mlflow",
         "wandb_run_name",

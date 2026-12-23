@@ -299,7 +299,7 @@ class Trainer[ConfigT]:
     def _fail(
         self, epoch: int, loss: float, grad_norm: float | None, batches: list[Any]
     ) -> NoReturn:
-        """Save a step that is not finite, find out where it broke, and stop.
+        """Find out where a step that is not finite broke, save it if asked to, and stop.
 
         The forward pass is repeated with the same weights and batches. If it is finite this time,
         the inputs and weights are not enough to explain the failure.
@@ -313,7 +313,7 @@ class Trainer[ConfigT]:
         Raises:
             FloatingPointError: Always.
         """
-        if self.accelerator.is_main_process:
+        if self.config.save_failed_step and self.accelerator.is_main_process:
             path = self.config.run_dir / FAILURE_NAME
             torch.save({"model": self.model.state_dict(), "batches": batches}, path)
             logger.error("saved the weights and batches of the failed step to %s", path)
