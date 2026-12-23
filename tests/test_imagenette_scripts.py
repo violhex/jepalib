@@ -208,6 +208,16 @@ def test_imagenette_scores_before_and_after_training(tmp_path: Path, commands: P
         assert f" {flags} " in training
 
 
+@pytest.mark.parametrize(("setting", "precision"), [({}, "bf16"), ({"PRECISION": "no"}, "no")])
+def test_imagenette_trains_in_the_chosen_precision(
+    tmp_path: Path, commands: Path, setting: dict[str, str], precision: str
+) -> None:
+    (tmp_path / DATA).mkdir(parents=True)
+    script = ["bash", SCRIPTS / "imagenette.sh", "2", "7"]
+    subprocess.run(script, cwd=tmp_path, check=True, timeout=10, env=os.environ | setting)
+    assert f" --mixed_precision {precision} " in (tmp_path / "calls").read_text()
+
+
 def test_imagenette_does_not_score_an_earlier_checkpoint(tmp_path: Path, commands: Path) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     (tmp_path / "work_dir" / "lejepa_seed7" / "checkpoint_1").mkdir(parents=True)

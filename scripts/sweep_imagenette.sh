@@ -2,7 +2,7 @@
 # Search for good LeJEPA settings on Imagenette, ranked on training images set aside for that.
 #
 # Usage: scripts/sweep_imagenette.sh TRIALS EPOCHS [JEPALIB_FLAG...]
-# Finished files appear in $RESULTS_DIR (default: results).
+# Trains in $PRECISION (default: bf16). Finished files appear in $RESULTS_DIR (default: results).
 set -euo pipefail
 
 trials=$1

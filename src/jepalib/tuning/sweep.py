@@ -234,6 +234,7 @@ def sweep[ConfigT](
         "training": asdict(replace_fields(training_config, result.params.get("training", {}))),
         "evaluation": asdict(knn_config),
         "seeds": config.seeds,
+        "mixed_precision": os.environ.get("ACCELERATE_MIXED_PRECISION", "no"),
     }
     _write_results(base.run_dir, result, trials, winner)
     return result

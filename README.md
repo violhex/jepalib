@@ -398,7 +398,7 @@ Trials are ranked by k-NN accuracy, not by loss. A collapsed JEPA can have a ver
 
 The ranking uses the labels of the images it scores, so report final numbers on images the sweep never saw. `jepalib prepare` sets a `dev` split aside for that: sweep with `--val_split dev`, then score the winner with `jepalib evaluate CHECKPOINT --path_to_data /path/to/data --val_split val`.
 
-`scripts/sweep_imagenette.sh TRIALS EPOCHS` does this for LeJEPA on Imagenette, with 150 training images per class as the `dev` split. It searches the learning rate, the warmup, the weight of SIGReg and the stochastic depth. Every trial is in `finished_trials.jsonl` as soon as it finishes. It only brings back the settings and scores, not the weights, so train the winner again, with the settings under `winner` in `sweep.json`, using `scripts/imagenette.sh EPOCHS SEED... -- FLAGS` before scoring it on `val`.
+`scripts/sweep_imagenette.sh TRIALS EPOCHS` does this for LeJEPA on Imagenette, with 150 training images per class as the `dev` split. It searches the learning rate, the warmup, the weight of SIGReg and the stochastic depth. Every trial is in `finished_trials.jsonl` as soon as it finishes. It only brings back the settings and scores, not the weights, so train the winner again, with the settings under `winner` in `sweep.json`, using `scripts/imagenette.sh EPOCHS SEED... -- FLAGS` before scoring it on `val`. That run trains on all training images, the `dev` split included, so it is a new model and not a repeat of the trial. Both scripts train in bf16 unless you set `PRECISION`.
 
 ## Papers
 
