@@ -19,6 +19,8 @@ from jepalib.training import EpochResult, TrainingConfig, train
 
 logger = logging.getLogger(__name__)
 
+os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+
 METRIC = "knn_top1"
 
 
@@ -127,7 +129,8 @@ def sweep[ConfigT](
 
     Trials are not ranked by training loss, because a collapsed model can reach a very low one.
     They run in the current environment: under `uv run`, Ray would otherwise copy the working
-    directory, data included, and install the packages again for every worker.
+    directory, data included, and install the packages again for every worker. Ray reads that
+    setting when it is imported, so import this module before ray.
 
     Args:
         recipe: Recipe of the variant.
@@ -148,7 +151,6 @@ def sweep[ConfigT](
         ImportError: If the tune extra is not installed.
         RuntimeError: If no trial finished.
     """
-    os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
     try:
         import ray
         from ray import tune
