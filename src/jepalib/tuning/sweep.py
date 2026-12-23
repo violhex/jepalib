@@ -165,14 +165,24 @@ def sweep[ConfigT](
         working_directory=training_config.working_directory.resolve(),
     )
 
+    names = (METRIC, f"{METRIC}_std", "train_loss")
+
     def trainable(params: dict[str, dict[str, float]]) -> dict[str, float]:
         """Run one trial inside a Ray worker."""
         preload_workers()
         trial_name = tune.get_context().get_trial_name()
         trial_config = replace(base, experiment_name=f"{base.experiment_name}/{trial_name}")
-        metrics = run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
-        _record_trial(base.run_dir / TRIALS_NAME, params, metrics)
-        return metrics
+        return run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
+
+    class TrialRecorder(tune.Callback):
+        """Record finished trials from the process that runs the sweep, so writes never overlap."""
+
+        def on_trial_complete(
+            self, iteration: int, trials: list[Any], trial: Any, **info: Any
+        ) -> None:
+            """Add the trial to the file of finished trials."""
+            metrics = {name: trial.last_result[name] for name in names if name in trial.last_result}
+            _record_trial(base.run_dir / TRIALS_NAME, trial.config, metrics)
 
     def to_domain(search_range: SearchRange) -> Any:
         """Convert a range to its Ray Tune equivalent."""
@@ -207,7 +217,9 @@ def sweep[ConfigT](
             num_samples=config.num_trials,
             search_alg=OptunaSearch(seed=base.seed),
         ),
-        run_config=tune.RunConfig(name="ray", storage_path=str(base.run_dir)),
+        run_config=tune.RunConfig(
+            name="ray", storage_path=str(base.run_dir), callbacks=[TrialRecorder()]
+        ),
     )
     base.run_dir.mkdir(parents=True, exist_ok=True)
     (base.run_dir / TRIALS_NAME).write_text("", encoding="utf-8")
@@ -219,9 +231,8 @@ def sweep[ConfigT](
 
     result = SweepResult(
         params=best.config,
-        metrics={name: best.metrics[name] for name in (METRIC, f"{METRIC}_std", "train_loss")},
+        metrics={name: best.metrics[name] for name in names},
     )
-    names = (METRIC, f"{METRIC}_std", "train_loss")
     trials = [
         {"params": trial.config, "metrics": {name: trial.metrics[name] for name in names}}
         for trial in (results[index] for index in range(len(results)))
@@ -301,16 +312,24 @@ def _write_results(
 def _record_trial(path: Path, params: Mapping[str, Any], metrics: Mapping[str, float]) -> None:
     """Add a finished trial to a file, so that it survives a sweep that is stopped.
 
-    Ray keeps the result as well, so a full disk only causes a warning.
+    Ray keeps the result as well, so a full disk only causes a warning. The file then stays as it
+    was, without half a line at its end. Only one process may write to it at a time.
 
     Args:
         path: File with one JSON object per line.
         params: Values of the swept fields, grouped as in the search space.
         metrics: Metrics of the trial.
     """
+    line = json.dumps({"params": params, "metrics": metrics}) + "\n"
     try:
-        with path.open("a", encoding="utf-8") as file:
-            file.write(json.dumps({"params": params, "metrics": metrics}) + "\n")
+        with path.open("ab", buffering=0) as file:
+            size = file.seek(0, os.SEEK_END)
+            try:
+                if file.write(line.encode()) != len(line):
+                    raise OSError("the disk is full")
+            except OSError:
+                file.truncate(size)
+                raise
     except OSError as error:
         logger.warning("could not add a trial to %s: %s", path, error)
 

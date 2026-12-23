@@ -42,7 +42,7 @@ case "$1 $2" in
         echo finished >work_dir/lejepa_sweep/finished_trials.jsonl
         if [[ -e fail_sweep ]]; then exit 1; fi
         if [[ -e slow_sweep ]]; then exec sleep 30; fi
-        touch work_dir/lejepa_sweep/sweep.json
+        echo 'best setting' >work_dir/lejepa_sweep/sweep.json
         ;;
     'python -') cat >/dev/null; echo "initialize ${*:3}" >>calls ;;
     'jepalib evaluate') echo "evaluate $3" >>calls; printf '%s\\n' "${@:3}" ;;
@@ -222,7 +222,8 @@ def test_imagenette_trains_in_the_chosen_precision(
 ) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     script = ["bash", SCRIPTS / "imagenette.sh", "2", "7"]
-    subprocess.run(script, cwd=tmp_path, check=True, timeout=10, env=os.environ | setting)
+    inherited = {name: value for name, value in os.environ.items() if name != "PRECISION"}
+    subprocess.run(script, cwd=tmp_path, check=True, timeout=10, env=inherited | setting)
     assert f" --mixed_precision {precision} " in (tmp_path / "calls").read_text()
 
 
@@ -276,6 +277,31 @@ def test_sweep_prepares_the_data_completely_and_ranks_on_dev(
     assert "imagenette_dev" in (commands / "sweep_dataset.json").read_text()
     assert (commands / "sweep.json").exists()
     assert not (commands / "sweep.json.part").exists()
+
+
+def test_sweep_can_report_into_its_own_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: Path
+) -> None:
+    (tmp_path / DATA).mkdir(parents=True)
+    run_dir = tmp_path / "work_dir" / "lejepa_sweep"
+    run_dir.mkdir(parents=True)
+    (run_dir / "finished_trials.jsonl").symlink_to(run_dir / "finished_trials.jsonl")
+    monkeypatch.setenv("RESULTS_DIR", "work_dir/lejepa_sweep")
+    script = ["bash", SCRIPTS / "sweep_imagenette.sh", "4", "20"]
+    subprocess.run(script, cwd=tmp_path, check=True, timeout=60)
+    assert (run_dir / "finished_trials.jsonl").read_text() == "finished\n"
+    assert not (run_dir / "finished_trials.jsonl").is_symlink()
+    assert (run_dir / "sweep.json").exists()
+
+
+def test_sweep_prints_a_result_that_it_cannot_copy(tmp_path: Path, commands: Path) -> None:
+    (tmp_path / DATA).mkdir(parents=True)
+    (commands / "sweep.json.part").mkdir(parents=True)
+    (commands / "sweep.json.part" / "sweep.json").mkdir()
+    script = ["bash", SCRIPTS / "sweep_imagenette.sh", "4", "20"]
+    result = subprocess.run(script, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1
+    assert "sweep.json, its content is:\nbest setting" in result.stderr
 
 
 def test_only_one_sweep_runs_at_a_time(tmp_path: Path, commands: Path) -> None:
@@ -350,6 +376,8 @@ def test_sweep_keeps_its_own_settings(tmp_path: Path, commands: Path, flag: str)
     (tmp_path / DATA).mkdir(parents=True)
     (tmp_path / "data" / "imagenette_dev").mkdir()
     (tmp_path / "data" / "imagenette_dev" / "dataset.json").touch()
+    commands.mkdir()
+    (commands / "sweep.json").write_text("earlier sweep")
     result = subprocess.run(
         ["bash", SCRIPTS / "sweep_imagenette.sh", "4", "20", flag],
         cwd=tmp_path,
@@ -360,3 +388,4 @@ def test_sweep_keeps_its_own_settings(tmp_path: Path, commands: Path, flag: str)
     assert result.returncode == 2
     assert "extra flags cannot" in result.stderr
     assert not (tmp_path / "calls").exists()
+    assert (commands / "sweep.json").read_text() == "earlier sweep"
