@@ -7,7 +7,7 @@
 # machine, unless $WORKERS says otherwise.
 # Continues an earlier run if $UPLOAD_DIR holds its plan.json and seed folders. $RESULTS_DIR must not
 # hold a run of this variant then, so that two runs never mix. The files are linked, not copied, if
-# both folders are on one disk.
+# both folders are on one disk. A failed step that was saved there stays behind.
 # SAVE_FAILED_STEP=1 keeps the weights and training images of a step whose loss or gradient is not
 # finite in the seed's folder. That is off by default, because datasets can forbid copies.
 # PROTOCOL=smoke tries the script on Imagenette without a GPU.
@@ -43,6 +43,7 @@ if [[ -n ${UPLOAD_DIR:-} ]]; then
         rm -rf "$run"
         cp -r "$UPLOAD_DIR" "$run"
     }
+    find "$run" -name "non_finite.*" -delete
 fi
 mkdir -p "$run"
 

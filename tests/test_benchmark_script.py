@@ -34,8 +34,11 @@ def run_script(folder: Path, *arguments: str) -> subprocess.CompletedProcess[str
 
 
 def test_an_earlier_run_continues_in_an_empty_folder(folder: Path) -> None:
+    saved_step = folder / "earlier/seed_0/non_finite.pt"
+    saved_step.touch()
     result = run_script(folder, "ijepa", "0")
     assert result.returncode == 0, result.stderr
+    assert saved_step.exists() and not (folder / "results/ijepa/seed_0/non_finite.pt").exists()
     weights = folder / "results/ijepa/seed_0/checkpoint_20/model.safetensors"
     assert weights.read_text() == "earlier"
     assert weights.samefile(folder / "earlier/seed_0/checkpoint_20/model.safetensors")

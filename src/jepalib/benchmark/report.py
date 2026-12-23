@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from statistics import fmean, stdev
 
+from jepalib.benchmark.protocol import PROTOCOLS
 from jepalib.benchmark.runner import RESULT_NAME, SeedResult, read_result
 
 ACCURACIES = {"k-NN": "knn_top1", "linear": "linear_top1", "attentive": "attentive_top1"}
@@ -101,6 +102,8 @@ def compare(results: Sequence[SeedResult]) -> str:
 def _verdict(results: Sequence[SeedResult]) -> str:
     """Say whether training helped with every scorer and every seed.
 
+    A protocol can get more seeds after a run, so its own list counts before the one in the results.
+
     Args:
         results: Results of one run.
 
@@ -117,10 +120,14 @@ def _verdict(results: Sequence[SeedResult]) -> str:
     ]
     if failed:
         return f"no ({', '.join(failed)})"
-    if any(result.planned_seeds is None for result in results):
+    protocol = PROTOCOLS.get(results[0].protocol)
+    if protocol is not None and protocol.digest == results[0].protocol_digest:
+        planned = set(protocol.seeds)
+    elif any(result.planned_seeds is None for result in results):
         return "seeds unknown"
-    planned = {seed for result in results for seed in result.planned_seeds or ()}
-    return "yes" if planned == {result.seed for result in results} else "not all seeds yet"
+    else:
+        planned = {seed for result in results for seed in result.planned_seeds or ()}
+    return "yes" if planned <= {result.seed for result in results} else "not all seeds yet"
 
 
 def _summarize(values: Sequence[float], unit: str = "") -> str:

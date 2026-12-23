@@ -284,6 +284,11 @@ def test_benchmark_spends_the_budget_and_continues(
     assert "batches will differ" in caplog.text
 
     path = benchmark_config.run_dir / "seed_1" / "result.json"
+    record = json.loads(path.read_text())
+    del record["settings_digest"], record["planned_seeds"]
+    path.write_text(json.dumps(record))
+    assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
+    assert find_results([benchmark_config.working_directory]) == results
     path.unlink()
     partial = path.parent / "checkpoint_999"
     partial.mkdir()
@@ -364,6 +369,14 @@ def test_compare_does_not_call_a_run_learned_before_all_seeds() -> None:
     assert compare([make_result(0, 0.1)]).endswith("| no (k-NN, linear, attentive) |")
     older = [make_result(seed, 0.3, planned_seeds=None) for seed in range(2)]
     assert compare(older).endswith("| seeds unknown |")
+
+
+def test_compare_knows_seeds_that_a_protocol_got_later() -> None:
+    smoke = PROTOCOLS["smoke"]
+    conditions = {"protocol": "smoke", "protocol_digest": smoke.digest, "planned_seeds": (0,)}
+    results = [make_result(seed, 0.3, **conditions) for seed in smoke.seeds]
+    assert compare(results[:1]).endswith("| not all seeds yet |")
+    assert compare(results).endswith("| yes |")
 
 
 def test_compare_does_not_rank_variants() -> None:

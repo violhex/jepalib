@@ -5,6 +5,7 @@ reviews:
   auto_review:
     drafts: true
     base_branches: [".*"]
+    auto_pause_after_reviewed_commits: 0
   path_filters:
     - "!uv.lock"
   path_instructions:

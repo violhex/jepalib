@@ -240,6 +240,22 @@ def test_a_gradient_scaler_does_not_hide_a_gradient_that_stays_broken(
         trainer.fit()
 
 
+def test_a_failed_diagnosis_does_not_hide_the_failed_step(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(trainer: Trainer[IJEPAConfig], batch: object) -> str | None:
+        raise RuntimeError("device error")
+
+    config = replace(training_config, save_failed_step=True)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
+    model = cast(IJEPA, trainer.model)
+    model.predictor.output_proj.weight.register_hook(lambda grad: grad * torch.nan)
+    monkeypatch.setattr(Trainer, "_first_non_finite_module", fail)
+    with pytest.raises(FloatingPointError, match="unknown, because"):
+        trainer.fit()
+    assert (config.run_dir / "non_finite.pt").exists()
+
+
 def test_a_failed_save_does_not_hide_the_failed_step(
     tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

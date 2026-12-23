@@ -134,7 +134,8 @@ def run_benchmark[ConfigT](
     """Train and score one variant with the seeds of a protocol.
 
     Finished seeds are read back instead of repeated, and an interrupted seed continues from its
-    last checkpoint.
+    last checkpoint. An older result that lacks its settings gets those of the plan, which were
+    checked against the current ones.
 
     Args:
         recipe: Recipe of the variant.
@@ -176,7 +177,13 @@ def run_benchmark[ConfigT](
             weights = seed_config.run_dir / checkpoint_name(plan.epochs - 1) / "model.safetensors"
             if not weights.exists():
                 logger.warning("its result is kept, but its trained weights are not in %s", weights)
-            results.append(read_result(path))
+            result = read_result(path)
+            if result.settings_digest is None:
+                result = replace(
+                    result, settings_digest=plan.settings_digest, planned_seeds=protocol.seeds
+                )
+                _write_record(path, result)
+            results.append(result)
             continue
         result = _run_seed(recipe, model_config, seed_config, protocol, plan, seed)
         _write_record(path, result)
@@ -524,6 +531,8 @@ def _digest_settings(variant: str, model_config: Any, training_config: TrainingC
 
 def _last_checkpoint(run_dir: Path) -> str | None:
     """Find the newest complete checkpoint of a run.
+
+    The random states are written last, so once they are there, the other files are finished.
 
     Args:
         run_dir: Folder of the run.

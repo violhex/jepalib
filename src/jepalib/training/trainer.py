@@ -3,6 +3,7 @@
 import logging
 import math
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from statistics import fmean
 from typing import Any, NoReturn, cast
@@ -323,7 +324,13 @@ class Trainer[ConfigT]:
             name: value.to("cpu", copy=True)
             for name, value in (self.model.state_dict().items() if is_saved else ())
         }
-        modules = [self._first_non_finite_module(batch) for batch in batches]
+        modules: list[str | None] = []
+        fallback = "nothing when the forward pass is repeated"
+        try:
+            modules.extend(self._first_non_finite_module(batch) for batch in batches)
+        except RuntimeError:
+            logger.exception("could not repeat the forward pass")
+            fallback = "unknown, because the forward pass could not be repeated"
         if is_saved:
             self._save_failure({"model": state, "batches": batches})
         self.accelerator.wait_for_everyone()
@@ -334,7 +341,7 @@ class Trainer[ConfigT]:
                 for index, module in enumerate(modules)
                 if module is not None
             ),
-            "nothing when the forward pass is repeated",
+            fallback,
         )
         broken = [
             name
@@ -358,7 +365,8 @@ class Trainer[ConfigT]:
             torch.save(record, unfinished)
             unfinished.replace(path)
         except OSError, RuntimeError:
-            unfinished.unlink(missing_ok=True)
+            with suppress(OSError):
+                unfinished.unlink(missing_ok=True)
             logger.exception("could not save the failed step to %s", path)
         else:
             logger.error("saved the weights and batches of the failed step to %s", path)
