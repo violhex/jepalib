@@ -2,8 +2,9 @@
 # Score trained models on Imagenette, with the default 100 + 50 images per class and with all.
 #
 # Usage: scripts/score.sh
-# Every run folder in $UPLOAD_DIR needs its config.json and checkpoint folders. The scores of a
-# checkpoint appear in $RESULTS_DIR/scores/RUN/CHECKPOINT (default: results/scores/...).
+# Every run folder in $UPLOAD_DIR needs its config.json and checkpoint folders, which may be links.
+# Links deeper inside them are not followed. The scores of a checkpoint appear in
+# $RESULTS_DIR/scores/RUN/CHECKPOINT (default: results/scores/...).
 set -euo pipefail
 
 results=${RESULTS_DIR:-results}
@@ -20,7 +21,10 @@ shopt -s extglob
 uploaded=${UPLOAD_DIR%%+(/)}
 listing=$(mktemp)
 trap 'rm -f "$listing"' EXIT
-if ! find -L "$uploaded" -name model.safetensors -print0 | sort -z >"$listing"; then
+if ! {
+    find -L "$uploaded" -mindepth 3 -maxdepth 3 -name model.safetensors -print0 &&
+        find -H "$uploaded" -name model.safetensors -print0
+} | sort -zu >"$listing"; then
     echo "could not list every checkpoint in $uploaded" >&2
     exit 1
 fi

@@ -97,6 +97,13 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
         checkpoint = tmp_path / "uploaded models" / model
         checkpoint.mkdir(parents=True)
         (checkpoint / "model.safetensors").touch()
+    linked = tmp_path / "elsewhere" / "last"
+    (linked / "deeper" / "copy").mkdir(parents=True)
+    (linked / "model.safetensors").touch()
+    (linked / "deeper" / "copy" / "model.safetensors").touch()
+    (tmp_path / "uploaded models" / "linked").symlink_to(linked.parent)
+    (tmp_path / "uploaded models" / "seed0" / "last" / "loop").symlink_to(tmp_path)
+    models = (*models, "linked/last")
 
     subprocess.run(["bash", SCRIPTS / "score.sh"], cwd=tmp_path, check=True, timeout=10)
 
