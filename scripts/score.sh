@@ -16,25 +16,25 @@ uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/datas
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
 
-shallow=$(find "$UPLOAD_DIR" -maxdepth 2 -name model.safetensors 2>/dev/null || true)
-deep=$(find "$UPLOAD_DIR" -mindepth 4 -name model.safetensors 2>/dev/null || true)
-if [[ -n $shallow$deep ]]; then
-    printf 'not in RUN/CHECKPOINT, so it would not be scored:\n%s\n' "$shallow$deep" >&2
+mapfile -d '' -t models < <(find -L "$UPLOAD_DIR" -name model.safetensors -print0 | sort -z)
+if ((${#models[@]} == 0)); then
+    echo "no checkpoints in $UPLOAD_DIR" >&2
     exit 1
 fi
-for weights in "$UPLOAD_DIR"/*/*/model.safetensors; do
-    if [[ ! -e $weights ]]; then
-        echo "no checkpoints in $UPLOAD_DIR" >&2
-        exit 1
-    fi
+refused=0
+for weights in "${models[@]}"; do
     name=${weights#"$UPLOAD_DIR"/}
-    if [[ $name == *[!A-Za-z0-9._/=+-]* ]]; then
+    if [[ ! $name =~ ^[^/]+/[^/]+/[^/]+$ ]]; then
+        echo "not in RUN/CHECKPOINT, so it would not be scored: $name" >&2
+        refused=1
+    elif [[ $name == *[!A-Za-z0-9._/=+-]* ]]; then
         echo "rename $name: the scores use letters, digits and ._=+- only" >&2
-        exit 1
+        refused=1
     fi
 done
+if ((refused)); then exit 1; fi
 
-for weights in "$UPLOAD_DIR"/*/*/model.safetensors; do
+for weights in "${models[@]}"; do
     checkpoint=$(dirname "$weights")
     scores=$results/scores/$(basename "$(dirname "$checkpoint")")/$(basename "$checkpoint")
     mkdir -p "$scores"
