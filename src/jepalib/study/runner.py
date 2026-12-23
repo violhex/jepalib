@@ -17,9 +17,9 @@ from typing import Any
 import torch
 from accelerate.utils import set_seed
 from safetensors.torch import load_file
-from torchvision.datasets.folder import IMG_EXTENSIONS
 
 from jepalib.base import JEPAModel, Recipe
+from jepalib.data.images import image_files
 from jepalib.evaluation import (
     KNNConfig,
     collapse_metrics,
@@ -186,11 +186,7 @@ def describe_data(root: Path) -> dict[str, Any]:
     digest = hashlib.sha256()
     images: dict[str, int] = {}
     for split in sorted(path for path in root.iterdir() if path.is_dir()):
-        files = sorted(
-            path
-            for path in split.glob("*/*")
-            if path.is_file() and path.suffix.lower() in IMG_EXTENSIONS
-        )
+        files = image_files(split)
         images[split.name] = len(files)
         for path in files:
             name = path.relative_to(root).as_posix()

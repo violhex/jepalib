@@ -9,7 +9,7 @@ SCRIPT = Path(__file__).parents[1] / "scripts" / "describe_images.py"
 
 
 def test_images_are_counted_and_measured(tmp_path: Path) -> None:
-    for name in ("cat/0.png", "cat/1.png", "dog/0.png"):
+    for name in ("cat/0.png", "cat/cache.jpg/1.png", "dog/cache.jpg/0.png"):
         path = tmp_path / "train" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (40, 32)).save(path)
