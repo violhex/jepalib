@@ -204,26 +204,33 @@ def test_retry_reserves_the_failed_rentals_download_budget(
     assert len(secrets) == len(tried)
 
 
+@pytest.mark.parametrize(("max_cost", "expected"), [("0.45", [1]), ("0.6", [1, 2])])
 def test_failed_starts_count_towards_the_limit(
-    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    vast: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    max_cost: str,
+    expected: list[int],
 ) -> None:
     tried: list[int] = []
 
     def rent(client: Any, offer: Any, *args: Any) -> Any:
         tried.append(offer.id)
-        return rental(vast, 0)
+        return rental(vast, 1800)
 
     client = FakeVast()
+    offers = [offer | {"inet_down_cost": 0.0} for offer in client.search_offers("", "", 40)[:2]]
+    monkeypatch.setattr(client, "search_offers", lambda **kwargs: offers)
     monkeypatch.setattr(client, "show_user", lambda: {"credit": 5.0}, raising=False)
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast, "rent", rent)
     monkeypatch.setattr(vast, "watch", Mock(side_effect=vast.StartError("no image")))
     monkeypatch.setattr(vast, "find_commit", lambda ref, path: {"job.sh": ref}[path])
-    limits = ["--max_hours", "1", "--max_cost", "0.8"]
+    limits = ["--max_hours", "1", "--max_cost", max_cost]
     argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", *limits]
     assert vast.main([*argv, "--exploratory", "--", "job.sh"]) == 1
-    assert tried == [2]
+    assert tried == expected
 
 
 SHA256 = "0123456789abcdef" * 4
