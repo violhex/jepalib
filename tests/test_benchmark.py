@@ -290,6 +290,9 @@ def test_benchmark_spends_the_budget_and_continues(
     path.write_text(json.dumps(record))
     assert run_benchmark(recipe, tiny_config, benchmark_config, TINY, [0]) == results[:1]
     assert find_results([benchmark_config.working_directory]) == results
+    longer = replace(TINY, seeds=(0, 1, 2))
+    extended = run_benchmark(recipe, tiny_config, benchmark_config, longer, [0, 1])
+    assert [result.planned_seeds for result in extended] == [(0, 1, 2)] * 2
     path.unlink()
     partial = path.parent / "checkpoint_999"
     partial.mkdir()

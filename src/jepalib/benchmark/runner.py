@@ -423,10 +423,11 @@ def _make_plan[ConfigT](
 
 
 def _update_results(run_dir: Path, plan: Plan, protocol: Protocol) -> None:
-    """Make the finished seeds of a run agree on its name and settings.
+    """Make the finished seeds of a run agree on its name, settings, and planned seeds.
 
-    A run can move to a folder with another name, and older results lack their settings. The plan
-    was checked against the current settings, so it holds for every seed in the folder.
+    A run can move to a folder with another name, a protocol can get more seeds, and older results
+    lack their settings. The plan was checked against the current settings, so it holds for every
+    seed in the folder.
 
     Args:
         run_dir: Folder of the run.
@@ -435,11 +436,12 @@ def _update_results(run_dir: Path, plan: Plan, protocol: Protocol) -> None:
     """
     for path in run_dir.glob(f"seed_*/{RESULT_NAME}"):
         recorded = read_result(path)
-        result = replace(recorded, run_name=run_dir.name)
-        if result.settings_digest is None:
-            result = replace(
-                result, settings_digest=plan.settings_digest, planned_seeds=protocol.seeds
-            )
+        result = replace(
+            recorded,
+            run_name=run_dir.name,
+            settings_digest=recorded.settings_digest or plan.settings_digest,
+            planned_seeds=tuple(sorted({*protocol.seeds, *(recorded.planned_seeds or ())})),
+        )
         if result != recorded:
             _write_record(path, result)
 
