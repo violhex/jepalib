@@ -433,7 +433,7 @@ def test_interrupted_upload_is_not_published(
         (folder / name).write_text(name)
     machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
 
-    def add_one_file(self: tarfile.TarFile, name: Path, arcname: str) -> None:
+    def add_one_file(self: tarfile.TarFile, name: Path, arcname: str, **options: Any) -> None:
         with (folder / "a.txt").open("rb") as file:
             self.addfile(self.gettarinfo(arcname="./a.txt", fileobj=file), file)
         raise OSError("cannot read the next file")
@@ -448,6 +448,25 @@ def test_interrupted_upload_is_not_published(
     assert machine.upload(folder, 60)
     assert sorted(path.name for path in (tmp_path / "upload").iterdir()) == ["a.txt", "b.txt"]
     assert not list(tmp_path.glob("upload.*.part"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
+@pytest.mark.usefixtures("local_ssh")
+def test_upload_leaves_out_saved_failed_steps(vast: ModuleType, tmp_path: Path) -> None:
+    run = tmp_path / "models" / "seed_0"
+    (run / "non_finite.d").mkdir(parents=True)
+    (run / "non_finite.d" / "notes.txt").write_text("kept")
+    (run / "model.txt").write_text("weights")
+    state = vast.folder_state(run.parent)
+    (run / "non_finite.pt").write_text("training images")
+    assert vast.folder_state(run.parent) == state
+
+    machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
+    assert machine.upload(run.parent, 60, state)
+    sent = tmp_path / "upload"
+    files = sorted(path.relative_to(sent).as_posix() for path in sent.rglob("*") if path.is_file())
+    assert files == ["seed_0/model.txt", "seed_0/non_finite.d/notes.txt"]
+    assert (run / "non_finite.pt").exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")

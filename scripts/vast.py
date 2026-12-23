@@ -35,8 +35,9 @@ import subprocess
 import tarfile
 import time
 from argparse import ArgumentParser, Namespace
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass, replace
+from fnmatch import fnmatchcase
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from posixpath import normpath
@@ -63,6 +64,7 @@ MAX_TRIES = 3
 TRANSFER_TRIES = 5
 INPUT_TRIES = 3
 UPLOADS_NAME = "upload_tries"
+FAILED_STEP_FILES = "non_finite.*"
 GIT_TIMEOUT = 300
 SSH_FAILED = 255
 RECORD_NAME = "rental.json"
@@ -461,7 +463,8 @@ class Machine:
         A job that failed earlier never waits, so its machine never gets the folder. The archive
         ends with an empty file of a random name, and the folder only gets its final name when that
         file has arrived, so an interrupted transfer never looks complete. Every try unpacks into a
-        folder of its own, so a stalled earlier try cannot publish a later one.
+        folder of its own, so a stalled earlier try cannot publish a later one. Files named like
+        FAILED_STEP_FILES stay here, because they hold training images and no run needs them.
 
         Args:
             folder: Folder whose content the job finds in UPLOAD_DIR.
@@ -512,7 +515,7 @@ class Machine:
         timer.start()
         try:
             with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
-                archive.add(folder, ".")
+                archive.add(folder, ".", filter=_keep_member)
                 if folder_state(folder) != before:
                     raise OSError(f"{folder} changed while it was sent")
                 archive.addfile(tarfile.TarInfo(last))
@@ -989,9 +992,10 @@ def folder_state(folder: Path) -> str:
         folder: Folder to look at.
 
     Returns:
-        A digest of the name and the content of every file, and of the names of all folders.
+        A digest of the name and the content of every file that upload sends, and of the names of
+        all folders.
     """
-    paths = sorted((path.relative_to(folder).as_posix(), path) for path in folder.rglob("*"))
+    paths = sorted((path.relative_to(folder).as_posix(), path) for path in _sent_paths(folder))
     lines = [[name, _sha256(path) if path.is_file() else ""] for name, path in paths]
     return hashlib.sha256(json.dumps(lines).encode()).hexdigest()
 
@@ -1041,8 +1045,37 @@ def find_commit(ref: str, path: str) -> str:
     return commit
 
 
+def _sent_paths(folder: Path) -> Iterator[Path]:
+    """Go through what upload sends of a folder.
+
+    Args:
+        folder: Folder to look at.
+
+    Yields:
+        Every file and folder in it, except files named like FAILED_STEP_FILES.
+    """
+    for path in folder.rglob("*"):
+        is_folder = path.is_dir() and not path.is_symlink()
+        if is_folder or not fnmatchcase(path.name, FAILED_STEP_FILES):
+            yield path
+
+
+def _keep_member(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    """Leave files named like FAILED_STEP_FILES out of an archive.
+
+    Args:
+        member: File or folder about to be added.
+
+    Returns:
+        The member, or None to leave it out.
+    """
+    if not member.isdir() and fnmatchcase(PurePosixPath(member.name).name, FAILED_STEP_FILES):
+        return None
+    return member
+
+
 def _folder_gigabytes(folder: Path) -> float:
-    """Add up the files of a folder.
+    """Add up the files of a folder that upload sends.
 
     Args:
         folder: Folder to measure.
@@ -1050,7 +1083,7 @@ def _folder_gigabytes(folder: Path) -> float:
     Returns:
         The size in GB.
     """
-    return sum(path.lstat().st_size for path in folder.rglob("*") if path.is_file()) / 1e9
+    return sum(path.lstat().st_size for path in _sent_paths(folder) if path.is_file()) / 1e9
 
 
 def _parse_args(argv: Sequence[str] | None) -> Namespace:
