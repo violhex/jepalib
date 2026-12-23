@@ -451,7 +451,14 @@ uv run jepalib study add studies/my-study rescore vast_runs/again/results/rescor
 uv run jepalib study report studies/my-study
 ```
 
-- The status is worked out from the evidence files every time, there is no flag to set by hand. Change the plan or an earlier step, and everything after it is open again. So does a change to the package, the study's `compare.py` or the training script. Only the code that checks and reports (`study/gate.py`, `study/report.py`) can change without that, because it runs again each time anyway.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:65858470a151ef128415fdf57000a7dfdf5877281b47c33a87c6a1ab21a58caa -->
+
+- Status is computed from the evidence files every time. Changing the plan or an earlier step reopens the steps that follow. The code stamp covers package Python files, the study's `compare.py` and the training script. It excludes `study/__init__.py`, `study/gate.py` and `study/report.py` because checks and reports run again each time.
+- Rentals install dependencies from `uv.lock`, but changes to that file do not reopen evidence. If a dependency change could affect results, use `redo` to repeat the affected steps.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - `vast.py` rents nothing for a step that may not start. Command, hours and cost come from the plan.
 - `add` refuses a sweep or a confirmation if a model it names is not in the `models` folder next to the file.
 - `redo` repeats a step. It needs a reason, which the report shows, and moves the old files to `superseded/`, where I can compare them with the new ones.

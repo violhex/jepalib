@@ -1030,6 +1030,11 @@ def test_images_that_change_while_scoring_void_the_scores(
 
     def rescore(*args: Any) -> None:
         args[3]()
+        assert not (output / "rescore.json").exists()
+        downloaded = tmp_path / "rescore.json"
+        shutil.copyfile(output / "rescore.draft.json", downloaded)
+        with pytest.raises(StudyError, match="attempt"):
+            add_evidence(Study(root), Step.RESCORE, downloaded)
         if changed != "nothing":
             folder = data if changed == "images" else tuning
             next(folder.rglob("*.png")).write_bytes(b"other")

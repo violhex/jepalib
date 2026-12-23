@@ -92,16 +92,17 @@ def run_step(
     path = output / f"{step}.json"
     evidence: dict[str, Any] = {**study.stamp(step), "data": data, "arms": {}}
 
-    def save() -> None:
-        """Write the evidence collected so far."""
+    def save(destination: Path = path) -> None:
+        """Keep unfinished rescoring outside the evidence format, even if copied or renamed."""
+        record = evidence if destination == path else {"progress": evidence}
         draft = None
         try:
             with NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=output, delete=False
             ) as temporary:
                 draft = Path(temporary.name)
-                json.dump(evidence, temporary, indent=2)
-            draft.replace(path)
+                json.dump(record, temporary, indent=2)
+            draft.replace(destination)
         finally:
             if draft is not None:
                 draft.unlink(missing_ok=True)
@@ -125,13 +126,16 @@ def run_step(
             if tuning_data is None or models is None:
                 raise StudyError("rescore needs the data of the sweep and the saved models")
             evidence["tuning_data"] = _planned_data(tuning_data, plan.tuning_images)
-            _run_rescore(study, configure_arm, evidence, save, tuning_data, models)
+            progress = output / "rescore.draft.json"
+            save_progress = partial(save, progress)
+            _run_rescore(study, configure_arm, evidence, save_progress, tuning_data, models)
             if (describe_data(path_to_data), describe_data(tuning_data)) != (
                 data,
                 evidence["tuning_data"],
             ):
-                path.unlink()
                 raise StudyError("the images changed while the models were scored, so start again")
+            save()
+            progress.unlink(missing_ok=True)
     return path
 
 
