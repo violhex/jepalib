@@ -25,6 +25,7 @@ from jepalib.training.checkpoints import CONFIG_NAME, save_run_config
 from jepalib.tuning.sweep import (
     SweepResult,
     _record_trial,
+    _start_records,
     _write_results,
     replace_fields,
     run_trial,
@@ -469,6 +470,17 @@ def test_finished_trials_are_added_to_a_file(tmp_path: Path) -> None:
         _record_trial(path, trial["params"], trial["metrics"])
     assert [json.loads(line) for line in path.read_text().splitlines()] == trials
     _record_trial(tmp_path / "missing" / "file", {}, {})
+
+
+def test_new_sweep_keeps_the_trials_of_earlier_ones(tmp_path: Path) -> None:
+    path = tmp_path / "finished_trials.jsonl"
+    for sweep in ("first", "second"):
+        _start_records(path)
+        assert path.read_text() == ""
+        path.write_text(sweep)
+    _start_records(path)
+    _start_records(path)
+    assert sorted(file.read_text() for file in tmp_path.iterdir()) == ["", "first", "second"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a limit on the size of files")
