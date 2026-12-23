@@ -1,6 +1,6 @@
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,7 @@ from jepalib.benchmark import (
     run_benchmark,
     run_preflight,
 )
+from jepalib.benchmark.runner import _last_checkpoint, measure_cost
 from jepalib.cli import build_parser, main
 from jepalib.data.prepare import identify_images, prepare_images
 from jepalib.evaluation import AttentiveProbeConfig, KNNConfig, LinearProbeConfig, score_attentive
@@ -59,11 +60,16 @@ def divide_by_zero(model: IJEPA) -> None:
     model.distance = lambda predictions, targets: predictions.sum() / 0
 
 
-def test_preflight_passes_and_measures_cost(tiny_config: IJEPAConfig) -> None:
+@pytest.mark.parametrize("streaming", [False, True])
+def test_preflight_passes_and_measures_cost(tiny_config: IJEPAConfig, streaming: bool) -> None:
     torch.manual_seed(0)
     model = IJEPA(tiny_config)
     before = {name: value.clone() for name, value in model.state_dict().items()}
-    flops = run_preflight(model, make_batches(tiny_config), batch_size=4, image_size=32)
+    batches = make_batches(tiny_config)
+    if streaming:
+        flops = run_preflight(model, iter(batches), batch_size=4, image_size=32, steps=2)
+    else:
+        flops = run_preflight(model, batches, batch_size=4, image_size=32)
     assert flops > 0
     for name, value in model.state_dict().items():
         torch.testing.assert_close(value, before[name], rtol=0, atol=0)
@@ -243,6 +249,64 @@ def benchmark_config(source: Path, tmp_path: Path) -> TrainingConfig:
     )
 
 
+@pytest.mark.parametrize(
+    ("batch_size", "num_images", "expected_steps"),
+    [
+        (150, 4500, 28),  # Round up to reach the target number of images.
+        (150, 499, 3),  # Use all full batches of a small dataset.
+        (4096, 12288, 2),  # Keep two steps even when one batch meets the image target.
+        (150, 299, None),  # A partial second batch is not enough.
+    ],
+)
+def test_cost_uses_full_microbatches_up_to_the_sampling_budget(
+    tiny_config: IJEPAConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+    num_images: int,
+    expected_steps: int | None,
+) -> None:
+    recipe = jepalib.get_recipe("ijepa")
+    config = TrainingConfig(
+        experiment_name="cost",
+        path_to_data=tmp_path,
+        working_directory=tmp_path,
+        per_gpu_batch_size=batch_size * 4,
+        gradient_accumulation_steps=4,
+        num_workers=0,
+    )
+    monkeypatch.setattr(recipe, "build_dataset", lambda config, root: range(num_images))
+    monkeypatch.setattr(recipe, "build_collate", lambda config: torch.tensor)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    def preflight(
+        model: IJEPA, batches: Iterable[Tensor], images: int, size: int, steps: int
+    ) -> float:
+        assert expected_steps is not None, "preflight ran without two full batches"
+        assert (images, size, steps) == (batch_size, tiny_config.image_size, expected_steps)
+        assert [len(batch) for batch in batches] == [batch_size] * expected_steps
+        return 123.0
+
+    monkeypatch.setattr("jepalib.benchmark.runner.run_preflight", preflight)
+    if expected_steps is None:
+        with pytest.raises(ValueError, match="fewer than 2 batches"):
+            measure_cost(recipe, tiny_config, config)
+    else:
+        assert measure_cost(recipe, tiny_config, config) == 123.0
+
+
+@pytest.mark.parametrize("missing", ["model.safetensors", "optimizer.bin", "random_states_0.pkl"])
+def test_checkpoint_selection_requires_all_resume_files(tmp_path: Path, missing: str) -> None:
+    files = {"model.safetensors", "optimizer.bin", "random_states_0.pkl"}
+    for epoch in (9, 10, 11):
+        folder = tmp_path / f"checkpoint_{epoch}"
+        folder.mkdir()
+        for name in files - ({missing} if epoch == 11 else set()):
+            (folder / name).touch()
+
+    assert _last_checkpoint(tmp_path) == "checkpoint_10"
+
+
 def test_benchmark_spends_the_budget_and_continues(
     tiny_config: IJEPAConfig,
     benchmark_config: TrainingConfig,
@@ -388,6 +452,18 @@ def test_compare_knows_seeds_that_a_protocol_got_later() -> None:
     assert compare(more_planned).endswith("| not all seeds yet |")
 
 
+def test_compare_uses_recorded_seed_plans_for_a_different_protocol_revision() -> None:
+    conditions = {"protocol": "imagenet100", "protocol_digest": "older"}
+    first = make_result(0, 0.3, planned_seeds=(0,), **conditions)
+    second = make_result(1, 0.4, planned_seeds=(0, 1), **conditions)
+
+    assert compare([first, second]).endswith("| yes |")
+    assert compare([first, replace(second, planned_seeds=(0, 1, 2))]).endswith(
+        "| not all seeds yet |"
+    )
+    assert compare([first, replace(second, planned_seeds=None)]).endswith("| seeds unknown |")
+
+
 def test_compare_does_not_rank_variants() -> None:
     low = make_result(0, 0.3, planned_seeds=(0,))
     high = replace(low, variant="lejepa", run_name="b", trained=make_result(0, 0.9).trained)
@@ -418,6 +494,25 @@ def test_command_line_defaults_fit_every_protocol(protocol: str, variant: str) -
     args = build_parser().parse_args([*command, "--working_directory", "c"])
     config = jepalib.get_recipe(variant).config_from_args(args)
     PROTOCOLS[protocol].check_model(config)
+
+
+@pytest.mark.parametrize(("variant", "microbatch_size"), [("ijepa", 128), ("lejepa", 512)])
+def test_imagenet100_default_microbatch_sizes(variant: str, microbatch_size: int) -> None:
+    args = build_parser().parse_args(
+        [
+            "benchmark",
+            "imagenet100",
+            variant,
+            "--experiment_name",
+            "a",
+            "--path_to_data",
+            "b",
+            "--working_directory",
+            "c",
+        ]
+    )
+    assert args.per_gpu_batch_size == 512
+    assert args.per_gpu_batch_size // args.gradient_accumulation_steps == microbatch_size
 
 
 def test_compare_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

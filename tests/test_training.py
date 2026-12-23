@@ -18,6 +18,7 @@ from jepalib.training import (
     load_model,
     weight_decay_at,
 )
+from jepalib.training.checkpoints import CONFIG_NAME, save_run_config
 from jepalib.tuning.sweep import run_trial
 from jepalib.variants.ijepa import IJEPA, IJEPAConfig
 from jepalib.variants.lejepa import LeJEPAConfig
@@ -50,6 +51,28 @@ def test_train_then_load(tiny_config: IJEPAConfig, training_config: TrainingConf
     assert [result.epoch for result in results] == [0, 1]
     assert loaded.config == tiny_config
     torch.testing.assert_close(loaded.encode(images), trained.cpu().encode(images))
+
+
+def test_interrupted_run_config_update_preserves_previous_config(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save_run_config("ijepa", tiny_config, training_config)
+    path = training_config.run_dir / CONFIG_NAME
+    original = path.read_bytes()
+
+    def interrupt(source: Path, target: Path) -> Path:
+        assert Path(target) == path
+        raise OSError("interrupted before publishing the config")
+
+    updated = replace(training_config, save_failed_step=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            save_run_config("ijepa", tiny_config, updated)
+
+    assert path.read_bytes() == original
+    save_run_config("ijepa", tiny_config, updated)
+    assert path.read_bytes() != original
 
 
 def test_schedule_scale_stretches_the_schedules(
@@ -124,14 +147,18 @@ def test_gradients_are_clipped_only_on_request(
     assert all(norm > 1e-4 if limit is None else norm < 1.01e-6 for norm in norms)
 
 
-@pytest.mark.parametrize("num_batches", [5, 6])
+@pytest.mark.parametrize(("num_batches", "expected_steps"), [(3, 1), (4, 1), (5, 2), (6, 2)])
 def test_partial_accumulation_step_averages_loss_and_gradients(
     tiny_config: IJEPAConfig,
     training_config: TrainingConfig,
     monkeypatch: pytest.MonkeyPatch,
     num_batches: int,
+    expected_steps: int,
 ) -> None:
-    images = sorted((training_config.path_to_data / "train").glob("*/*.png"))
+    images = sorted(
+        (training_config.path_to_data / "train").glob("*/*.png"),
+        key=lambda image: (image.name, image.parent.name),
+    )
     for image in images[num_batches:]:
         image.unlink()
     config = replace(training_config, epochs=1, gradient_accumulation_steps=4)
@@ -150,7 +177,7 @@ def test_partial_accumulation_step_averages_loss_and_gradients(
     )
     trainer.fit()
 
-    assert grads == pytest.approx([1.0, 1.0])
+    assert grads == pytest.approx([1.0] * expected_steps)
     assert results[0].loss == pytest.approx(2.0)
 
 
@@ -238,6 +265,24 @@ def test_a_gradient_scaler_does_not_hide_a_gradient_that_stays_broken(
     model.predictor.output_proj.weight.register_hook(lambda grad: grad * torch.nan)
     with pytest.raises(FloatingPointError, match="step 2: .*grad_norm=nan"):
         trainer.fit()
+
+
+def test_a_gradient_scaler_does_not_allow_infinite_loss_with_finite_gradients(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trainer_module, "Accelerator", ScalingAccelerator)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
+    model = cast(IJEPA, trainer.model)
+    distance = model.distance
+    # Adding a constant leaves the loss gradient finite, so the scaler alone would step.
+    model.distance = lambda predictions, targets: distance(predictions, targets) + torch.inf
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+
+    with pytest.raises(FloatingPointError, match=r"step 0: loss=inf, grad_norm=[0-9]"):
+        trainer.fit()
+
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
 
 
 def test_measuring_the_gradient_norm_leaves_huge_gradients_alone(

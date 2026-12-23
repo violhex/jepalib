@@ -110,3 +110,50 @@ def test_a_call_without_seeds_stops(folder: Path) -> None:
     result = run_script(folder, "ijepa")
     assert result.returncode != 0
     assert "compare" not in result.stdout
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_failed_seed_is_retried_once_before_moving_on(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, retry_succeeds: bool
+) -> None:
+    monkeypatch.setenv("FAIL_ATTEMPTS", "1" if retry_succeeds else "2")
+    (folder / "bin" / "uv").write_text("""#!/bin/bash
+if [[ $3 == accelerate ]]; then
+    seed=${@: -1}
+    echo "seed $seed" >> calls
+    if [[ $seed == 0 ]] && [[ $(wc -l < calls) -le $FAIL_ATTEMPTS ]]; then
+        echo "attempt failed" >&2
+        exit 17
+    fi
+    echo "attempt succeeded"
+else
+    echo "compare" >> calls
+    echo "comparison report"
+fi
+""")
+
+    result = run_script(folder, "ijepa", "0", "1")
+
+    calls = (folder / "calls").read_text().splitlines()
+    log = (folder / "results" / "ijepa_seed0.log").read_text().splitlines()
+    report = folder / "results" / "ijepa.md"
+    if retry_succeeds:
+        assert result.returncode == 0, result.stderr
+        assert calls == ["seed 0", "seed 0", "seed 1", "compare"]
+        assert log == ["attempt failed", "attempt succeeded"]
+        assert report.read_text() == "comparison report\n"
+    else:
+        assert result.returncode == 17
+        assert calls == ["seed 0", "seed 0"]
+        assert log == ["attempt failed", "attempt failed"]
+        assert not report.exists()
+
+
+def test_unprepared_dataset_is_rejected_before_training(folder: Path) -> None:
+    (folder / "data" / "dataset.json").unlink()
+
+    result = run_script(folder, "ijepa", "0")
+
+    assert result.returncode == 1
+    assert "data is not a prepared dataset" in result.stderr
+    assert not (folder / "results").exists()
