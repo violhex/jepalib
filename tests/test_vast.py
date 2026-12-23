@@ -1,11 +1,13 @@
 import hashlib
 import importlib.util
+import os
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -103,15 +105,16 @@ def test_gone_offer_is_told_apart(
 ) -> None:
     def create_instance(id: int, **options: Any) -> dict[str, Any]:
         error = ConnectionError("refused")
-        error.__dict__["response"] = SimpleNamespace(status_code=status, text="no")
+        error.__dict__["response"] = SimpleNamespace(status_code=status, text="unavailable " * 40)
         raise error
 
     client = FakeVast()
     limits = vast.Limits(max_price=1, max_hours=1, max_cost=9)
     offer = vast.find_offers(client, "RTX_4090", 40, limits)[0]
     monkeypatch.setattr(client, "create_instance", create_instance)
-    with pytest.raises(vast.OfferGoneError):
+    with pytest.raises(vast.OfferGoneError) as refused:
         vast.rent(client, offer, "", "key", 40, "run", 1.0)
+    assert str(refused.value) == f"offer {offer.id} was refused: " + ("unavailable " * 40)[:300]
 
 
 def test_gone_offers_do_not_count_as_tries(
@@ -253,7 +256,284 @@ def test_upload_arrives_completely(
     model.parent.mkdir(parents=True)
     model.write_bytes(bytes(range(256)) * 1000)
     machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
-    for _ in range(2):
-        machine.upload(tmp_path / "models")
+    original = model.read_bytes()
+    machine.upload(tmp_path / "models")
+    model.write_bytes(b"changed after the first upload")
+    machine.upload(tmp_path / "models")
     copy = tmp_path / "upload" / "seed0" / "last" / "model.safetensors"
-    assert copy.read_bytes() == model.read_bytes()
+    assert copy.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["offers", "--dataset", "s3://bucket/images.tar"], "--dataset needs --dataset_sha256"),
+        (["run", "--name", "job", "--upload", "file", "--", "job.sh"], "file is not a folder"),
+    ],
+)
+def test_invalid_transfer_options_stop_before_connecting(
+    vast: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    args: list[str],
+    message: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "file").touch()
+    connect = Mock()
+    monkeypatch.setattr(vast, "connect_to_vast", connect)
+    with pytest.raises(SystemExit) as error:
+        vast.main(args)
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+    connect.assert_not_called()
+
+
+def test_dataset_size_uses_the_full_object_key(
+    vast: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = Mock()
+    storage.head_object.return_value = {"ContentLength": 1_250_000_000}
+    monkeypatch.setattr(vast.Dataset, "_client", lambda self: storage)
+    assert dataset(vast).gigabytes() == 1.25
+    storage.head_object.assert_called_once_with(Bucket="bucket", Key="folder/images.tar")
+
+
+@pytest.mark.parametrize("ghz", [0.0, 3.5])
+def test_offer_search_applies_cpu_limits(
+    vast: ModuleType, monkeypatch: pytest.MonkeyPatch, ghz: float
+) -> None:
+    client = FakeVast()
+    rows = client.search_offers("", "", 40)
+    rows[1]["cpu_name"] = "Example CPU"
+    search = Mock(return_value=rows)
+    monkeypatch.setattr(client, "search_offers", search)
+    limits = vast.Limits(max_price=1, max_hours=1, max_cost=1, min_cores=20, min_ghz=ghz)
+    offers = vast.find_offers(client, "RTX_4090", 40, limits)
+
+    filters = search.call_args.kwargs["query"].split()
+    assert [term for term in filters if term.startswith("cpu_cores_effective")] == [
+        "cpu_cores_effective>=20"
+    ]
+    assert [term for term in filters if term.startswith("cpu_ghz")] == (
+        ["cpu_ghz>=3.5"] if ghz else []
+    )
+    assert [(offer.id, offer.cpu) for offer in offers] == [(2, "Example CPU"), (1, "unknown CPU")]
+
+
+@pytest.mark.parametrize("credit", [0.75, 2.0])
+def test_dataset_budget_and_disk_apply_to_the_run(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, credit: float
+) -> None:
+    client = FakeVast()
+    row = client.search_offers("", "", 40)[0]
+    search = Mock(return_value=[row])
+    create = Mock(return_value={"success": True, "new_contract": 7})
+    watch = Mock(return_value=0)
+    monkeypatch.setattr(client, "search_offers", search)
+    monkeypatch.setattr(client, "create_instance", create)
+    monkeypatch.setattr(client, "attach_ssh", Mock(return_value={"success": True}))
+    monkeypatch.setattr(client, "show_user", lambda: {"credit": credit}, raising=False)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
+    monkeypatch.setattr(vast.Dataset, "gigabytes", lambda self: 5.1)
+    monkeypatch.setattr(vast, "watch", watch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "models").mkdir()
+    argv = [
+        "--output",
+        ".",
+        "run",
+        "--name",
+        "run",
+        "--commit",
+        "abc",
+        "--disk",
+        "40",
+        "--dataset",
+        "s3://bucket/folder/images.tar",
+        "--dataset_sha256",
+        "abc",
+        "--aws_profile",
+        "custom",
+        "--upload",
+        "models",
+        "--",
+        "job.sh",
+    ]
+
+    status = vast.main(argv)
+    assert search.call_args.kwargs["storage"] == 46.0
+    assert "disk_space>=46" in search.call_args.kwargs["query"].split()
+    if credit == 0.75:
+        # $0.30 hourly + $0.05/GB fits without the archive but exceeds this credit with it.
+        assert status == 1
+        create.assert_not_called()
+        watch.assert_not_called()
+    else:
+        assert status == 0
+        assert create.call_args.kwargs["disk"] == 46
+        saved = vast.Rental.load(tmp_path / "run" / "rental.json")
+        assert saved == watch.call_args.args[1]
+        assert saved.dataset == vast.Dataset(
+            uri="s3://bucket/folder/images.tar", sha256="abc", profile="custom"
+        )
+        assert saved.upload == str(tmp_path / "models")
+
+
+def test_watch_resumes_transfers_before_polling(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeVast()
+    saved = vast.Rental(
+        instance_id=7,
+        ends_at=100,
+        hourly=0.4,
+        dataset=dataset(vast),
+        upload=str(tmp_path / "models"),
+    )
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    saved.save(run_dir / "rental.json")
+    machine = Mock()
+    machine.exit_code.return_value = 4
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "connect", lambda *args: machine)
+    monkeypatch.setattr(vast.time, "time", lambda: 99)
+
+    assert vast.main(["--output", str(tmp_path), "watch", "run"]) == 4
+    assert [call[0] for call in machine.mock_calls[:3]] == ["send_link", "upload", "exit_code"]
+    machine.send_link.assert_called_once_with(saved.dataset)
+    machine.upload.assert_called_once_with(tmp_path / "models")
+    assert not client.rented
+
+
+def test_failed_transfer_destroys_rental_before_polling(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeVast()
+    saved = vast.Rental(instance_id=7, ends_at=100, hourly=0.4, upload=str(tmp_path / "models"))
+    machine = Mock()
+    machine.upload.side_effect = subprocess.CalledProcessError(1, "ssh")
+    monkeypatch.setattr(vast, "connect", lambda *args: machine)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        vast.watch(client, saved, tmp_path / "key", tmp_path)
+    machine.exit_code.assert_not_called()
+    assert not client.rented
+
+
+def test_ready_dataset_does_not_request_another_link(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = Mock()
+    run = Mock(return_value="ready\n")
+    monkeypatch.setattr(vast.Dataset, "link", link)
+    monkeypatch.setattr(vast.Machine, "run", run)
+    vast.Machine("host", 22, tmp_path / "key", tmp_path).send_link(dataset(vast))
+    assert run.call_count == 1
+    link.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")
+def test_missing_dataset_link_does_not_create_a_target(tmp_path: Path) -> None:
+    link = tmp_path / "missing"
+    target = tmp_path / "dataset"
+    result = subprocess.run(
+        ["bash", SCRIPT.with_name("fetch_dataset.sh"), link, "unused", target],
+        env={"PATH": "/usr/bin:/bin", "LINK_TIMEOUT": "0"},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode != 0
+    assert "no dataset link arrived" in result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")
+@pytest.mark.parametrize("fetch_succeeds", [True, False])
+def test_startup_gates_job_on_dataset_fetch(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fetch_succeeds: bool
+) -> None:
+    monkeypatch.setattr(vast, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(vast, "DATASET_DIR", str(tmp_path / "dataset"))
+    monkeypatch.setattr(vast, "UPLOAD_DIR", str(tmp_path / "upload"))
+    (tmp_path / "upload").mkdir()
+    repo = tmp_path / "jepalib"
+    (repo / "scripts").mkdir(parents=True)
+    fetch = repo / "scripts" / "fetch_dataset.sh"
+    fetch.write_text(f"exit {0 if fetch_succeeds else 7}\n")
+    (repo / "job.sh").write_text('printf "%s\\n" "$DATASET_DIR" "$UPLOAD_DIR" "$1"\n')
+    startup = vast.startup_script("abc", ["job.sh", "two words"], 1, dataset(vast), True)
+    job = startup.split("<<'JOB'\n", 1)[1].split("\nJOB\n", 1)[0]
+
+    # Execute the generated job without contacting GitHub or installing dependencies.
+    result = subprocess.run(
+        ["bash", "-c", "git() { :; }; uv() { :; };\n" + job],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if fetch_succeeds:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [
+            str(tmp_path / "dataset"),
+            str(tmp_path / "upload"),
+            "two words",
+        ]
+    else:
+        assert result.returncode == 7
+        assert not result.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")
+def test_dataset_fetch_retries_then_publishes_archive(tmp_path: Path) -> None:
+    source = tmp_path / "image.txt"
+    source.write_text("cat")
+    archive = tmp_path / "images.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.add(source, "train/image.txt")
+    link = tmp_path / "link"
+    link.write_text(f'url = "{archive.as_uri()}"')
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/bin/bash\n"
+        "echo attempt >> attempts\n"
+        "[[ -d dataset ]] && exit 2\n"
+        "[[ $(wc -l < attempts) == 1 ]] && exit 1\n"
+        "cat images.tar\n"
+    )
+    curl.chmod(0o755)
+    target = tmp_path / "dataset"
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    result = subprocess.run(
+        ["bash", SCRIPT.with_name("fetch_dataset.sh"), link, digest, target],
+        cwd=tmp_path,
+        env={"PATH": f"{bin_dir}:{os.defpath}", "RETRY_WAIT": "0"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "attempts").read_text().splitlines() == ["attempt", "attempt"]
+    assert (target / "train" / "image.txt").read_text() == "cat"
+    assert not link.exists()
+    assert not list(tmp_path.glob("dataset.*"))
+
+
+def test_legacy_rental_record_loads_without_transfer_fields(
+    vast: ModuleType, tmp_path: Path
+) -> None:
+    record = tmp_path / "rental.json"
+    record.write_text('{"instance_id": 7, "ends_at": 100, "hourly": 0.4}')
+    saved = vast.Rental.load(record)
+    assert saved.instance_id == 7
+    assert saved.dataset is None
+    assert saved.upload is None
