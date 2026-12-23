@@ -12,14 +12,13 @@ from jepalib.study.gate import (
     METRICS,
     REVIEW_CRITERIA,
     STEPS,
+    SUPERSEDED,
     Step,
     Study,
     StudyError,
     permutation_p_value,
     verdict,
 )
-
-SUPERSEDED = "superseded"
 
 
 def write_match(
@@ -106,7 +105,12 @@ def add_evidence(study: Study, step: Step, source: Path) -> list[str]:
         StudyError: If the step may not start or already has evidence.
     """
     study.require_ready(step)
-    shutil.copyfile(source, study.path(step))
+    content = source.read_bytes()
+    try:
+        with study.path(step).open("xb") as file:
+            file.write(content)
+    except FileExistsError as error:
+        raise StudyError(f"{step} got evidence from someone else in the meantime") from error
     return next(status.problems for status in study.status() if status.step == step)
 
 

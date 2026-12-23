@@ -191,6 +191,27 @@ def test_next_machine_is_tried_after_a_failed_start(
     assert tried == [2, 1]
 
 
+def test_failed_starts_count_towards_the_limit(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tried: list[int] = []
+
+    def rent(client: Any, offer: Any, *args: Any) -> Any:
+        tried.append(offer.id)
+        return rental(vast, 0)
+
+    client = FakeVast()
+    monkeypatch.setattr(client, "show_user", lambda: {"credit": 5.0}, raising=False)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
+    monkeypatch.setattr(vast, "rent", rent)
+    monkeypatch.setattr(vast, "watch", Mock(side_effect=vast.StartError("no image")))
+    limits = ["--max_hours", "1", "--max_cost", "0.8"]
+    argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", *limits]
+    assert vast.main([*argv, "--exploratory", "--", "job.sh"]) == 1
+    assert tried == [2]
+
+
 SHA256 = "0123456789abcdef" * 4
 
 

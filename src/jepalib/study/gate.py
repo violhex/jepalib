@@ -40,6 +40,7 @@ WRITTEN_FIELDS = (
     "data_bias",
     "misuse",
 )
+SUPERSEDED = "superseded"
 UNHASHED = ("study/__init__.py", "study/gate.py", "study/report.py")
 RERUN_KEYS = ("arm", "part", "against", "name")
 PLANNED_FLAGS = ("--epochs", "--seed", "--path_to_data", "--working_directory", "--experiment_name")
@@ -317,7 +318,18 @@ class Study:
             digest.update(_canonical(path) if path.exists() else b"missing")
         return digest.hexdigest()[:16]
 
-    def stamp(self, step: Step) -> dict[str, str]:
+    def attempt(self, step: Step) -> int:
+        """Count how often a step was tried, so that a retired run cannot come back as evidence.
+
+        Args:
+            step: The step.
+
+        Returns:
+            One more than the number of times that its evidence was set aside.
+        """
+        return 1 + sum(1 for _ in self.root.glob(f"{SUPERSEDED}/*/{step}.json"))
+
+    def stamp(self, step: Step) -> dict[str, Any]:
         """Describe what new evidence builds on.
 
         Args:
@@ -326,7 +338,12 @@ class Study:
         Returns:
             The fields that tie the evidence to the study.
         """
-        return {"step": step, "code": self.code, "after": self.before(step)}
+        return {
+            "step": step,
+            "attempt": self.attempt(step),
+            "code": self.code,
+            "after": self.before(step),
+        }
 
     def read(self, step: Step) -> dict[str, Any]:
         """Read the evidence of a step.
@@ -449,6 +466,10 @@ class Study:
         found = []
         if evidence["step"] != step:
             found.append(f"this is evidence for {evidence['step']}")
+        if evidence["attempt"] != self.attempt(step):
+            found.append(
+                f"it comes from attempt {evidence['attempt']}, but this is {self.attempt(step)}"
+            )
         if evidence["code"] != self.code:
             found.append(f"it was made with other code ({evidence['code']}, now {self.code})")
         if evidence["after"] != self.before(step):

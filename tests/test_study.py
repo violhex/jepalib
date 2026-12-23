@@ -320,12 +320,142 @@ def test_complete_study_reports_a_verdict(root: Path) -> None:
         ({"max_rescore_gap": 0.01}, "max_rescore_gap"),
         ({"confirm_seeds": [10, 11, 12, 12]}, "appears twice"),
         ({"sweep_seeds": [0, 5]}, "count up by one"),
+        ({"metric": "loss"}, "metric must be one of"),
+        ({"min_gain": 0, "max_rescore_gap": 0}, "min_gain must be positive"),
+        ({"sweep_epochs": 0}, "at least one epoch"),
+        ({"tuning_images": {"train": 16}}, "tuning_images needs train, dev"),
     ],
 )
 def test_incomplete_plan_is_refused(root: Path, change: dict[str, Any], problem: str) -> None:
     write_plan(root, make_plan() | change)
     with pytest.raises(StudyError, match=problem):
         Study(root)
+
+
+@pytest.mark.parametrize(
+    ("arm", "change", "problem"),
+    [
+        (1, {"name": "tuned"}, "two arms with different names"),
+        (0, {"untuned_because": "no time"}, "at least one arm must be tuned"),
+        (0, {"flags": [*FLAGS, "--seed", "3"]}, "must leave --seed to the plan"),
+        (1, {"untuned_because": " "}, "needs a reason for not being tuned"),
+        (0, {"models": {"5": digest("a")}, "source": "a"}, "cannot bring earlier models"),
+        (1, {"source": ""}, "needs the source of its earlier models"),
+        (1, {"models": {"0": digest("a")}}, "needs 3 earlier models"),
+    ],
+)
+def test_incomplete_arm_is_refused(
+    root: Path, arm: int, change: dict[str, Any], problem: str
+) -> None:
+    plan = make_plan()
+    plan["arms"][arm] |= change
+    write_plan(root, plan)
+    with pytest.raises(StudyError, match=problem):
+        Study(root)
+
+
+def test_plan_needs_two_arms_and_a_file(root: Path) -> None:
+    plan = make_plan()
+    write_plan(root, plan | {"arms": plan["arms"][:1]})
+    with pytest.raises(StudyError, match="two arms"):
+        Study(root)
+    (root / "plan.json").unlink()
+    with pytest.raises(StudyError, match="does not exist"):
+        Study(root)
+
+
+@pytest.mark.parametrize(
+    ("step", "keys", "value", "problem"),
+    [
+        (Step.MATCH, "command", " ", "command is empty"),
+        (Step.MATCH, "not_checked", "speed", "must be a list"),
+        (Step.SHORT, "step", "sweep", "this is evidence for sweep"),
+        (Step.MATCH_REVIEW, "attempt", 2, "it comes from attempt 2, but this is 1"),
+        (Step.SHORT, "data fingerprint", "", "no fingerprint"),
+        (Step.SHORT, "arms tuned sweep_trials", 0, "the sweep itself was not tried"),
+        (Step.SWEEP, "data fingerprint", "1" * 16, "not those of the short test"),
+        (Step.SWEEP, "arms tuned trials 1 params training learning_rate", 1e-3, "9 different"),
+        (Step.SWEEP, "arms tuned trials 1 models", [], "a trial has 0 saved models"),
+        (Step.SWEEP, "arms tuned trials 1 models 0", "a", "no SHA-256 of its saved model"),
+        (Step.SWEEP, "arms tuned trials 1 metrics knn_top1", math.nan, "no finite score"),
+        (Step.CONFIRM, "split", "dev", "from dev instead of val"),
+        (Step.CONFIRM, "epochs", 5, "5 epochs instead of 1"),
+        (Step.CONFIRM, "arms tuned runs 0 seed", 13, "seeds are not those of the plan"),
+        (Step.CONFIRM, "arms tuned runs 0 trained knn_top1", math.nan, "no finite score"),
+    ],
+)
+def test_changed_evidence_is_refused(
+    root: Path, step: Step, keys: str, value: Any, problem: str
+) -> None:
+    advance(root, Step.RESCORE)
+    path = root / f"{step}.json"
+    evidence = json.loads(path.read_text())
+    *parents, last = [int(key) if key.isdigit() else key for key in keys.split()]
+    target = evidence
+    for key in parents:
+        target = target[key]
+    target[last] = value
+    path.write_text(json.dumps(evidence))
+    statuses = Study(root).status()
+    assert problem in "; ".join(statuses[list(Step).index(step)].problems)
+    following = statuses[list(Step).index(step) + 1]
+    assert f"{step} has not passed" in following.problems
+
+
+def test_review_criteria_need_evidence(root: Path) -> None:
+    add_match(root)
+    add_review(root, Step.MATCH_REVIEW)
+    path = root / "match_review.json"
+    form = json.loads(path.read_text())
+    first, second, *_ = form["criteria"]
+    form["criteria"][first]["evidence"] = " "
+    form["criteria"][second] = {"passed": False, "evidence": "the masks differ"}
+    path.write_text(json.dumps(form))
+    assert Study(root).status()[1].problems == [
+        f"{first} passed without evidence",
+        f"{second} did not pass: the masks differ",
+    ]
+
+
+def test_independent_code_has_to_be_compared_for_every_tuned_arm(root: Path) -> None:
+    plan = make_plan() | {"no_independent_code_because": None}
+    plan["sources"]["independent_code"] = "c"
+    write_plan(root, plan)
+    add_match(root)
+    problem = "tuned: nothing was compared with the independent code"
+    assert Study(root).status()[0].problems == [problem]
+    evidence = json.loads((root / "match.json").read_text())
+    row = {**evidence["rows"][0], "against": "independent_code"}
+    for arm, problems in (("old", [problem]), ("tuned", [])):
+        rows = [*evidence["rows"], {**row, "arm": arm}]
+        (root / "match.json").write_text(json.dumps(evidence | {"rows": rows}))
+        assert Study(root).status()[0].problems == problems
+
+
+def test_retired_run_cannot_come_back(root: Path) -> None:
+    advance(root, Step.SHORT)
+    old = (root / "short.json").read_bytes()
+    redo(Study(root), Step.SHORT, "wrong machine")
+    path = root.parent / "late.json"
+    path.write_bytes(old)
+    assert add_evidence(Study(root), Step.SHORT, path) == ["it comes from attempt 1, but this is 2"]
+
+
+def test_second_evidence_does_not_replace_the_first(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    advance(root, Step.SHORT)
+    first = (root / "short.json").read_bytes()
+    monkeypatch.setattr(Study, "require_ready", lambda self, step: None)
+    with pytest.raises(StudyError, match="someone else"):
+        add_evidence(Study(root), Step.SHORT, root / "match.json")
+    assert (root / "short.json").read_bytes() == first
+
+
+def test_time_of_the_rescoring_counts_earlier_models(root: Path) -> None:
+    advance(root, Step.MATCH_REVIEW)
+    problems = add_short(root, scoring_seconds=600.0)
+    assert any(problem.startswith("rescore would take 3.2 h") for problem in problems)
 
 
 def test_plan_cannot_bring_scores(root: Path) -> None:
@@ -521,6 +651,9 @@ def test_scoring_code_is_part_of_the_digest(
         path = copy / "study" / name
         path.write_text(path.read_text() + "\n")
         assert (digest_code() != before) == changes
+    before = digest_code()
+    (copy / "base.py").rename(copy / "bases.py")
+    assert digest_code() != before
 
 
 def test_diverged_confirmation_keeps_the_other_seeds(
@@ -563,6 +696,10 @@ def test_redo_keeps_the_old_evidence_and_its_reason(root: Path) -> None:
     assert "01-sweep: a wider range" in format_report(Study(root))
 
 
+def test_numbers_that_are_not_finite_never_match() -> None:
+    assert gate.relative_gap(math.nan, 1.0) == gate.relative_gap(1.0, math.inf) == math.inf
+
+
 def test_verdict_needs_a_gain_beyond_chance() -> None:
     assert permutation_p_value([3, 4, 5], [0, 1, 2]) == pytest.approx(0.05)
     assert verdict([0.83, 0.84, 0.85], [0.80, 0.81, 0.82], 0.01) == "better"
@@ -570,6 +707,7 @@ def test_verdict_needs_a_gain_beyond_chance() -> None:
     assert verdict([0.35] * 3, [0.34] * 3, 0.01) == "better"
     assert verdict([0.351, 0.35, 0.349], [0.341, 0.34, 0.339], 0.01) == "better"
     assert verdict([0.81, 0.84, 0.85], [0.80, 0.81, 0.82], 0.01) == "no clear difference"
+    assert verdict([0.80, 0.81, 0.82], [0.81, 0.84, 0.85], 0.01) == "no clear difference"
     assert verdict([0.803, 0.804, 0.805], [0.80, 0.801, 0.802], 0.01) == "no clear difference"
 
 
@@ -662,7 +800,8 @@ def test_rental_takes_command_and_limits_from_the_plan(
     root.mkdir(parents=True)
     write_plan(root, make_plan())
     advance(root, Step.MATCH_REVIEW)
-    for command in (["init", "-q"], ["add", "studies"]):
+    identity = ["-c", "user.name=a", "-c", "user.email=a@b.c"]
+    for command in (["init", "-q"], ["add", "studies"], [*identity, "commit", "-qm", "plan"]):
         subprocess.run(["git", *command], check=True, cwd=tmp_path)
     models = tmp_path / "my_models"
     models.mkdir()
@@ -677,7 +816,6 @@ def test_rental_takes_command_and_limits_from_the_plan(
     script.touch()
     with pytest.raises(SystemExit, match="commit and push"):
         vast.apply_study(args)
-    identity = ["-c", "user.name=a", "-c", "user.email=a@b.c"]
     for command in (["add", "scripts"], [*identity, "commit", "-qm", "x"]):
         subprocess.run(["git", *command], check=True, cwd=tmp_path)
     with pytest.raises(SystemExit, match="commit and push"):
@@ -687,3 +825,5 @@ def test_rental_takes_command_and_limits_from_the_plan(
     vast.apply_study(args)
     assert args.command == ["scripts/study_imagenette.sh", "studies/tuning", "short"]
     assert (args.max_hours, args.max_cost) == (1, 1)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=tmp_path)
+    assert args.commit == head.strip()

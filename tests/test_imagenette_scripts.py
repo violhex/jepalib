@@ -144,10 +144,11 @@ def test_imagenette_scores_before_and_after_training(tmp_path: Path, commands: P
         assert_evaluations(log, log.with_stem(f"{log.stem}_all"), model)
 
     calls = (tmp_path / "calls").read_text().splitlines()
-    assert calls[0] == "initialize lejepa_seed7 7"
+    assert calls[0].startswith("initialize ")
+    assert "--experiment_name lejepa_seed7 " in calls[0]
     assert calls[1:3] == [f"evaluate {untrained}"] * 2
     assert calls[4:] == [f"evaluate {trained}"] * 2
-    training = f" {calls[3]} "
-    assert training.startswith(" train ")
+    assert calls[3].startswith("train ")
     for flags in (f"--path_to_data {DATA}", "--epochs 2", "--seed 7"):
-        assert f" {flags} " in training
+        assert f" {flags} " in f"{calls[0]} "
+        assert f" {flags} " in f"{calls[3]} "

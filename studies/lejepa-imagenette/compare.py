@@ -164,6 +164,8 @@ def compare_training(arm: Any, authors: dict[str, Any]) -> list[dict[str, Any]]:
     recipe = get_recipe(arm.variant)
     config: Any = recipe.config_from_args(args)
     training = config_from_args(TrainingConfig, args)
+    if training.max_grad_norm is not None:
+        raise SystemExit(f"arm {arm.name} clips gradients, which this comparison does not do")
 
     torch.manual_seed(0)
     theirs = authors["ViTEncoder"](proj_dim=config.projector.output_dim)

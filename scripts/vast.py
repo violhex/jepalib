@@ -492,6 +492,7 @@ def apply_study(args: Namespace) -> None:
     spec.loader.exec_module(gate)
 
     root = args.study.resolve()
+    commit = _git("rev-parse", "HEAD")
     try:
         study = gate.Study(root)
         study.require_ready(gate.Step(args.step))
@@ -506,11 +507,13 @@ def apply_study(args: Namespace) -> None:
         checked.append(f":(exclude){args.upload.resolve().relative_to(ROOT).as_posix()}")
     if (
         _git("status", "--porcelain", "--", *checked)
-        or (args.commit and _git("rev-parse", args.commit) != _git("rev-parse", "HEAD"))
-        or not _git("branch", "--remotes", "--contains", "HEAD")
+        or (args.commit and _git("rev-parse", args.commit) != commit)
+        or not _git("branch", "--remotes", "--contains", commit)
+        or _git("rev-parse", "HEAD") != commit
     ):
         raise SystemExit("error: commit and push first, the machine runs the current commit")
 
+    args.commit = commit
     args.max_hours = study.plan.max_hours[args.step]
     args.max_cost = study.plan.max_cost[args.step]
     args.command = [study.plan.script, root.relative_to(ROOT).as_posix(), args.step]
@@ -1080,9 +1083,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         commit.strip(), args.command, limits.max_hours, dataset, args.upload is not None
     )
     tries = 0
+    spent = 0.0
     for offer in offers:
         if tries == MAX_TRIES:
             break
+        if spent + offer.cost(limits) > limits.max_cost:
+            logger.warning("offer %d does not fit what is left of the limit", offer.id)
+            continue
         try:
             rental = rent(
                 client,
@@ -1106,7 +1113,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             return watch(client, rental, args.key, run_dir)
         except StartError as error:
-            logger.warning("%s", error)
+            started = rental.ends_at - 3600 * limits.max_hours
+            spent += (time.time() - started) / 3600 * offer.hourly
+            logger.warning("%s, about $%.2f are spent", error, spent)
     logger.error("no machine started")
     return 1
 
