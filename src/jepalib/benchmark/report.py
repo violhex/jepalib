@@ -40,6 +40,10 @@ def compare(results: Sequence[SeedResult]) -> str:
     seeds of its protocol is marked as unfinished, and one from an older file, which does not name
     them, as unknown.
 
+    The seeds of one run can come from several machines. So results with the same run name and
+    variant count as one run, even from different folders, as long as their seeds differ and their
+    settings and training lengths match.
+
     Args:
         results: Results of one or more runs.
 

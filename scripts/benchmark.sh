@@ -8,6 +8,7 @@
 # Continues an earlier run if $UPLOAD_DIR holds its plan.json and seed folders. $RESULTS_DIR must not
 # hold a run of this variant then, so that two runs never mix. The files are linked, not copied, if
 # both folders are on one disk. A failed step that was saved there stays behind.
+# Only one run of a variant can use $RESULTS_DIR at a time.
 # SAVE_FAILED_STEP=1 keeps the weights and training images of a step whose loss or gradient is not
 # finite in the seed's folder. That is off by default, because datasets can forbid copies.
 # PROTOCOL=smoke tries the script on Imagenette without a GPU.
@@ -37,17 +38,25 @@ if [[ ! -f $data/dataset.json ]]; then
     exit 1
 fi
 
+mkdir -p "$results"
+exec 9>"$results/.$variant.lock"
+if ! flock --nonblock 9; then
+    echo "another benchmark of $variant is running in $results" >&2
+    exit 1
+fi
+
 if [[ -n ${UPLOAD_DIR:-} ]]; then
     if [[ -e $run ]]; then
         echo "$run already exists, so the run in $UPLOAD_DIR cannot be continued there" >&2
         exit 1
     fi
-    mkdir -p "$results"
     unfinished=$(mktemp -d "$results/.import.XXXXXX")
     trap 'rm -rf "$unfinished"' EXIT
-    cp -rl "$UPLOAD_DIR" "$unfinished/run" 2>/dev/null || {
+    mkdir "$unfinished/run"
+    cp -rl "$UPLOAD_DIR"/* "$unfinished/run" 2>/dev/null || {
         rm -rf "$unfinished/run"
-        cp -r "$UPLOAD_DIR" "$unfinished/run"
+        mkdir "$unfinished/run"
+        cp -r "$UPLOAD_DIR"/* "$unfinished/run"
     }
     find "$unfinished/run" -name "non_finite.*" -delete
     mv -T "$unfinished/run" "$run"
@@ -60,7 +69,7 @@ df -h /dev/shm .
 if command -v nvidia-smi >/dev/null; then
     nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
     nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv --loop=10 \
-        >"$results/gpu.csv" &
+        >"$results/gpu.csv" 9>&- &
     trap 'kill $!' EXIT
 fi
 

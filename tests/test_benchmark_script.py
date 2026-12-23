@@ -67,6 +67,37 @@ def test_an_earlier_run_never_mixes_with_another(folder: Path) -> None:
     assert weights.read_text() == "other"
 
 
+def test_an_earlier_run_can_lie_in_the_results_folder(
+    folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (folder / "earlier").rename(folder / "results")
+    monkeypatch.setenv("UPLOAD_DIR", "results")
+    result = run_script(folder, "ijepa", "0")
+    assert result.returncode == 0, result.stderr
+    for run in ("results", "results/ijepa"):
+        weights = folder / run / "seed_0/checkpoint_20/model.safetensors"
+        assert weights.read_text() == "earlier"
+    assert not list((folder / "results").glob("**/.import.*"))
+
+
+def test_two_runs_of_a_variant_never_share_a_folder(folder: Path) -> None:
+    (folder / "results").mkdir()
+    lock = folder / "results/.ijepa.lock"
+    with subprocess.Popen(
+        ["flock", lock, "-c", "echo locked; read"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as other:
+        assert other.stdout is not None and other.stdout.readline() == "locked\n"
+        result = run_script(folder, "ijepa", "0")
+        assert run_script(folder, "lejepa", "0").returncode == 0
+        other.communicate("\n")
+    assert result.returncode == 1 and "another benchmark of ijepa is running" in result.stderr
+    assert not (folder / "results/ijepa").exists()
+    assert run_script(folder, "ijepa", "0").returncode == 0
+
+
 def test_a_call_without_seeds_stops(folder: Path) -> None:
     result = run_script(folder, "ijepa")
     assert result.returncode != 0
