@@ -451,10 +451,11 @@ uv run jepalib study add studies/my-study rescore vast_runs/again/results/rescor
 uv run jepalib study report studies/my-study
 ```
 
-- The status is worked out from the evidence files every time, there is no flag to set by hand. Change the plan, the code or an earlier step, and everything after it is open again.
+- The status is worked out from the evidence files every time, there is no flag to set by hand. Change the plan or an earlier step, and everything after it is open again. So does a change to the package, the study's `compare.py` or the training script. Only the code that checks and reports (`study/gate.py`, `study/report.py`) can change without that, because it runs again each time anyway.
 - `vast.py` rents nothing for a step that may not start. Command, hours and cost come from the plan.
-- `redo` repeats a step. It needs a reason, keeps the old files, and the report shows both.
-- One arm only counts as better if the gain is large enough and an exact permutation test gives p = 0.05 or less. With three seeds each, that means every seed has to win. Everything else is "no clear difference".
+- `add` refuses a sweep or a confirmation if a model it names is not in the `models` folder next to the file.
+- `redo` repeats a step. It needs a reason, which the report shows, and moves the old files to `superseded/`, where I can compare them with the new ones.
+- One arm only counts as better if the gain is large enough and an exact permutation test gives p = 0.05 or less. With three seeds each, that means every seed has to win. If the other arm wins by the same rules, the verdict is "worse". Everything else is "no clear difference".
 - An arm that was not tuned is allowed, the report says so next to its score.
 - The report also lists the trials that failed, the licence and bias of the data, and how the result could be misused.
 
