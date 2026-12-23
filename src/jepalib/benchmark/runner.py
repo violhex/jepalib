@@ -3,10 +3,12 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import asdict, dataclass, replace
 from importlib.metadata import version
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,7 @@ from torch.utils.data import DataLoader
 
 import jepalib
 from jepalib.base import JEPAModel, Recipe
-from jepalib.benchmark.preflight import STEPS, run_preflight
+from jepalib.benchmark.preflight import COST_IMAGES, MIN_STEPS, run_preflight
 from jepalib.benchmark.protocol import Protocol
 from jepalib.data.prepare import RECORD_NAME, PreparedDataset, identify_images
 from jepalib.evaluation import (
@@ -172,6 +174,9 @@ def measure_cost[ConfigT](
 ) -> float:
     """Run the preflight checks on real batches and measure the cost of training.
 
+    The cost can change from batch to batch, since I-JEPA draws the size of its masks once per batch
+    and cuts them to the shortest one. So this averages over thousands of images.
+
     Args:
         recipe: Recipe of the variant.
         model_config: Configuration of the variant.
@@ -191,20 +196,19 @@ def measure_cost[ConfigT](
         recipe.build_dataset(model_config, training_config.path_to_data),
         batch_size=batch_size,
         shuffle=True,
-        num_workers=min(training_config.num_workers, STEPS),
+        num_workers=training_config.num_workers,
         prefetch_factor=1 if training_config.num_workers else None,
         drop_last=True,
         collate_fn=recipe.build_collate(model_config),
     )
-    batches = [
-        send_to_device(batch, device) for _, batch in zip(range(STEPS), loader, strict=False)
-    ]
-    if len(batches) < STEPS:
-        raise ValueError(f"the dataset holds fewer than {STEPS} batches of {batch_size} images")
+    if len(loader) < MIN_STEPS:
+        raise ValueError(f"the dataset holds fewer than {MIN_STEPS} batches of {batch_size} images")
+    steps = min(max(MIN_STEPS, math.ceil(COST_IMAGES / batch_size)), len(loader))
+    batches = (send_to_device(batch, device) for batch in islice(loader, steps))
 
     config: Any = model_config
     model = recipe.build_model(model_config).to(device)
-    return run_preflight(model, batches, batch_size, config.image_size)
+    return run_preflight(model, batches, steps, batch_size, config.image_size)
 
 
 def score_encoder[ConfigT](

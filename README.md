@@ -206,6 +206,8 @@ Your storage key stays on your computer. It only signs a link that works for six
 
 `scripts/imagenette.sh EPOCHS SEED...` trains and scores the LeJEPA from [First results](#first-results), with the current defaults.
 
+`scripts/benchmark.sh VARIANT SEED...` runs the [benchmark](#benchmark), reading the prepared images from `$DATASET_DIR/imagenet100` or from `$DATA_DIR`. It copies the scores, log and final weights of every seed as soon as that seed is done.
+
 ## Evaluating
 
 k-NN and a linear probe on frozen, mean pooled features, plus the two collapse metrics. Needs a validation folder with the same classes, `val/` by default.
@@ -258,7 +260,9 @@ uv run jepalib compare work_dir
 ```
 
 - The encoder is a ViT-S/14 at 140x140. The images can be larger, they are cropped and resized while loading.
-- The budget is 1e17 operations per seed, counted on real batches before training. That is about 80 epochs of I-JEPA and 18 of LeJEPA, because LeJEPA encodes 10 crops of every image. Equal epochs would hand it more than four times the compute.
+- The budget is 1e17 operations per seed, counted on real batches before training. That is about 85 epochs of I-JEPA and 18 of LeJEPA, because LeJEPA encodes 10 crops of every image. Equal epochs would hand it more than four times the compute.
+- `--seeds 0` runs only that seed. The others can follow later with the same command.
+- I-JEPA trains on 512 images per step, in four parts of 128. Its masks are cut to the shortest one in each part, and Meta also uses 128 images per GPU.
 - Stopping is fine. The same command continues from the last checkpoint and skips finished seeds.
 - `compare` refuses to mix results from different protocols or images.
 - Lower `--per_gpu_batch_size` if it does not fit. The learning rate is not adjusted for you.
@@ -268,7 +272,7 @@ uv run jepalib compare work_dir
 
 **Read the gain, not the accuracy.** An untrained encoder with a good probe already scores far above chance, so every table has its row too. A run only counts as learned if it beats its own untrained start with every probe and every seed.
 
-**Checks before training.** Most mistakes in a JEPA do not crash. Before spending hours, the benchmark trains a copy for two steps and stops if attention has no effect, a parameter gets no gradient, the loss is not finite, or training never reaches the encoder that gets evaluated.
+**Checks before training.** Most mistakes in a JEPA do not crash. Before spending hours, the benchmark trains a copy on about 4,000 images and stops if attention has no effect, a parameter gets no gradient, the loss is not finite, or training never reaches the encoder that gets evaluated.
 
 **Does it work?** So far only on a small scale: the `smoke` protocol, a tiny ViT on Imagenette, on a CPU. ImageNet-100 has not been run.
 
@@ -278,7 +282,7 @@ uv run jepalib compare work_dir
 | I-JEPA | 17 | 28.1% | 44.9% | 52.4% | no (k-NN, attentive) |
 | LeJEPA | 6 | 44.9% | 55.4% | 59.8% | yes |
 
-This does not say that LeJEPA is the better method. It says that I-JEPA needs more than 17 short epochs on 9,000 images.
+This does not say that LeJEPA is the better method. It says that I-JEPA needs more than 17 short epochs on 9,000 images. These runs are from before I split the I-JEPA batches into four, so a new run will not match them exactly.
 
 I also planted five bugs that do not crash (`benchmarks/planted_bugs.py`, one seed each):
 

@@ -4,7 +4,7 @@ import logging
 import multiprocessing
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 from collections.abc import Collection, Sequence
-from dataclasses import MISSING, fields
+from dataclasses import MISSING, fields, replace
 from pathlib import Path
 from types import UnionType
 from typing import Any, get_args, get_type_hints
@@ -196,6 +196,14 @@ def _add_benchmark_variant(
     variant = variants.add_parser(name, parents=[logging_options], help=recipe.summary)
     add_config_arguments(variant, TrainingConfig, skip=PROTOCOL_FIELDS)
     recipe.add_arguments(variant)
+    variant.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        choices=protocol.seeds,
+        default=protocol.seeds,
+        help="Seeds to run now, all of the protocol by default",
+    )
     variant.set_defaults(
         **recipe.training_defaults, **protocol.variant_flags, **protocol.adapted_flags(name)
     )
@@ -242,7 +250,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "train":
         train(recipe, model_config, training_config)
     elif args.command == "benchmark":
-        results = run_benchmark(recipe, model_config, training_config, PROTOCOLS[args.protocol])
+        protocol = replace(PROTOCOLS[args.protocol], seeds=tuple(args.seeds))
+        results = run_benchmark(recipe, model_config, training_config, protocol)
         print(compare(results))
     else:
         sweep(

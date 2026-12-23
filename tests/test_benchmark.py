@@ -63,7 +63,7 @@ def test_preflight_passes_and_measures_cost(tiny_config: IJEPAConfig) -> None:
     torch.manual_seed(0)
     model = IJEPA(tiny_config)
     before = {name: value.clone() for name, value in model.state_dict().items()}
-    flops = run_preflight(model, make_batches(tiny_config), batch_size=4, image_size=32)
+    flops = run_preflight(model, make_batches(tiny_config), steps=2, batch_size=4, image_size=32)
     assert flops > 0
     for name, value in model.state_dict().items():
         torch.testing.assert_close(value, before[name], rtol=0, atol=0)
@@ -85,7 +85,7 @@ def test_preflight_catches_planted_bugs(
     model = IJEPA(tiny_config)
     plant(model)
     with pytest.raises(PreflightError, match=message):
-        run_preflight(model, make_batches(tiny_config), batch_size=4, image_size=32)
+        run_preflight(model, make_batches(tiny_config), steps=2, batch_size=4, image_size=32)
 
 
 def make_tokens(count: int, seed: int) -> tuple[Tensor, Tensor]:
@@ -356,3 +356,22 @@ def test_compare_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     (folder / "result.json").write_text(json.dumps(asdict(make_result(0, 0.3))))
     main(["compare", str(tmp_path)])
     assert "a (trained)" in capsys.readouterr().out
+
+
+def test_seeds_can_run_one_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    received: list[Protocol] = []
+
+    def record(recipe: Any, model: Any, training: Any, protocol: Protocol) -> list[SeedResult]:
+        received.append(protocol)
+        return [make_result(0, 0.3)]
+
+    monkeypatch.setattr("jepalib.cli.run_benchmark", record)
+    command = ["benchmark", "imagenet100", "ijepa", "--experiment_name", "run"]
+    command += ["--path_to_data", str(tmp_path), "--working_directory", str(tmp_path)]
+    main([*command, "--seeds", "1"])
+    main(command)
+    assert [protocol.seeds for protocol in received] == [(1,), (0, 1, 2)]
+    assert received[0].digest == received[1].digest == PROTOCOLS["imagenet100"].digest
+
+    with pytest.raises(SystemExit):
+        main([*command, "--seeds", "7"])
