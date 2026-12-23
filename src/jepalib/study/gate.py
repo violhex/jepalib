@@ -291,7 +291,7 @@ class Study:
             StudyError: If the plan is missing or incomplete.
         """
         self.root = root
-        self.plan = read_plan(root / "plan.json")
+        self.plan, self._plan_contents = _read_plan(root / "plan.json")
         self.code = code if code is not None else digest_code(root, self.plan.script)
 
     def path(self, step: Step) -> Path:
@@ -314,7 +314,11 @@ class Study:
         Returns:
             The digest that the evidence of the step must carry.
         """
-        digest = hashlib.sha256(_canonical(self.root / "plan.json"))
+        return self._before(step, _canonical(self.root / "plan.json"))
+
+    def _before(self, step: Step, plan_contents: bytes) -> str:
+        """Hash the given canonical plan and the evidence of all earlier steps."""
+        digest = hashlib.sha256(plan_contents)
         for earlier in STEPS[: STEPS.index(step)]:
             path = self.path(earlier)
             digest.update(_canonical(path) if path.exists() else b"missing")
@@ -339,12 +343,21 @@ class Study:
 
         Returns:
             The fields that tie the evidence to the study.
+
+        Raises:
+            StudyError: If the plan no longer matches the one loaded for this study.
         """
+        try:
+            current = _canonical(self.root / "plan.json")
+        except (FileNotFoundError, ValueError) as error:
+            raise StudyError("the plan is missing or unreadable since it was loaded") from error
+        if current != self._plan_contents:
+            raise StudyError("the plan changed since it was loaded")
         return {
             "step": step,
             "attempt": self.attempt(step),
             "code": self.code,
-            "after": self.before(step),
+            "after": self._before(step, self._plan_contents),
         }
 
     def read(self, step: Step) -> dict[str, Any]:
@@ -524,8 +537,15 @@ def read_plan(path: Path) -> Plan:
     Raises:
         StudyError: If the plan is missing, has unknown fields, or is incomplete.
     """
+    plan, _ = _read_plan(path)
+    return plan
+
+
+def _read_plan(path: Path) -> tuple[Plan, bytes]:
+    """Read a validated plan and its canonical JSON from the same file contents."""
     try:
         record: dict[str, Any] = json.loads(path.read_bytes())
+        contents = _canonical_json(record)
         record["arms"] = tuple(
             Arm(**{**arm, "flags": tuple(arm.get("flags", ()))}) for arm in record["arms"]
         )
@@ -539,7 +559,7 @@ def read_plan(path: Path) -> Plan:
         raise StudyError(f"{path} is not a valid plan: {error}") from error
     if problems:
         raise StudyError(f"{path} is incomplete: " + "; ".join(problems))
-    return plan
+    return plan, contents
 
 
 def digest_code(study_root: Path | None = None, script: str | None = None) -> str:
@@ -1000,7 +1020,12 @@ def _canonical(path: Path) -> bytes:
     Returns:
         The content as compact JSON with sorted keys.
     """
-    return json.dumps(json.loads(path.read_bytes()), sort_keys=True).encode()
+    return _canonical_json(json.loads(path.read_bytes()))
+
+
+def _canonical_json(record: Any) -> bytes:
+    """Serialize a decoded JSON value in a consistent form for hashing."""
+    return json.dumps(record, sort_keys=True).encode()
 
 
 _CHECKS: Mapping[Step, Callable[[Study, Mapping[str, Any]], list[str]]] = {

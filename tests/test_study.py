@@ -648,6 +648,19 @@ def test_later_changes_undo_the_steps(root: Path) -> None:
     assert all(not status.passed for status in Study(root, code="0" * 16).status())
 
 
+def test_match_cannot_stamp_results_with_a_changed_plan(root: Path) -> None:
+    study = Study(root)
+    plan = make_plan()
+    (root / "plan.json").write_text(json.dumps(plan, sort_keys=True))
+    assert study.stamp(Step.MATCH) == Study(root).stamp(Step.MATCH)
+
+    plan["arms"][0]["flags"] = ["--learning_rate", "0.002"]
+    write_plan(root, plan)
+    with pytest.raises(StudyError, match="the plan changed since it was loaded"):
+        write_match(study, [], command="compare", reference="ref", differences=[], not_checked=[])
+    assert not study.path(Step.MATCH).exists()
+
+
 def test_damaged_folders_are_described_instead_of_crashing(root: Path) -> None:
     advance(root, Step.FINAL_REVIEW)
     plan = root / "plan.json"
