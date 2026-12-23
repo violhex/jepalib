@@ -157,6 +157,24 @@ class Rental:
     hourly: float
 
 
+def ssh_addresses(row: dict[str, Any]) -> list[tuple[str, int]]:
+    """List the addresses where a machine may accept SSH connections.
+
+    Args:
+        row: State of the machine.
+
+    Returns:
+        Hosts and ports: the machine itself if it has an open port, then the relay of Vast.ai.
+    """
+    addresses = []
+    open_ports = (row.get("ports") or {}).get("22/tcp")
+    if row.get("public_ipaddr") and open_ports:
+        addresses.append((row["public_ipaddr"].strip(), int(open_ports[0]["HostPort"])))
+    if row.get("ssh_host") and row.get("ssh_port"):
+        addresses.append((row["ssh_host"], int(row["ssh_port"])))
+    return addresses
+
+
 class Machine:
     """SSH access to a rented machine."""
 
@@ -451,8 +469,8 @@ def connect(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: 
         if status in FAILED_STATES:
             raise StartError(f"the machine is {status}: {row.get('status_msg')}")
         problem = row.get("status_msg")
-        if status == "running":
-            machine = Machine(row["ssh_host"], int(row["ssh_port"]), key, run_dir)
+        for host, port in ssh_addresses(row) if status == "running" else ():
+            machine = Machine(host, port, key, run_dir)
             try:
                 machine.run(f"test -f {WORKSPACE}/started")
             except subprocess.CalledProcessError as error:

@@ -63,6 +63,13 @@ def test_offers_are_ranked_by_total_cost(vast: ModuleType) -> None:
     assert [offer.id for offer in offers] == [2, 1]
 
 
+def test_direct_address_comes_before_the_relay(vast: ModuleType) -> None:
+    relay = {"ssh_host": "relay", "ssh_port": 10}
+    direct = {"public_ipaddr": "1.2.3.4", "ports": {"22/tcp": [{"HostPort": "40"}]}}
+    assert vast.ssh_addresses(relay | direct) == [("1.2.3.4", 40), ("relay", 10)]
+    assert vast.ssh_addresses(relay | {"ports": None}) == [("relay", 10)]
+
+
 def test_failed_start_destroys_the_machine(vast: ModuleType, tmp_path: Path) -> None:
     client = FakeVast(status="exited", failed_destroys=2)
     with pytest.raises(RuntimeError, match="exited"):

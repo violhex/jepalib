@@ -1,6 +1,7 @@
 """Command line of the package: train, evaluate, sweep, benchmark, and convert variants."""
 
 import logging
+import multiprocessing
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 from collections.abc import Collection, Sequence
 from dataclasses import MISSING, fields
@@ -200,6 +201,9 @@ def _add_benchmark_variant(
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the command line.
 
+    Data loading processes start from a server that has already imported the package. Otherwise
+    each of them spends seconds on imports, one after another, at the start of every epoch.
+
     Args:
         argv: Arguments, or None to read them from the process.
     """
@@ -213,6 +217,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
     configure_logging(args.log_level)
+    if "forkserver" in multiprocessing.get_all_start_methods():
+        multiprocessing.set_forkserver_preload(["jepalib"])
 
     if args.command == "evaluate":
         _evaluate(args)
