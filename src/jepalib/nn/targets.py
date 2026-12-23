@@ -44,7 +44,7 @@ class EMATarget:
 
         Args:
             step: Current optimizer step.
-            total_steps: Number of optimizer steps in the whole run.
+            total_steps: Number of optimizer steps that the schedules are stretched over.
 
         Returns:
             The momentum at the current step.

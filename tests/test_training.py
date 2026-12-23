@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -6,7 +7,7 @@ from accelerate.state import AcceleratorState, GradientState
 
 import jepalib
 from jepalib.evaluation import KNNConfig, evaluate_knn, score_knn
-from jepalib.training import EpochResult, TrainingConfig, load_model
+from jepalib.training import EpochResult, Trainer, TrainingConfig, learning_rate_at, load_model
 from jepalib.tuning.sweep import run_trial
 from jepalib.variants.ijepa import IJEPAConfig
 
@@ -40,6 +41,22 @@ def test_train_then_load(tiny_config: IJEPAConfig, training_config: TrainingConf
     torch.testing.assert_close(loaded.encode(images), trained.cpu().encode(images))
 
 
+def test_schedule_scale_stretches_the_schedules(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig
+) -> None:
+    config = replace(training_config, schedule_scale=1.25)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
+    assert (trainer.total_steps, trainer.schedule_steps) == (4, 5)
+    trainer.fit()
+
+    group = trainer.optimizer.param_groups[0]
+    expected = learning_rate_at(
+        3, warmup_steps=0, total_steps=5, start_lr=1e-4, peak_lr=1e-3, final_lr=1e-6
+    )
+    assert group["lr"] == pytest.approx(expected)
+    assert group["weight_decay"] == pytest.approx(0.04 + 0.36 * 3 / 5)
+
+
 def test_train_rejects_datasets_below_one_batch(
     tiny_config: IJEPAConfig, image_folder: Path, tmp_path: Path
 ) -> None:
@@ -61,10 +78,8 @@ def test_knn_separates_obvious_clusters() -> None:
 def test_evaluation_requires_matching_classes(tiny_config: IJEPAConfig, image_folder: Path) -> None:
     (image_folder / "val" / "class_1").rename(image_folder / "val" / "other")
     recipe = jepalib.get_recipe("ijepa")
-    with pytest.raises(ValueError, match="same class folders"):
-        evaluate_knn(
-            recipe.build_model(tiny_config), recipe.build_eval_transform(tiny_config), image_folder
-        )
+    with pytest.raises(ValueError, match="same classes"):
+        evaluate_knn(recipe.build_model(tiny_config), recipe, tiny_config, image_folder)
 
 
 def test_sweep_trial_averages_seeds(

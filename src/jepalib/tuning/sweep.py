@@ -72,7 +72,6 @@ def run_trial[ConfigT](
     """
     model_config = replace_fields(model_config, params.get("model", {}))
     training_config = replace_fields(training_config, params.get("training", {}))
-    transform = recipe.build_eval_transform(model_config)
 
     scores: list[float] = []
     losses: list[float] = []
@@ -91,7 +90,8 @@ def run_trial[ConfigT](
         )
         result = evaluate_knn(
             model,
-            transform,
+            recipe,
+            model_config,
             training_config.path_to_data,
             knn_config,
             num_workers=training_config.num_workers,

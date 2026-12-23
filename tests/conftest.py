@@ -7,6 +7,7 @@ from PIL import Image
 from jepalib.nn import SIGReg, TransformerConfig
 from jepalib.variants.ijepa import IJEPAConfig
 from jepalib.variants.lejepa import LeJEPAConfig, ProjectorConfig, ViewConfig
+from jepalib.variants.vjepa import VJEPAConfig
 
 
 @pytest.fixture
@@ -28,6 +29,18 @@ def tiny_lejepa_config() -> LeJEPAConfig:
         projector=ProjectorConfig(hidden_dim=32, output_dim=8),
         views=ViewConfig(num_small=3, small_size=16),
         sigreg=SIGReg(num_directions=32),
+    )
+
+
+@pytest.fixture
+def tiny_vjepa_config() -> VJEPAConfig:
+    return VJEPAConfig(
+        image_size=32,
+        patch_size=4,
+        num_frames=4,
+        frame_stride=2,
+        encoder=TransformerConfig(embed_dim=16, depth=1, num_heads=2),
+        predictor=TransformerConfig(embed_dim=8, depth=1, num_heads=2),
     )
 
 

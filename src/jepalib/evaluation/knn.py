@@ -4,6 +4,7 @@ Follows the k-NN evaluation of PyTorch-Adventures and DINO (https://arxiv.org/ab
 """
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -11,9 +12,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.data import DataLoader, Subset
-from torchvision.datasets import ImageFolder
 
-from jepalib.base import ImageTransform, JEPAModel
+from jepalib.base import JEPAModel, Recipe
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -24,17 +24,17 @@ class KNNConfig:
     temperature: float = field(
         default=0.07, metadata={"help": "Softmax temperature of the vote weights"}
     )
-    val_split: str = field(default="val", metadata={"help": "Folder with the validation images"})
+    val_split: str = field(default="val", metadata={"help": "Folder with the validation samples"})
     train_images_per_class: int = field(
-        default=100, metadata={"help": "Labelled training images per class"}
+        default=100, metadata={"help": "Labelled training samples per class"}
     )
-    val_images_per_class: int = field(default=50, metadata={"help": "Validation images per class"})
-    eval_batch_size: int = field(default=256, metadata={"help": "Images per evaluation batch"})
+    val_images_per_class: int = field(default=50, metadata={"help": "Validation samples per class"})
+    eval_batch_size: int = field(default=256, metadata={"help": "Samples per evaluation batch"})
 
     def __post_init__(self) -> None:
         """Validate the counts."""
         if min(self.k, self.train_images_per_class, self.val_images_per_class) < 1:
-            raise ValueError("k and the images per class must be positive")
+            raise ValueError("k and the samples per class must be positive")
         if self.temperature <= 0:
             raise ValueError(f"temperature must be positive, got {self.temperature}")
 
@@ -44,8 +44,8 @@ class KNNResult:
     """Accuracy of a k-NN evaluation.
 
     Attributes:
-        top1: Fraction of images whose best class is correct.
-        top5: Fraction of images with the correct class among the best five.
+        top1: Fraction of samples whose best class is correct.
+        top5: Fraction of samples with the correct class among the best five.
     """
 
     top1: float
@@ -54,14 +54,14 @@ class KNNResult:
 
 @torch.no_grad()
 def extract_features(model: JEPAModel, loader: DataLoader[tuple[Tensor, Tensor]]) -> Tensor:
-    """Encode images and average their tokens.
+    """Encode images or clips and average their tokens.
 
     Args:
         model: Model to evaluate.
-        loader: Loader of image and label batches.
+        loader: Loader of input and label batches.
 
     Returns:
-        One feature vector per image with shape (N, D), on the CPU.
+        One feature vector per sample with shape (N, D), on the CPU.
     """
     device = next(model.parameters()).device
     was_training = model.training
@@ -113,33 +113,35 @@ def score_knn(
     )
 
 
-def evaluate_knn(
+def evaluate_knn[ConfigT](
     model: JEPAModel,
-    transform: ImageTransform,
+    recipe: Recipe[ConfigT],
+    model_config: ConfigT,
     path_to_data: Path,
     config: KNNConfig | None = None,
     num_workers: int = 0,
 ) -> KNNResult:
-    """Measure how well frozen features separate the classes of an image folder.
+    """Measure how well frozen features separate the classes of a dataset.
 
     Args:
         model: Model to evaluate.
-        transform: Deterministic image transform.
-        path_to_data: Folder with train and validation folders that hold one subfolder per class.
+        recipe: Recipe of the variant, which builds the labelled datasets.
+        model_config: Configuration of the variant.
+        path_to_data: Data root with a training and a validation split.
         config: Data and voting, or None for the defaults.
         num_workers: Number of data loading processes.
 
     Returns:
-        The accuracy on the validation images.
+        The accuracy on the validation samples.
 
     Raises:
-        ValueError: If the two folders do not hold the same classes.
+        ValueError: If the two splits do not hold the same classes.
     """
     config = config if config is not None else KNNConfig()
-    train_set = ImageFolder(path_to_data / "train", transform=transform)
-    val_set = ImageFolder(path_to_data / config.val_split, transform=transform)
+    train_set = recipe.build_eval_dataset(model_config, path_to_data, "train")
+    val_set = recipe.build_eval_dataset(model_config, path_to_data, config.val_split)
     if train_set.classes != val_set.classes:
-        raise ValueError(f"train and {config.val_split} must hold the same class folders")
+        raise ValueError(f"train and {config.val_split} must hold the same classes")
 
     features: list[Tensor] = []
     labels: list[Tensor] = []
@@ -149,7 +151,7 @@ def evaluate_knn(
     ):
         indices = _first_per_class(dataset.targets, limit)
         loader: DataLoader[tuple[Tensor, Tensor]] = DataLoader(
-            Subset(dataset, indices),
+            Subset(dataset.samples, indices),
             batch_size=config.eval_batch_size,
             num_workers=num_workers,
         )
@@ -166,15 +168,15 @@ def evaluate_knn(
     )
 
 
-def _first_per_class(targets: list[int], limit: int) -> list[int]:
-    """Select the first images of every class.
+def _first_per_class(targets: Sequence[int], limit: int) -> list[int]:
+    """Select the first samples of every class.
 
     Args:
-        targets: Class of each image.
-        limit: Largest number of images per class.
+        targets: Class of each sample.
+        limit: Largest number of samples per class.
 
     Returns:
-        Indices of the selected images.
+        Indices of the selected samples.
     """
     seen: Counter[int] = Counter()
     indices = []

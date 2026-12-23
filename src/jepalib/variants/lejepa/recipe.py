@@ -8,8 +8,8 @@ from typing import Any, override
 from torch.utils.data import Dataset
 from torchvision.datasets import ImageFolder
 
-from jepalib.base import ImageTransform, Recipe, SearchRange, SearchSpace
-from jepalib.data import eval_transform
+from jepalib.base import LabelledDataset, Recipe, SearchRange, SearchSpace
+from jepalib.data import image_eval_dataset
 from jepalib.nn import SIGReg, TransformerConfig
 from jepalib.variants.lejepa.config import LeJEPAConfig, ProjectorConfig, ViewConfig
 from jepalib.variants.lejepa.model import LeJEPA
@@ -67,16 +67,18 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
         return collate_views
 
     @override
-    def build_eval_transform(self, config: LeJEPAConfig) -> ImageTransform:
-        """Build the center crop used for evaluation.
+    def build_eval_dataset(self, config: LeJEPAConfig, root: Path, split: str) -> LabelledDataset:
+        """Build the center-cropped images used for evaluation.
 
         Args:
             config: Configuration of LeJEPA.
+            root: Folder that holds the split.
+            split: Folder that holds one subfolder of images per class.
 
         Returns:
-            The transform.
+            The labelled images.
         """
-        return eval_transform(config.image_size)
+        return image_eval_dataset(root / split, config.image_size)
 
     @override
     def add_arguments(self, parser: ArgumentParser) -> None:
