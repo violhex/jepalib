@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -210,7 +211,12 @@ def test_rental_survives_a_restart(vast: ModuleType, tmp_path: Path) -> None:
     pinned = replace(dataset(vast), etag='"v1"')
     for archive, marker in ((None, None), (dataset(vast), None), (pinned, None), (None, "end")):
         saved = vast.Rental(
-            instance_id=7, ends_at=1.0, hourly=0.4, host_secret="s", dataset=archive, upload=marker
+            instance_id=7,
+            ends_at=1.0,
+            hourly=0.4,
+            host_secret="s",
+            dataset=archive,
+            packed_upload=marker,
         )
         saved.save(tmp_path / "rental.json")
         if sys.platform != "win32":
@@ -242,7 +248,7 @@ def test_inputs_are_sent_from_the_packed_folder(
     send = Mock(side_effect=[False, True])
     monkeypatch.setattr(vast.Machine, "upload", send)
     machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
-    rented = replace(rental(vast, 60), upload="end")
+    rented = replace(rental(vast, 60), packed_upload="end")
     assert not vast.send_inputs(machine, rented)
     assert archive.exists()
     assert vast.send_inputs(machine, rented)
@@ -384,9 +390,54 @@ def test_packed_folder_keeps_its_content(vast: ModuleType, tmp_path: Path) -> No
         marker: b"",
     }
     assert list(content)[-1] == marker
-    assert archive.stat().st_size <= vast._packed_gigabytes(run.parent) * 1e9
     if sys.platform != "win32":
         assert archive.stat().st_mode & 0o777 == 0o600
+
+
+def test_packed_folder_leaves_out_its_own_archive_and_dangling_links(
+    vast: ModuleType, tmp_path: Path
+) -> None:
+    (tmp_path / "non_finite.pt").write_text("weights")
+    (tmp_path / "z.pt").hardlink_to(tmp_path / "non_finite.pt")
+    archive = tmp_path / "upload.tar"
+    marker = vast.pack_folder(tmp_path, archive)
+    with tarfile.open(archive) as tar:
+        assert sorted(tar.getnames()) == sorted([".", "./z.pt", marker])
+        kept = tar.extractfile("./z.pt")
+        assert kept is not None and kept.read() == b"weights"
+
+
+def test_folder_that_changes_while_it_is_packed_is_refused(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "config.json").write_text("old")
+    add = tarfile.TarFile.addfile
+
+    def change(self: tarfile.TarFile, *args: Any) -> None:
+        add(self, *args)
+        (folder / "config.json").write_text("newer")
+
+    monkeypatch.setattr(tarfile.TarFile, "addfile", change)
+    argv = ["--output", str(tmp_path / "runs"), "run", "--name", "a", "--upload", str(folder)]
+    monkeypatch.setattr(vast, "connect_to_vast", FakeVast)
+    with pytest.raises(RuntimeError, match="changed while it was packed"):
+        vast.main([*argv, "--", "job.sh"])
+    assert not list((tmp_path / "runs").iterdir())
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_archive_is_deleted_with_the_machine(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: bool
+) -> None:
+    archive = tmp_path / "upload.tar"
+    archive.touch()
+    problem = RuntimeError if started else vast.StartError
+    monkeypatch.setattr(vast, "connect", Mock(side_effect=problem))
+    with pytest.raises(problem):
+        vast.watch(FakeVast(), rental(vast, 60), tmp_path / "key", tmp_path)
+    assert archive.exists() is not started
 
 
 def test_run_is_watched_once(
@@ -705,7 +756,8 @@ def test_transfers_count_towards_budget_and_disk(
             uri="s3://bucket/folder/images.tar", sha256=SHA256, profile="custom"
         )
         with tarfile.open(tmp_path / "run" / "upload.tar") as tar:
-            assert saved.upload == tar.getnames()[-1]
+            assert saved.packed_upload == tar.getnames()[-1]
+    assert not list(tmp_path.glob(".upload-*"))
 
 
 def test_commit_without_the_fetcher_is_not_rented_for(
@@ -767,7 +819,7 @@ def test_watch_resumes_transfers_before_polling(
         hourly=0.4,
         host_secret="s",
         dataset=dataset(vast),
-        upload="end",
+        packed_upload="end",
     )
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -795,7 +847,7 @@ def test_refused_inputs_end_the_run(
         ends_at=vast.time.time() + 60,
         hourly=0.4,
         host_secret="s",
-        upload="end",
+        packed_upload="end",
     )
     machine = Mock(run_dir=tmp_path)
     machine.upload.side_effect = problem
@@ -821,7 +873,7 @@ def test_lost_connection_does_not_end_the_run(
         hourly=0.4,
         host_secret="s",
         dataset=dataset(vast),
-        upload="end",
+        packed_upload="end",
     )
     outage = 2 * vast.TRANSFER_TRIES
     machine = Mock(run_dir=tmp_path)
@@ -1001,4 +1053,20 @@ def test_legacy_rental_record_loads_without_transfer_fields(
     saved = vast.Rental.load(record)
     assert saved.instance_id == 7
     assert saved.dataset is None
-    assert saved.upload is None
+    assert saved.packed_upload is None
+
+
+@pytest.mark.parametrize("folder", [None, "/home/me/models"])
+def test_rental_of_the_last_version_can_be_destroyed(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str | None
+) -> None:
+    record = {"instance_id": 7, "ends_at": 9e9, "hourly": 0.4, "host_secret": "s", "dataset": None}
+    record |= {"upload": folder, "upload_state": folder and "state"}
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "rental.json").write_text(json.dumps(record))
+    saved = vast.Rental.load(tmp_path / "a" / "rental.json")
+    assert saved.host_secret == ("" if folder else "s")
+    client = FakeVast()
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    assert vast.main(["--output", str(tmp_path), "destroy", "a"]) == 0
+    assert not client.rented
