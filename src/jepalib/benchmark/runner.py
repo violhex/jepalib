@@ -139,8 +139,7 @@ def run_benchmark[ConfigT](
     """Train and score one variant with the seeds of a protocol.
 
     Finished seeds are read back instead of repeated, and an interrupted seed continues from its
-    last checkpoint. An older result that lacks its settings gets those of the plan, which were
-    checked against the current ones. A result from a renamed run gets the new name.
+    last checkpoint.
 
     Args:
         recipe: Recipe of the variant.
@@ -166,6 +165,7 @@ def run_benchmark[ConfigT](
     protocol.check_model(model_config)
     dataset = load_dataset_record(training_config.path_to_data, protocol)
     plan = _make_plan(recipe, model_config, training_config, protocol, dataset)
+    _update_results(training_config.run_dir, plan, protocol)
 
     results = []
     for seed in seeds:
@@ -183,15 +183,7 @@ def run_benchmark[ConfigT](
             for needed in (weights, seed_config.run_dir / CONFIG_NAME):
                 if not needed.exists():
                     logger.warning("its result is kept, but to load its model %s is needed", needed)
-            recorded = read_result(path)
-            result = replace(recorded, run_name=training_config.run_dir.name)
-            if result.settings_digest is None:
-                result = replace(
-                    result, settings_digest=plan.settings_digest, planned_seeds=protocol.seeds
-                )
-            if result != recorded:
-                _write_record(path, result)
-            results.append(result)
+            results.append(read_result(path))
             continue
         result = _run_seed(recipe, model_config, seed_config, protocol, plan, seed)
         _write_record(path, result)
@@ -428,6 +420,28 @@ def _make_plan[ConfigT](
         epochs,
     )
     return plan
+
+
+def _update_results(run_dir: Path, plan: Plan, protocol: Protocol) -> None:
+    """Make the finished seeds of a run agree on its name and settings.
+
+    A run can move to a folder with another name, and older results lack their settings. The plan
+    was checked against the current settings, so it holds for every seed in the folder.
+
+    Args:
+        run_dir: Folder of the run.
+        plan: Plan of the run.
+        protocol: Conditions of the benchmark.
+    """
+    for path in run_dir.glob(f"seed_*/{RESULT_NAME}"):
+        recorded = read_result(path)
+        result = replace(recorded, run_name=run_dir.name)
+        if result.settings_digest is None:
+            result = replace(
+                result, settings_digest=plan.settings_digest, planned_seeds=protocol.seeds
+            )
+        if result != recorded:
+            _write_record(path, result)
 
 
 def _write_record(path: Path, record: Plan | SeedResult) -> None:

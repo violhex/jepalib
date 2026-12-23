@@ -288,7 +288,7 @@ def test_benchmark_spends_the_budget_and_continues(
     del record["settings_digest"], record["planned_seeds"]
     record["run_name"] = "earlier"
     path.write_text(json.dumps(record))
-    assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
+    assert run_benchmark(recipe, tiny_config, benchmark_config, TINY, [0]) == results[:1]
     assert find_results([benchmark_config.working_directory]) == results
     path.unlink()
     partial = path.parent / "checkpoint_999"

@@ -42,12 +42,15 @@ if [[ -n ${UPLOAD_DIR:-} ]]; then
         echo "$run already exists, so the run in $UPLOAD_DIR cannot be continued there" >&2
         exit 1
     fi
+    unfinished=${results%/}_upload.part
+    rm -rf "$unfinished"
     mkdir -p "$results"
-    cp -rl "$UPLOAD_DIR" "$run" 2>/dev/null || {
-        rm -rf "$run"
-        cp -r "$UPLOAD_DIR" "$run"
+    cp -rl "$UPLOAD_DIR" "$unfinished" 2>/dev/null || {
+        rm -rf "$unfinished"
+        cp -r "$UPLOAD_DIR" "$unfinished"
     }
-    find "$run" -name "non_finite.*" -delete
+    find "$unfinished" -name "non_finite.*" -delete
+    mv "$unfinished" "$run"
 fi
 mkdir -p "$run"
 
