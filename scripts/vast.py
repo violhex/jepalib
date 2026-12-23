@@ -34,6 +34,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from importlib import import_module
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from threading import Timer
 from typing import Any, Protocol, Self
 from uuid import uuid4
@@ -49,6 +50,7 @@ LINK_SECONDS = 6 * 3600
 LINK_FILE = f"{WORKSPACE}/dataset_link"
 DATASET_DIR = f"{WORKSPACE}/dataset"
 UPLOAD_DIR = f"{WORKSPACE}/upload"
+WAITING_SUFFIX = ".waiting"
 MAX_TRIES = 3
 TRANSFER_TRIES = 5
 SSH_FAILED = 255
@@ -299,6 +301,7 @@ class Machine:
         self.host = host
         self.port = port
         self.run_dir = run_dir
+        self.linked = False
         self.options = [
             "-i",
             str(key.resolve()),
@@ -363,41 +366,53 @@ class Machine:
         )
 
     def send_link(self, dataset: Dataset) -> None:
-        """Give the job a link to its dataset, unless it has unpacked it already.
+        """Give the job a link to its dataset once, unless it has unpacked it already.
 
         Args:
             dataset: Archive to link to.
         """
-        if self.run(f"test -d {DATASET_DIR} && echo ready || true").strip():
+        if self.linked or self.run(f"test -d {DATASET_DIR} && echo ready || true").strip():
             return
         self.run(
             f"umask 077 && cat > {LINK_FILE}.part && mv {LINK_FILE}.part {LINK_FILE}",
             text=f'url = "{dataset.link()}"',
         )
+        self.linked = True
         logger.info("sent the link to %s", dataset.uri)
 
-    def upload(self, folder: Path, seconds: float) -> None:
-        """Send a folder to the machine, unless it is there already.
+    def upload(self, folder: Path, seconds: float) -> bool:
+        """Send a folder to the machine once the job waits for it, unless it is there already.
 
-        The archive ends with an empty file of a random name. The folder only gets its final name
-        when that file has arrived, so an interrupted transfer never looks complete.
+        A job that failed earlier never waits, so its machine never gets the folder. The archive
+        ends with an empty file of a random name, and the folder only gets its final name when that
+        file has arrived, so an interrupted transfer never looks complete. Every try unpacks into a
+        folder of its own, so a stalled earlier try cannot publish a later one.
 
         Args:
             folder: Folder whose content the job finds in UPLOAD_DIR.
             seconds: Time after which the transfer is given up.
+
+        Returns:
+            Whether the folder is on the machine. If not, the job does not wait for it yet.
 
         Raises:
             CalledProcessError: If the folder does not arrive completely.
             TimeoutExpired: If the transfer takes too long.
             OSError: If a file cannot be read, or if the folder changes in the meantime.
         """
-        if self.run(f"test -d {UPLOAD_DIR} && echo ready || true").strip():
-            return
-        part = f"{UPLOAD_DIR}.part"
-        last = f".complete-{uuid4().hex}"
+        state = self.run(
+            f"if [ -d {UPLOAD_DIR} ]; then echo ready; "
+            f"elif [ -f {UPLOAD_DIR}{WAITING_SUFFIX} ] && [ ! -f {WORKSPACE}/exit_code ]; "
+            "then echo waiting; fi"
+        ).strip()
+        if state != "waiting":
+            return state == "ready"
+        token = uuid4().hex
+        part = f"{UPLOAD_DIR}.{token}.part"
+        last = f".complete-{token}"
         command = (
-            f"rm -rf {part} && mkdir {part} && tar -x -C {part} && "
-            f"rm {part}/{last} && mv {part} {UPLOAD_DIR}"
+            f"rm -rf {UPLOAD_DIR}.*.part && mkdir {part} && tar -x -C {part} && "
+            f"rm {part}/{last} && mv -T {part} {UPLOAD_DIR}"
         )
         before = _file_states(folder)
         process = subprocess.Popen(
@@ -425,6 +440,7 @@ class Machine:
         if code:
             raise subprocess.CalledProcessError(code, "ssh")
         logger.info("sent %s", folder)
+        return True
 
     def exit_code(self) -> int | None:
         """Read how the job ended.
@@ -683,7 +699,8 @@ def send_inputs(machine: Machine, rental: Rental) -> bool:
         rental: Rental that names the dataset and the folder to send.
 
     Returns:
-        Whether everything arrived. If not, the connection was lost and a later try may work.
+        Whether everything arrived. If not, the job does not wait for the folder yet or the
+        connection was lost, and a later try may work.
 
     Raises:
         CalledProcessError: If the machine itself refuses the inputs.
@@ -693,7 +710,7 @@ def send_inputs(machine: Machine, rental: Rental) -> bool:
         if rental.dataset:
             machine.send_link(rental.dataset)
         if rental.upload:
-            machine.upload(Path(rental.upload), rental.ends_at - time.time())
+            return machine.upload(Path(rental.upload), rental.ends_at - time.time())
     except subprocess.TimeoutExpired as error:
         logger.warning("could not send the inputs, trying again: %s", error)
         return False
@@ -812,6 +829,7 @@ def startup_script(
         fetch = f"bash {FETCHER} {LINK_FILE} {digest} {DATASET_DIR}\n"
         fetch += f"export DATASET_DIR={DATASET_DIR}\n"
     if wait_for_upload:
+        fetch += f"touch {UPLOAD_DIR}{WAITING_SUFFIX}\n"
         fetch += f"until [ -d {UPLOAD_DIR} ]; do sleep 5; done\nexport UPLOAD_DIR={UPLOAD_DIR}\n"
     return ONSTART.format(
         workspace=WORKSPACE,
@@ -849,18 +867,28 @@ def _file_states(folder: Path) -> dict[Path, tuple[int, int]]:
     return {path: (state.st_size, state.st_mtime_ns) for path, state in states}
 
 
-def _has_file(commit: str, path: str) -> bool:
-    """Look for a file in a commit of this repository.
+def _can_run(commit: str, path: str) -> bool:
+    """Check that a rented machine can fetch a commit and finds a file in it.
+
+    Fetches into an empty repository, as the machine does, so a commit that only exists here fails
+    and one that only exists on GitHub does not.
 
     Args:
-        commit: Commit to look in.
+        commit: Full hash or branch to fetch from REPOSITORY.
         path: Path of the file from the root of the repository.
 
     Returns:
-        Whether the commit is known here and has the file.
+        Whether the commit can be fetched and has the file.
     """
-    command = ["git", "cat-file", "-e", f"{commit}:{path}"]
-    return not subprocess.run(command, cwd=Path(__file__).parent, capture_output=True).returncode
+    with TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        for command in (
+            ["git", "init", "-q"],
+            ["git", "fetch", "-q", "--depth", "1", REPOSITORY, commit],
+            ["git", "cat-file", "-e", f"FETCH_HEAD:{path}"],
+        ):
+            if subprocess.run(command, cwd=folder, stdin=subprocess.DEVNULL).returncode:
+                return False
+    return True
 
 
 def _folder_gigabytes(folder: Path) -> float:
@@ -990,10 +1018,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     commit = args.commit or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).parent
     )
-    if dataset and not _has_file(commit.strip(), FETCHER):
-        logger.error(
-            "%s has no %s to load the dataset with, or was not fetched", commit.strip(), FETCHER
-        )
+    needed = FETCHER if dataset else args.command[0]
+    if not _can_run(commit.strip(), needed):
+        logger.error("%s is not on GitHub or has no %s", commit.strip(), needed)
         return 1
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
