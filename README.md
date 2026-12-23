@@ -422,6 +422,10 @@ uv run mypy src
 uv run pytest
 ```
 
+**Reviews.** CodeRabbit only reviews public repositories by itself from 10 stars on. Until then, comment `@coderabbitai review` on the pull request, and again after pushing changes. What it looks for is in `.coderabbit.yaml`.
+
+**Versions.** Small steps that stay in 0.x: 0.1.0, 0.1.1, 0.1.2. The second number goes up when something breaks for people using the library, like old checkpoints or renamed flags. `uv version --bump patch` changes `pyproject.toml` and `uv.lock`, the number under [Status](#status) is changed by hand.
+
 ## Credit
 
 The I-JEPA code closely follows Priyam Mazumdar's [PyTorch-Adventures](https://github.com/priyammaz/PyTorch-Adventures/tree/main/PyTorch%20for%20Computer%20Vision/JEPA). It is MIT licensed, the notice is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
