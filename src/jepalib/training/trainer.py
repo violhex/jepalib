@@ -3,6 +3,7 @@
 import logging
 import math
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
 from statistics import fmean
@@ -16,8 +17,8 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from jepalib.base import JEPAModel, Recipe
+from jepalib.files import claim_folder
 from jepalib.training.checkpoints import (
-    CONFIG_NAME,
     check_run_folder,
     checkpoint_epoch,
     checkpoint_name,
@@ -121,16 +122,24 @@ class Trainer[ConfigT]:
             The trained model, without distributed wrappers.
 
         Raises:
-            FileExistsError: If the run folder got weights of a model with other settings, or
-                another run, in the meantime.
+            FileExistsError: If the run folder got weights of a model with other settings in the
+                meantime, or if another program is using it.
         """
-        resuming = self.config.resume_from_checkpoint is not None
-        new = not resuming and not (self.config.run_dir / CONFIG_NAME).exists()
+        is_writer = self.accelerator.is_main_process
+        with claim_folder(self.config.run_dir) if is_writer else nullcontext():
+            return self._fit()
+
+    def _fit(self) -> JEPAModel:
+        """Train the model in a run folder that belongs to this run.
+
+        Returns:
+            The trained model, without distributed wrappers.
+        """
         self._check_run_folder()
         self.accelerator.wait_for_everyone()
         first_epoch = self._resume()
         if self.accelerator.is_main_process:
-            self._save_run_config(new=new)
+            self._save_run_config()
         self._log_info(
             "training %s for epochs %d to %d, %d steps each",
             type(self.model).__name__,

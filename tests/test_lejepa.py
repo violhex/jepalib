@@ -1,6 +1,8 @@
-import json
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -164,36 +166,56 @@ def test_run_folder_is_checked_again_before_training(
     assert (run_dir / "config.json").read_text() == saved
 
 
-def test_only_one_program_claims_a_run_folder(
-    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_only_one_program_uses_a_run_folder(
+    tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path
 ) -> None:
     training_config = TrainingConfig(
-        experiment_name="run", path_to_data=tmp_path, working_directory=tmp_path
+        experiment_name="run",
+        path_to_data=image_folder,
+        working_directory=tmp_path,
+        epochs=1,
+        warmup_epochs=0,
+        per_gpu_batch_size=4,
+        num_workers=0,
     )
-    run_dir = tmp_path / "run"
+    trainer = Trainer(jepalib.get_recipe("lejepa"), tiny_lejepa_config, training_config)
     model = LeJEPA(tiny_lejepa_config)
-    save = checkpoints.save_file
-
-    def start_a_run_meanwhile(weights: dict[str, torch.Tensor], path: Path) -> None:
-        save(weights, path)
-        save_run_config("lejepa", tiny_lejepa_config, training_config, new=True)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(checkpoints, "save_file", start_a_run_meanwhile)
-        with pytest.raises(FileExistsError):
+    run_dir = tmp_path / "run"
+    hold = "import sys, pathlib, jepalib.files as f\n"
+    hold += "with f.claim_folder(pathlib.Path(sys.argv[1])): print('held', flush=True); input()"
+    command = [sys.executable, "-c", hold, str(run_dir)]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as other:
+        assert other.stdout is not None
+        assert other.stdout.readline().strip() == b"held"
+        with pytest.raises(FileExistsError, match="in use"):
+            trainer.fit()
+        with pytest.raises(FileExistsError, match="in use"):
             save_model(model, "lejepa", tiny_lejepa_config, run_dir, "initial")
-    assert "training" in json.loads((run_dir / "config.json").read_text())
-    assert not list(run_dir.rglob("*.safetensors"))
-
-    (run_dir / "config.json").unlink()
-    save_model(model, "lejepa", tiny_lejepa_config, run_dir, "initial")
-    saved = (run_dir / "config.json").read_text()
-    with pytest.raises(FileExistsError):
-        save_run_config("lejepa", tiny_lejepa_config, training_config, new=True)
-    assert (run_dir / "config.json").read_text() == saved
-    (run_dir / "config.json").unlink()
+        other.kill()
+    assert not (run_dir / "config.json").exists()
+    trainer.fit()
     with pytest.raises(FileExistsError, match="already holds a run"):
         save_model(model, "lejepa", tiny_lejepa_config, run_dir, "initial")
+
+
+def test_interrupted_export_can_be_repeated(
+    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = LeJEPA(tiny_lejepa_config)
+    for step in ("replace_text", "save_file"):
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr(checkpoints, step, Mock(side_effect=KeyboardInterrupt))
+            save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "checkpoint_0")
+    load_model(save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "checkpoint_0"))
+
+
+def test_folder_of_an_unknown_variant_is_refused(
+    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path
+) -> None:
+    save_model(LeJEPA(tiny_lejepa_config), "mine", tiny_lejepa_config, tmp_path, "initial")
+    check_run_folder("mine", tiny_lejepa_config, tmp_path, resuming=False)
+    with pytest.raises(FileExistsError, match="other settings"):
+        check_run_folder("lejepa", tiny_lejepa_config, tmp_path, resuming=False)
 
 
 def test_untrained_baseline_is_the_start_of_the_run(
