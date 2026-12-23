@@ -3,7 +3,7 @@
 #
 # Usage: scripts/score.sh
 # Every run folder in $UPLOAD_DIR needs its config.json and checkpoint folders. The scores of a
-# checkpoint appear in a folder of the same name in $RESULTS_DIR/RUN (default: results/RUN).
+# checkpoint appear in $RESULTS_DIR/scores/RUN/CHECKPOINT (default: results/scores/...).
 set -euo pipefail
 
 results=${RESULTS_DIR:-results}
@@ -22,7 +22,7 @@ for weights in "$UPLOAD_DIR"/*/*/model.safetensors; do
         exit 1
     fi
     checkpoint=$(dirname "$weights")
-    scores=$results/$(basename "$(dirname "$checkpoint")")/$(basename "$checkpoint")
+    scores=$results/scores/$(basename "$(dirname "$checkpoint")")/$(basename "$checkpoint")
     mkdir -p "$scores"
     uv run --no-sync jepalib evaluate "$checkpoint" --path_to_data "$data" \
         --num_workers "$workers" 2>&1 | tee "$scores/default.log"
