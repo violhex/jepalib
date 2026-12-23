@@ -17,6 +17,7 @@ from tqdm import tqdm
 
 from jepalib.base import JEPAModel, Recipe
 from jepalib.training.checkpoints import (
+    CONFIG_NAME,
     check_run_folder,
     checkpoint_epoch,
     checkpoint_name,
@@ -122,14 +123,16 @@ class Trainer[ConfigT]:
             The trained model, without distributed wrappers.
 
         Raises:
-            FileExistsError: If weights of a model with other settings were saved to the run folder
-                in the meantime.
+            FileExistsError: If the run folder got weights of a model with other settings, or
+                another run, in the meantime.
         """
+        resuming = self.config.resume_from_checkpoint is not None
+        new = not resuming and not (self.config.run_dir / CONFIG_NAME).exists()
         self._check_run_folder()
         self.accelerator.wait_for_everyone()
         first_epoch = self._resume()
         if self.accelerator.is_main_process:
-            self._save_run_config()
+            self._save_run_config(new=new)
         self._log_info(
             "training %s for epochs %d to %d, %d steps each",
             type(self.model).__name__,

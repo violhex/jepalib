@@ -17,6 +17,7 @@ import torch
 from jepalib.base import Recipe, SearchRange, SearchSpace
 from jepalib.data import preload_workers
 from jepalib.evaluation import KNNConfig, evaluate_knn
+from jepalib.files import replace_text
 from jepalib.training import EpochResult, TrainingConfig, train
 
 logger = logging.getLogger(__name__)
@@ -319,14 +320,8 @@ def _write_results(run_dir: Path, result: SweepResult, trials: Sequence[Mapping[
         result: Best setting.
         trials: Settings and metrics of every finished trial.
     """
-    path = run_dir / RESULTS_NAME
-    part = path.with_name(f"{path.name}.part")
-    try:
-        part.write_text(json.dumps(asdict(result) | {"trials": trials}, indent=2), encoding="utf-8")
-        part.replace(path)
-    except OSError:
-        part.unlink(missing_ok=True)
-        raise
+    record = asdict(result) | {"trials": trials}
+    replace_text(run_dir / RESULTS_NAME, json.dumps(record, indent=2))
 
 
 def _record_loss(losses: list[float], result: EpochResult) -> None:

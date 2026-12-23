@@ -1,16 +1,18 @@
+import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import torch
 from accelerate.state import AcceleratorState, GradientState
+from accelerate.utils import set_seed
 from PIL import Image
 
 import jepalib
 from jepalib.evaluation.features import FeatureConfig, collect_features
 from jepalib.nn import DropPath, TransformerConfig, build_blocks
-from jepalib.training import Trainer, TrainingConfig, load_model, save_model
-from jepalib.training.checkpoints import check_run_folder
+from jepalib.training import Trainer, TrainingConfig, checkpoints, load_model, save_model
+from jepalib.training.checkpoints import check_run_folder, save_run_config
 from jepalib.variants.lejepa import (
     LeJEPA,
     LeJEPABatch,
@@ -160,6 +162,79 @@ def test_run_folder_is_checked_again_before_training(
     with pytest.raises(FileExistsError, match="other settings"):
         trainer.fit()
     assert (run_dir / "config.json").read_text() == saved
+
+
+def test_only_one_program_claims_a_run_folder(
+    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training_config = TrainingConfig(
+        experiment_name="run", path_to_data=tmp_path, working_directory=tmp_path
+    )
+    run_dir = tmp_path / "run"
+    model = LeJEPA(tiny_lejepa_config)
+    save = checkpoints.save_file
+
+    def start_a_run_meanwhile(weights: dict[str, torch.Tensor], path: Path) -> None:
+        save(weights, path)
+        save_run_config("lejepa", tiny_lejepa_config, training_config, new=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checkpoints, "save_file", start_a_run_meanwhile)
+        with pytest.raises(FileExistsError):
+            save_model(model, "lejepa", tiny_lejepa_config, run_dir, "initial")
+    assert "training" in json.loads((run_dir / "config.json").read_text())
+    assert not list(run_dir.rglob("*.safetensors"))
+
+    (run_dir / "config.json").unlink()
+    save_model(model, "lejepa", tiny_lejepa_config, run_dir, "initial")
+    saved = (run_dir / "config.json").read_text()
+    with pytest.raises(FileExistsError):
+        save_run_config("lejepa", tiny_lejepa_config, training_config, new=True)
+    assert (run_dir / "config.json").read_text() == saved
+    (run_dir / "config.json").unlink()
+    with pytest.raises(FileExistsError, match="already holds a run"):
+        save_model(model, "lejepa", tiny_lejepa_config, run_dir, "initial")
+
+
+def test_untrained_baseline_is_the_start_of_the_run(
+    tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path
+) -> None:
+    config = replace(tiny_lejepa_config, class_token_dim=20)
+    training_config = TrainingConfig(
+        experiment_name="run",
+        path_to_data=image_folder,
+        working_directory=tmp_path,
+        epochs=1,
+        warmup_epochs=0,
+        per_gpu_batch_size=4,
+        num_workers=0,
+        seed=3,
+    )
+    trainer = Trainer(jepalib.get_recipe("lejepa"), config, training_config)
+    set_seed(3)
+    untrained = jepalib.get_recipe("lejepa").build_model(config).state_dict()
+    for name, value in trainer.model.state_dict().items():
+        assert torch.equal(value.cpu(), untrained[name]), name
+
+
+def test_interrupted_record_keeps_the_earlier_one(
+    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training_config = TrainingConfig(
+        experiment_name="run", path_to_data=tmp_path, working_directory=tmp_path
+    )
+    save_run_config("lejepa", tiny_lejepa_config, training_config)
+    saved = (tmp_path / "run" / "config.json").read_text()
+    write = Path.write_text
+
+    def break_off(path: Path, text: str, encoding: str) -> int:
+        write(path, text[:1], encoding)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", break_off)
+    with pytest.raises(OSError, match="disk full"):
+        save_run_config("lejepa", tiny_lejepa_config, training_config)
+    assert [path.read_text() for path in (tmp_path / "run").iterdir()] == [saved]
 
 
 def test_attentive_probe_reads_the_patches_behind_a_class_token(

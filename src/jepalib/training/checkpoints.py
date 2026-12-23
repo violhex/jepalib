@@ -10,6 +10,7 @@ from typing import Any, get_type_hints
 from safetensors.torch import load_file, save_file
 
 from jepalib.base import JEPAModel, Recipe
+from jepalib.files import create_text, replace_text
 from jepalib.nn.transformer import EXECUTION_ONLY
 from jepalib.registry import get_recipe
 from jepalib.training.config import TrainingConfig
@@ -48,13 +49,19 @@ def checkpoint_epoch(name: str) -> int:
     return int(suffix)
 
 
-def save_run_config(variant: str, model_config: Any, training_config: TrainingConfig) -> None:
+def save_run_config(
+    variant: str, model_config: Any, training_config: TrainingConfig, *, new: bool = False
+) -> None:
     """Record what a run was started with, next to its checkpoints.
 
     Args:
         variant: Name of the variant.
         model_config: Configuration of the variant.
         training_config: Configuration of the run.
+        new: Whether the folder must not hold a configuration yet.
+
+    Raises:
+        FileExistsError: If new is set and the folder holds a configuration.
     """
     record = {
         "variant": variant,
@@ -64,7 +71,8 @@ def save_run_config(variant: str, model_config: Any, training_config: TrainingCo
     }
     training_config.run_dir.mkdir(parents=True, exist_ok=True)
     path = training_config.run_dir / CONFIG_NAME
-    path.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+    write = create_text if new else replace_text
+    write(path, json.dumps(record, indent=2, default=str))
 
 
 def check_run_folder(variant: str, model_config: Any, run_dir: Path, *, resuming: bool) -> None:
@@ -113,10 +121,10 @@ def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path,
         The checkpoint folder.
 
     Raises:
-        FileExistsError: If run_dir already holds a run.
+        FileExistsError: If run_dir already holds a run, or if one starts there in the meantime.
     """
     config_path = run_dir / CONFIG_NAME
-    if config_path.exists():
+    if config_path.exists() or any(_holds_weights(path) for path in run_dir.glob("*")):
         raise FileExistsError(f"{run_dir} already holds a run")
 
     checkpoint = run_dir / name
@@ -128,7 +136,11 @@ def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path,
         "model": asdict(model_config),
         "versions": {package: version(package) for package in ("jepalib", "torch")},
     }
-    config_path.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+    try:
+        create_text(config_path, json.dumps(record, indent=2, default=str))
+    except FileExistsError:
+        (checkpoint / WEIGHTS_NAME).unlink()
+        raise
     return checkpoint
 
 

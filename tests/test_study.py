@@ -453,9 +453,12 @@ def test_second_evidence_does_not_replace_the_first(
 
 
 def test_time_of_the_rescoring_counts_earlier_models(root: Path) -> None:
+    plan = make_plan()
+    plan["arms"][1]["models"] = {str(seed): digest(f"old {seed}") for seed in range(9)}
+    write_plan(root, plan)
     advance(root, Step.MATCH_REVIEW)
     problems = add_short(root, scoring_seconds=600.0)
-    assert any(problem.startswith("rescore would take 3.2 h") for problem in problems)
+    assert any(problem.startswith("rescore would take 4.3 h") for problem in problems)
 
 
 def test_time_of_the_confirmation_grows_with_its_images(root: Path) -> None:
@@ -907,6 +910,12 @@ def test_rental_takes_command_and_limits_from_the_plan(
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=tmp_path)
     assert args.commit == head.strip()
 
+    for other in ("unknown", "HEAD^"):
+        args.commit = other
+        with pytest.raises(SystemExit, match="commit and push"):
+            vast.apply_study(args)
+    args.commit = None
+
     args.upload = tmp_path
     script.write_text("# local edits")
     with pytest.raises(SystemExit, match="commit and push"):
@@ -923,6 +932,15 @@ def test_rental_takes_command_and_limits_from_the_plan(
     args.commit = "HEAD"
     with pytest.raises(SystemExit, match="not a regular file in the selected commit"):
         vast.apply_study(args)
+
+
+def test_rental_rejects_a_study_outside_the_repository(
+    vast: ModuleType, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    advance(root, Step.MATCH_REVIEW)
+    monkeypatch.setattr(vast, "_git", lambda *command: "")
+    with pytest.raises(SystemExit, match="outside this repository"):
+        vast.apply_study(Namespace(study=root, step="short"))
 
 
 @pytest.mark.parametrize("absolute", [True, False])
