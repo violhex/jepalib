@@ -7,9 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import torch
 from PIL import Image
 from torch import Tensor, nn
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, get_worker_info
 
 type ImageTransform = Callable[[Image.Image], Tensor]
 type SearchSpace = Mapping[str, Mapping[str, SearchRange]]
@@ -50,6 +51,49 @@ class LabelledDataset:
     samples: Dataset[Any]
     targets: Sequence[int]
     classes: Sequence[str]
+
+
+class StepCollate:
+    """Collate function that makes some random choices once per optimizer step.
+
+    Meta's code draws the size of the mask blocks from a generator seeded with the number of the
+    step, so all GPUs use the same size. Here that also holds for the batches that a step is split
+    into. Data loading processes hand out batches in turn, so each one can work out the step of its
+    batches without talking to the others.
+
+    Without a call to start_epoch, every batch makes its own choices from the global random state.
+    """
+
+    def __init__(self) -> None:
+        """Start without a known step."""
+        self._first_step: int | None = None
+        self._batches_per_step = 1
+        self._num_batches = 0
+
+    def start_epoch(self, first_step: int, batches_per_step: int) -> None:
+        """Set the position in the run, before a data loader starts an epoch.
+
+        Args:
+            first_step: Number of optimizer steps before this epoch.
+            batches_per_step: Batches that each optimizer step is split into.
+        """
+        self._first_step = first_step
+        self._batches_per_step = batches_per_step
+        self._num_batches = 0
+
+    def step_generator(self) -> torch.Generator | None:
+        """Build the generator for the next batch. Call it exactly once per batch.
+
+        Returns:
+            A generator that starts the same for all batches of a step, or None for the global one.
+        """
+        if self._first_step is None:
+            return None
+        worker = get_worker_info()
+        num_workers, worker_id = (worker.num_workers, worker.id) if worker else (1, 0)
+        batch = self._num_batches * num_workers + worker_id
+        self._num_batches += 1
+        return torch.Generator().manual_seed(self._first_step + batch // self._batches_per_step)
 
 
 class JEPAModel(nn.Module, ABC):

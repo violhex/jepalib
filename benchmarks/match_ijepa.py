@@ -20,7 +20,6 @@ from argparse import ArgumentParser, RawDescriptionHelpFormatter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from statistics import median
 from typing import Any, cast, override
@@ -37,6 +36,7 @@ from jepalib.training.trainer import Trainer
 from jepalib.variants.ijepa import (
     IJEPA,
     IJEPABatch,
+    IJEPACollator,
     IJEPAConfig,
     IJEPAMaskSampler,
     IJEPARecipe,
@@ -377,18 +377,17 @@ def count_equal_masks(source: Path, config: IJEPAConfig, batches: int, batch_siz
         min_keep=config.mask.min_keep,
         allow_overlap=config.mask.allow_overlap,
     )
-    sampler = IJEPAMaskSampler(config.grid_size, config.mask)
+    our_collate = IJEPACollator(IJEPAMaskSampler(config.grid_size, config.mask))
+    our_collate.start_epoch(first_step=0, batches_per_step=1)
     samples = [(torch.zeros(1), 0)] * batch_size
-    draw, equal = torch.rand, 0
+    equal = 0
     for index in range(batches):
         torch.manual_seed(index)
         _, context, targets = collate(samples)
-        sizes = torch.Generator().manual_seed(index)
         torch.manual_seed(index)
-        with patch.object(torch, "rand", partial(draw, generator=sizes)):
-            masks = sampler.sample(batch_size)
-        equal += torch.equal(masks.context_ids, context[0]) and torch.equal(
-            masks.target_ids, torch.stack(targets, dim=1)
+        _, context_ids, target_ids = our_collate(samples)
+        equal += torch.equal(context_ids, context[0]) and torch.equal(
+            target_ids, torch.stack(targets, dim=1)
         )
     return equal
 

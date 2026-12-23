@@ -14,7 +14,7 @@ from torch import Tensor
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from jepalib.base import JEPAModel, Recipe
+from jepalib.base import JEPAModel, Recipe, StepCollate
 from jepalib.training.checkpoints import checkpoint_epoch, checkpoint_name, save_run_config
 from jepalib.training.config import TrainingConfig
 from jepalib.training.schedules import learning_rate_at, weight_decay_at
@@ -71,6 +71,7 @@ class Trainer[ConfigT]:
             set_seed(config.seed, device_specific=True)
 
         model = recipe.build_model(model_config)
+        self.collate = recipe.build_collate(model_config)
         loader: DataLoader[Any] = DataLoader(
             recipe.build_dataset(model_config, config.path_to_data),
             batch_size=config.per_gpu_batch_size // config.gradient_accumulation_steps,
@@ -78,7 +79,7 @@ class Trainer[ConfigT]:
             num_workers=config.num_workers,
             pin_memory=torch.cuda.is_available(),
             drop_last=True,
-            collate_fn=recipe.build_collate(model_config),
+            collate_fn=self.collate,
         )
         self.trainable_params = model.trainable_parameters()
         optimizer = torch.optim.AdamW(
@@ -216,6 +217,8 @@ class Trainer[ConfigT]:
             The mean loss over the optimizer steps.
         """
         self.wrapped_model.train()
+        if isinstance(self.collate, StepCollate):
+            self.collate.start_epoch(self.step, self.config.gradient_accumulation_steps)
         losses: list[float] = []
         step_loss: Tensor | float = 0.0
 

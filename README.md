@@ -383,7 +383,7 @@ The learning rate was one step behind Meta's. In a real run of many thousand ste
 
 This shows that every step computes the same thing. It doesn't show that a full run reaches the paper's score, and it runs in full precision on one process. `benchmarks/race_ijepa.py` is the longer version: both codes train on their own, from several seeds, and get the same probes. I haven't run it on a GPU yet.
 
-One difference is left. Meta draws one block size per step for all its GPUs, and here every batch that a step is split into draws its own.
+Meta draws the size of the mask blocks once per step for all its GPUs. The batches of `--gradient_accumulation_steps` share it in the same way, for I-JEPA and V-JEPA.
 
 ## First results
 
