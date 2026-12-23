@@ -25,7 +25,7 @@ from typing import Any, cast, override
 from unittest.mock import patch
 
 import torch
-from torch.utils.data import ConcatDataset, Dataset
+from torch.utils.data import ConcatDataset, Dataset, Subset
 from torchvision.datasets import ImageFolder
 
 from jepalib.logs import configure_logging
@@ -72,13 +72,13 @@ class Timing:
 
 
 class RepeatedRecipe(IJEPARecipe):
-    """Recipe of I-JEPA on a small folder of images, repeated until it is large enough."""
+    """Recipe of I-JEPA on a small folder of images, repeated or cut to a given size."""
 
     def __init__(self, num_images: int) -> None:
         """Initialize the recipe.
 
         Args:
-            num_images: Smallest number of images in the dataset.
+            num_images: Number of images in the dataset.
         """
         self.num_images = num_images
 
@@ -91,11 +91,13 @@ class RepeatedRecipe(IJEPARecipe):
             root: Folder with a train folder of images by class.
 
         Returns:
-            The images, repeated.
+            The images, spread evenly over the folder.
         """
         images = cast(ImageFolder, super().build_dataset(config, root))
         copies = math.ceil(self.num_images / len(images))
-        return ConcatDataset([images] * copies)
+        total = copies * len(images)
+        chosen = [index * total // self.num_images for index in range(self.num_images)]
+        return Subset(ConcatDataset([images] * copies), chosen)
 
 
 def time_steps(config: TrainingConfig, num_images: int) -> tuple[list[float], IJEPA]:
@@ -163,6 +165,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     configure_logging()
     if args.steps < 5:
         parser.error("--steps must be at least 5")
+    if args.batch_size % args.accumulation:
+        parser.error("--batch_size must be a multiple of --accumulation")
     on_gpu = torch.cuda.is_available()
     if on_gpu:
         os.environ["ACCELERATE_MIXED_PRECISION"] = "bf16"

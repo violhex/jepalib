@@ -6,12 +6,15 @@ random batches, several times, in mixed precision. Both get the same settings, a
 score all models. Two equal implementations should differ by no more than their seeds do.
 
     git clone https://github.com/facebookresearch/ijepa
+    bash scripts/fetch_imagenette.sh 320
     uv run python benchmarks/race_ijepa.py ijepa data/imagenette2-320 work_dir/race
 
-Finished runs are kept, so the same command continues after a stop. The scores say nothing about the
+Finished runs are kept, so the same command continues after a stop, unless the images or either code
+changed in between. The scores say nothing about the
 paper's: those need ImageNet-1K. Meta's code is licensed for non-commercial use (CC BY-NC 4.0).
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +28,7 @@ import torch
 from accelerate.utils import set_seed
 from match_ijepa import import_official, official_arguments, single_process_group
 
+from jepalib.benchmark.runner import digest_code
 from jepalib.evaluation import FeatureConfig, KNNConfig, evaluate_knn, evaluate_linear
 from jepalib.logs import configure_logging
 from jepalib.nn import TransformerConfig
@@ -59,8 +63,26 @@ def train_official(source: Path, config: TrainingConfig, model: str) -> IJEPA:
     return load_official_checkpoint(config.run_dir / "jepa-latest.pth.tar")
 
 
+def digest_images(data: Path) -> str:
+    """Hash the names and sizes of the images that a run trains on and is scored with.
+
+    Args:
+        data: Folder with a train and a val folder of images by class.
+
+    Returns:
+        A short hash.
+    """
+    digest = hashlib.sha256()
+    for split in ("train", "val"):
+        for path in sorted((data / split).rglob("*")):
+            if path.is_file():
+                name = path.relative_to(data).as_posix()
+                digest.update(f"{name}\0{path.stat().st_size}\0".encode())
+    return digest.hexdigest()[:12]
+
+
 def score(model: IJEPA, data: Path, workers: int, samples: dict[str, int]) -> dict[str, float]:
-    """Score frozen features on the validation images.
+    """Score frozen features on the validation images, then free the GPU for the next run.
 
     Args:
         model: Model to score.
@@ -78,6 +100,7 @@ def score(model: IJEPA, data: Path, workers: int, samples: dict[str, int]) -> di
     linear = evaluate_linear(
         model, recipe, model.config, data, feature_config=FeatureConfig(**samples), **options
     )
+    model.cpu()
     return {"knn": knn.top1, "linear": linear.top1}
 
 
@@ -103,7 +126,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     if torch.cuda.is_available():
         os.environ["ACCELERATE_MIXED_PRECISION"] = "bf16"
 
-    settings = {name: getattr(args, name) for name in ("model", "epochs", "batch_size")}
+    settings = {
+        **{name: getattr(args, name) for name in ("model", "epochs", "batch_size")},
+        "images": digest_images(args.data),
+        "meta_code": digest_code(args.source / "src"),
+        "jepalib_code": digest_code(),
+    }
     samples = {
         "train_images_per_class": args.train_images,
         "val_images_per_class": args.val_images,
@@ -130,7 +158,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             if path.exists():
                 saved = json.loads(path.read_text())
                 if saved["run"] != record:
-                    raise ValueError(f"{path} comes from other settings, use a new folder")
+                    raise ValueError(
+                        f"{path} comes from other settings, images or code, use a new folder"
+                    )
                 scores[code].append(saved["scores"])
                 continue
 
@@ -171,7 +201,10 @@ def build_untrained(source: Path, model: str) -> IJEPA:
     encoder = import_official(source, "src.models.vision_transformer").__dict__[model]()
     config = IJEPAConfig(
         encoder=TransformerConfig(
-            embed_dim=encoder.embed_dim, depth=len(encoder.blocks), num_heads=encoder.num_heads
+            embed_dim=encoder.embed_dim,
+            depth=len(encoder.blocks),
+            num_heads=encoder.num_heads,
+            mlp_ratio=encoder.blocks[0].mlp.fc1.out_features / encoder.embed_dim,
         )
     )
     set_seed(0)

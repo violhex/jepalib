@@ -339,16 +339,19 @@ def read_result(path: Path) -> SeedResult:
     return SeedResult(**record)
 
 
-def digest_code() -> str:
-    """Hash the source code of this package.
+def digest_code(root: Path | None = None) -> str:
+    """Hash the source code of a package.
 
     The version number stays the same between commits, so it cannot tell whether two results came
     from the same code.
 
+    Args:
+        root: Folder of the package, or None for this one.
+
     Returns:
         A short hash.
     """
-    root = Path(jepalib.__file__).parent
+    root = root or Path(jepalib.__file__).parent
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*.py")):
         digest.update(path.relative_to(root).as_posix().encode())

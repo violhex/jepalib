@@ -6,9 +6,11 @@ trainer of this package then starts from the same weights and gets the same batc
 differs is a difference between the two implementations, or rounding.
 
     git clone https://github.com/facebookresearch/ijepa
+    bash scripts/fetch_imagenette.sh 320
     uv run python benchmarks/match_ijepa.py ijepa data/imagenette2-320
 
-It runs on a CPU in minutes. It cannot say how good the trained model is: that takes full training.
+It uses a few images of the folder, because it keeps every batch in memory, and runs on a CPU in
+minutes. It cannot say how good the trained model is: that takes full training.
 Meta's code is licensed for non-commercial use (CC BY-NC 4.0) and is not part of this package.
 """
 
@@ -81,15 +83,19 @@ class Run:
 class Replay:
     """Loader that hands out recorded batches in order, one epoch per iteration."""
 
-    def __init__(self, batches: Sequence[IJEPABatch], steps_per_epoch: int) -> None:
+    def __init__(
+        self, batches: Sequence[IJEPABatch], steps_per_epoch: int, device: torch.device
+    ) -> None:
         """Initialize the loader.
 
         Args:
             batches: Batches of all epochs.
             steps_per_epoch: Number of batches in an epoch.
+            device: Device to put the batches on.
         """
         self.batches = iter(batches)
         self.steps_per_epoch = steps_per_epoch
+        self.device = device
 
     def __len__(self) -> int:
         """Return the number of batches in an epoch."""
@@ -98,7 +104,24 @@ class Replay:
     def __iter__(self) -> Iterator[IJEPABatch]:
         """Yield the batches of the next epoch."""
         for _ in range(self.steps_per_epoch):
-            yield next(self.batches)
+            yield IJEPABatch(*(tensor.to(self.device) for tensor in next(self.batches)))
+
+
+def link_images(data: Path, folder: Path, count: int) -> None:
+    """Make a small dataset out of a large one, with links to its images.
+
+    Args:
+        data: Folder with a train folder of images by class.
+        folder: Folder to create, laid out in the same way.
+        count: Number of images, spread evenly over the classes.
+    """
+    samples = ImageFolder(data / "train").samples
+    count = min(count, len(samples))
+    for index in range(count):
+        image = Path(samples[index * len(samples) // count][0]).resolve()
+        link = folder / "train" / image.parent.name / image.name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(image)
 
 
 def import_official(source: Path, name: str) -> Any:
@@ -317,7 +340,9 @@ def run_ours(config: TrainingConfig, official: Run) -> Run:
         The record of the run.
     """
     trainer = Trainer(StartFrom(official.initial), official.initial.config, config)
-    trainer.loader = cast(Any, Replay(official.batches, trainer.steps_per_epoch))
+    trainer.loader = cast(
+        Any, Replay(official.batches, trainer.steps_per_epoch, trainer.accelerator.device)
+    )
     steps: list[Step] = []
 
     def keep(values: dict[str, float], **_: object) -> None:
@@ -331,7 +356,7 @@ def run_ours(config: TrainingConfig, official: Run) -> Run:
         )
 
     with patch.object(trainer.accelerator, "log", keep):
-        final = cast(IJEPA, trainer.fit())
+        final = cast(IJEPA, trainer.fit()).cpu()
     return Run(initial=official.initial, final=final, steps=steps, batches=official.batches)
 
 
@@ -392,29 +417,28 @@ def count_equal_masks(source: Path, config: IJEPAConfig, batches: int, batch_siz
     return equal
 
 
-def count_equal_crops(source: Path, config: IJEPAConfig, data: Path, images: int) -> int:
+def count_equal_crops(source: Path, config: IJEPAConfig, data: Path) -> tuple[int, int]:
     """Crop images with both implementations from the same random numbers.
 
     Args:
         source: Clone of Meta's repository.
         config: Configuration of the model.
         data: Folder with a train folder of images by class.
-        images: Number of images to crop.
 
     Returns:
-        The number of images whose pixels are the same.
+        The number of images whose pixels are the same, and the number of images.
     """
     make_transforms = import_official(source, "src.transforms").make_transforms
     folder = data / "train"
     official = ImageFolder(folder, make_transforms(crop_size=config.image_size))
-    ours = IJEPARecipe().build_dataset(config, data)
+    ours = cast(ImageFolder, IJEPARecipe().build_dataset(config, data))
     equal = 0
-    for index in range(images):
+    for index in range(len(ours)):
         torch.manual_seed(index)
         expected = official[index][0]
         torch.manual_seed(index)
         equal += torch.equal(ours[index][0], expected)
-    return equal
+    return equal, len(ours)
 
 
 def largest_spread_gap(official: IJEPA) -> tuple[str, float]:
@@ -447,15 +471,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("source", type=Path, help="Clone of github.com/facebookresearch/ijepa")
     parser.add_argument("data", type=Path, help="Folder with a train folder of images by class")
     parser.add_argument("--model", default="vit_tiny", help="Meta's name of the encoder")
+    parser.add_argument("--images", type=int, default=80, help="Images to train on")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch_size", type=int, default=8)
     args = parser.parse_args(argv)
     configure_logging()
+    if args.images < args.batch_size:
+        parser.error("--images must fill at least one batch")
 
     with tempfile.TemporaryDirectory() as folder:
+        data = Path(folder) / "images"
+        link_images(args.data, data, args.images)
         config = TrainingConfig(
             experiment_name="match_ijepa",
-            path_to_data=args.data,
+            path_to_data=data,
             working_directory=Path(folder),
             epochs=args.epochs,
             warmup_epochs=1,
@@ -465,6 +494,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         official = run_official(args.source, config, args.model, Path(folder))
         ours = run_ours(config, official)
+        equal_crops, crops = count_equal_crops(args.source, official.initial.config, data)
 
     for name in ("loss", "learning_rate", "weight_decay"):
         pairs = [
@@ -493,8 +523,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         "same random numbers: %d of %d batches of masks and %d of %d crops are identical",
         count_equal_masks(args.source, model_config, count, args.batch_size),
         count,
-        count_equal_crops(args.source, model_config, args.data, count),
-        count,
+        equal_crops,
+        crops,
     )
     name, gap = largest_spread_gap(official.initial)
     logger.info("starting weights: spread differs most in %s, by %.1f%%", name, 100 * gap)

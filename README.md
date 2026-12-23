@@ -97,7 +97,7 @@ I checked every variant against its paper, the official settings and, for I-JEPA
 | Gradient clipping | none | 10 | none |
 | Warmup | 15 epochs | 40 epochs | 1 epoch |
 | Stochastic depth | none | none | 0.1 |
-| First step of the schedules | one step in | one step in | at the start |
+| First step of the learning rate and weight decay schedules | one step in | one step in | at the start |
 | Starting weights | 0.02 in every layer | same | same |
 
 The last two rows were wrong for I-JEPA until I trained it next to [Meta's own code](#next-to-metas-code). Meta's model file shrinks the starting weights of deeper layers, but its training script then sets them all again, so the shrinking never happens. I had copied the first part and missed the second. V-JEPA's script does the same, and `timm`, which LeJEPA uses, doesn't shrink them by default.
@@ -378,18 +378,19 @@ This runs Meta's training function unchanged, records its starting weights and b
 
 ```bash
 git clone https://github.com/facebookresearch/ijepa
+bash scripts/fetch_imagenette.sh 320
 uv run python benchmarks/match_ijepa.py ijepa data/imagenette2-320
 ```
 
-ViT-Ti/16 on 60 Imagenette images, batches of 8, 30 steps on a CPU:
+That is ViT-Ti/16 on 80 images from all ten classes, in batches of 8 for 3 epochs, so 30 steps. On a CPU I got:
 
 | | Before | Now |
 | --- | --- | --- |
-| Loss, largest relative difference | 9% | 0.00001% |
-| Learning rate, largest relative difference | 390% | 0 |
-| Trained encoder, distance as a share of how far it moved | 46% | 0.0001% |
+| Loss, largest relative difference | 11% | 0.00001% |
+| Learning rate, largest relative difference | 610% | 0 |
+| Trained encoder, distance as a share of how far it moved | 38% | 0.00005% |
 | Masks from the same random numbers | not checked | 40 of 40 batches identical |
-| Crops from the same random numbers | not checked | 40 of 40 images identical |
+| Crops from the same random numbers | not checked | 80 of 80 images identical |
 
 The learning rate was one step behind Meta's. In a real run of many thousand steps that hardly matters. In this one of 30 it does.
 
