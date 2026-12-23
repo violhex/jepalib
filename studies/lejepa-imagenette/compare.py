@@ -1,31 +1,34 @@
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["jepalib", "timm==1.0.32"]
+# dependencies = ["jepalib", "scipy", "timm==1.0.32"]
 #
 # [tool.uv.sources]
 # jepalib = { path = "../..", editable = true }
 # ///
-"""Compare our LeJEPA with the authors' Imagenette example and with stable-pretraining.
+"""Compare our LeJEPA with the authors' recipe and with stable-pretraining.
 
 Clone both repositories at the commits below and download the 160 px Imagenette. Then:
 
     uv run studies/lejepa-imagenette/compare.py --lejepa ../lejepa \
         --stable_pretraining ../stable-pretraining --images ../imagenette2-160
 
-Both models start from the same weights and see the same batches and SIGReg directions. They run in
-double precision: some gradients are zero in exact arithmetic, such as those of biases before a
-BatchNorm, and AdamW turns their rounding errors into full steps. The authors'
-code is run from their repository, none of it is copied here. Add --save to write match.json, or
---rows FILE to write the numbers for `jepalib study form ... match_review --rerun FILE`.
+The authors describe views, optimizer, and schedule in their README, publish SIGReg as a package,
+and use the Vision Transformer of timm. The reference puts these together. Both models start from
+the same weights and see the same batches. They run in double precision: some gradients are zero in
+exact arithmetic, such as those of biases before a BatchNorm, and AdamW turns their rounding errors
+into full steps. The code of the others is run from their repositories, none of it is copied here.
+Add --save to write match.json, or --rows FILE to write the numbers for
+`jepalib study form ... match_review --rerun FILE`.
 """
 
 import json
-import re
+import math
 import subprocess
 import sys
 from argparse import ArgumentParser
-from collections.abc import Iterator
-from importlib.util import module_from_spec, spec_from_file_location
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -55,90 +58,135 @@ CROP_IMAGES = 400
 CROPS_PER_IMAGE = 6
 DIFFERENCES = [
     "Scores come from frozen features after training, the authors train a probe alongside",
-    "The authors train for 800 epochs, the plan has fewer",
+    "The authors use 224 and 98 px crops, the arm 128 and 48 px, with 8 small crops instead of 6",
+    "The arm has patches of 8 px, the authors use larger ones with their larger crops",
+    "The README names neither gradient clipping nor beta2. The arm has 1.0 and 0.95 from before, "
+    "and the reference takes both from the arm",
+    "The README does not give the start or the length of the warmup, both come from the arm",
+    "The README does not give the SIGReg weight. The arm starts from 0.05",
     "The sweep changes the learning rate, warmup, SIGReg weight and stochastic depth on purpose",
-    "The authors read the 160 px images from Hugging Face, we read the archive of fast.ai",
+    "timm normalizes the averaged patches by default, the arm averages the normalized ones",
     "stable-pretraining adds SIGReg to the prediction loss instead of weighting both, and pools "
-    "all views into one batch for it, so only the statistic itself is compared",
+    "all views into one batch for it, so its terms are compared one by one",
 ]
 NOT_CHECKED = [
-    "bfloat16 on a GPU, where the authors also use a gradient scaler",
+    "bfloat16 on a GPU",
     "Stochastic depth, which is switched off here because its random draws differ",
     "More than 4 optimizer steps",
     "The relative gap of gradients below a millionth of the total, which are rounding noise",
 ]
 
 
-def load_authors_code(root: Path) -> dict[str, Any]:
-    """Load the classes of the authors' example without its training script.
+class Reference(nn.Module):
+    """The authors' model: a Vision Transformer of timm without a class token, and a projector.
+
+    Attributes:
+        backbone: Vision Transformer that returns the mean of its patches.
+        proj: Projector.
+    """
+
+    def __init__(self, config: Any) -> None:
+        """Initialize the model.
+
+        Args:
+            config: Configuration of our model, for the sizes.
+        """
+        super().__init__()
+        encoder, projector = config.encoder, config.projector
+        self.backbone: Any = timm.models.VisionTransformer(
+            img_size=config.image_size,
+            patch_size=config.patch_size,
+            embed_dim=encoder.embed_dim,
+            depth=encoder.depth,
+            num_heads=encoder.num_heads,
+            num_classes=0,
+            class_token=False,
+            global_pool="avg",
+            fc_norm=False,
+            dynamic_img_size=True,
+        )
+        hidden = [projector.hidden_dim] * (projector.num_layers - 1)
+        self.proj = MLP(encoder.embed_dim, [*hidden, projector.output_dim], nn.BatchNorm1d)
+
+    def forward(self, crops: list[Tensor]) -> Tensor:
+        """Embed crops of several sizes.
+
+        Args:
+            crops: One tensor per size with shape (B, V, C, H, W).
+
+        Returns:
+            Embeddings with shape (V, B, K).
+        """
+        features = [self.backbone(views.transpose(0, 1).flatten(0, 1)) for views in crops]
+        embeddings: Tensor = self.proj(torch.cat(features))
+        return embeddings.unflatten(0, (-1, len(crops[0])))
+
+
+def load_authors_sigreg(root: Path, settings: Any) -> nn.Module:
+    """Build SIGReg with the package of the authors.
 
     Args:
         root: Clone of the LeJEPA repository.
+        settings: Our SIGReg, for the number of directions and the integration grid.
 
     Returns:
-        The SIGReg and ViTEncoder classes, and the augmentation.
+        The penalty. Its directions depend on a step counter that starts at zero.
     """
-    text = (root / "MINIMAL.md").read_text(encoding="utf-8")
-    code = "\n".join(re.findall(r"```python\n(.*?)```", text, re.DOTALL))
-    names: dict[str, Any] = {
-        "torch": torch,
-        "nn": nn,
-        "F": functional,
-        "timm": timm,
-        "MLP": MLP,
-        "v2": v2,
-    }
-    for name in ("SIGReg", "ViTEncoder"):
-        found = re.search(rf"^class {name}.*?(?=^class |^@hydra)", code, re.DOTALL | re.MULTILINE)
-        assert found is not None
-        exec(found[0].replace('"cuda"', '"cpu"'), names)
-    found = re.search(r"self\.aug = (v2\.Compose\(.*?\n        \))", code, re.DOTALL)
-    assert found is not None
-    names["aug"] = eval(found[1], names)
-    return names
+    sys.path.insert(0, str(root))
+    test = import_module("lejepa.univariate.epps_pulley").EppsPulley(
+        t_max=settings.limit, n_points=settings.num_points // 2 + 1
+    )
+    slicing = import_module("lejepa.multivariate.slicing").SlicingUnivariateTest
+    penalty: nn.Module = slicing(test, num_slices=settings.num_directions).double()
+    return penalty
 
 
-def load_independent_sigreg(root: Path) -> Any:
-    """Load the SIGReg of stable-pretraining without the rest of the library.
+def load_independent_code(root: Path) -> tuple[Any, Any]:
+    """Load the loss of stable-pretraining without the rest of the library.
 
     Args:
         root: Clone of the stable-pretraining repository.
 
     Returns:
-        The SlicedEppsPulley class.
+        The SlicedEppsPulley class and the function that combines the terms of the loss.
     """
-    single = ModuleType("stable_pretraining.utils")
     helpers: Any = ModuleType("distributed")
     helpers.all_reduce = lambda value, op: value
     helpers.get_world_size = lambda: 1
     helpers.is_dist_avail_and_initialized = lambda: False
-    single.distributed = helpers  # ty: ignore[unresolved-attribute]
-    sys.modules["stable_pretraining"] = ModuleType("stable_pretraining")
-    sys.modules["stable_pretraining.utils"] = single
-    path = root / "stable_pretraining" / "methods" / "lejepa" / "modules.py"
-    spec = spec_from_file_location("independent_sigreg", path)
-    assert spec is not None and spec.loader is not None
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.SlicedEppsPulley
+    package = "stable_pretraining.methods.lejepa"
+    folder = root / "stable_pretraining" / "methods" / "lejepa"
+    for name, contents in (
+        ("stable_pretraining", {}),
+        ("stable_pretraining.utils", {"distributed": helpers}),
+        ("stable_pretraining.methods", {}),
+        ("stable_pretraining.methods._common", {"_get_views_by_prefix": None}),
+        (package, {"__path__": [str(folder)]}),
+    ):
+        module = ModuleType(name)
+        vars(module).update(contents)
+        sys.modules[name] = module
+    return (
+        import_module(f"{package}.modules").SlicedEppsPulley,
+        import_module(f"{package}.forward")._lejepa_loss,
+    )
 
 
 def pair_parameters(theirs: Any, ours: Any) -> Iterator[tuple[Tensor, Tensor]]:
     """Match the parameters of both models.
 
     Args:
-        theirs: Model of the authors.
-        ours: Our model with a class token.
+        theirs: Reference model.
+        ours: Our model.
 
     Yields:
-        Pairs of parameters, all but the position embeddings.
+        Pairs of parameters.
     """
     backbone, encoder = theirs.backbone, ours.encoder
-    yield backbone.cls_token, encoder.class_token
+    yield backbone.pos_embed, encoder.pos_embed
     for left, right in (
         (backbone.patch_embed.proj, encoder.patch_embed.proj),
         (backbone.norm, encoder.norm),
-        (backbone.head, ours.class_head),
         (theirs.proj, ours.projector),
         *(
             (left.get_submodule(name), right.get_submodule(name))
@@ -149,27 +197,40 @@ def pair_parameters(theirs: Any, ours: Any) -> Iterator[tuple[Tensor, Tensor]]:
         yield from zip(left.parameters(), right.parameters(), strict=True)
 
 
-def compare_training(arm: Any, authors: dict[str, Any]) -> list[dict[str, Any]]:
+def configure(arm: Any) -> tuple[Any, TrainingConfig]:
+    """Build the configurations of an arm.
+
+    Args:
+        arm: Arm of the study.
+
+    Returns:
+        The configuration of the model and of the training.
+    """
+    folders = ["--experiment_name", "x", "--path_to_data", "x", "--working_directory", "x"]
+    args = build_parser().parse_args(["train", arm.variant, *arm.flags, *folders])
+    config = get_recipe(arm.variant).config_from_args(args)
+    return config, config_from_args(TrainingConfig, args)
+
+
+def compare_training(
+    arm: Any, epochs: int, root: Path, combine: Callable[..., Any]
+) -> list[dict[str, Any]]:
     """Take the same optimizer steps with both implementations.
 
     Args:
         arm: Arm of the study, whose flags configure our model.
-        authors: Loaded code of the authors.
+        epochs: Length of the schedule.
+        root: Clone of the LeJEPA repository.
+        combine: Function of stable-pretraining that combines the terms of the loss.
 
     Returns:
         Rows for the loss, the gradients, the schedule, and the initial weights.
     """
-    folders = ["--experiment_name", "x", "--path_to_data", "x", "--working_directory", "x"]
-    args = build_parser().parse_args(["train", arm.variant, *arm.flags, *folders])
-    recipe = get_recipe(arm.variant)
-    config: Any = recipe.config_from_args(args)
-    training = config_from_args(TrainingConfig, args)
-    if training.max_grad_norm is not None:
-        raise SystemExit(f"arm {arm.name} clips gradients, which this comparison does not do")
-
+    config, training = configure(arm)
+    config = replace(config, encoder=replace(config.encoder, drop_path=0.0))
     torch.manual_seed(0)
-    theirs = authors["ViTEncoder"](proj_dim=config.projector.output_dim)
-    ours: Any = recipe.build_model(config)
+    theirs = Reference(config)
+    ours: Any = get_recipe(arm.variant).build_model(config)
     pairs = list(pair_parameters(theirs, ours))
     counts = [
         sum(param.numel() for param in params)
@@ -188,49 +249,32 @@ def compare_training(arm: Any, authors: dict[str, Any]) -> list[dict[str, Any]]:
     with torch.no_grad():
         for left, right in pairs:
             right.copy_(left)
-        ours.encoder.class_position.copy_(theirs.backbone.pos_embed[:, :1])
-        ours.encoder.pos_embed.copy_(theirs.backbone.pos_embed[:, 1:])
-    for module in (*theirs.modules(), *ours.modules()):
-        if type(module).__name__ == "DropPath":
-            for name in ("drop_prob", "p"):
-                if hasattr(module, name):
-                    setattr(module, name, 0.0)
 
     steps_per_epoch = 9469 // training.per_gpu_batch_size
-    warmup, total = steps_per_epoch * training.warmup_epochs, steps_per_epoch * training.epochs
-    their_optimizer = torch.optim.AdamW(theirs.parameters(), lr=2e-3, weight_decay=5e-2)
+    warmup, total = steps_per_epoch * training.warmup_epochs, steps_per_epoch * epochs
+    peak, betas = 5e-4, (0.9, training.adam_beta2)
+    their_optimizer = torch.optim.AdamW(
+        theirs.parameters(), lr=peak, betas=betas, weight_decay=5e-2
+    )
     our_optimizer = torch.optim.AdamW(
         ours.trainable_parameters(),
         lr=training.start_lr,
-        betas=(0.9, training.adam_beta2),
+        betas=betas,
         weight_decay=training.start_weight_decay,
     )
     scheduler = SequentialLR(
         their_optimizer,
         [
-            LinearLR(their_optimizer, start_factor=0.01, total_iters=steps_per_epoch),
-            CosineAnnealingLR(their_optimizer, T_max=total - steps_per_epoch, eta_min=1e-3),
+            LinearLR(their_optimizer, training.start_lr / peak, total_iters=warmup),
+            CosineAnnealingLR(their_optimizer, T_max=total - warmup, eta_min=peak / 1000),
         ],
-        milestones=[steps_per_epoch],
+        milestones=[warmup],
     )
-    sigreg = authors["SIGReg"]().double()
-    draw, views = torch.randn, config.views.num_large
-    for step in range(STEPS):
-        batch = torch.randn(BATCH_SIZE, views, 3, config.image_size, config.image_size)
-        _, projected = theirs(batch)
-        directions = config.sigreg._directions(projected, step)
-        torch.randn = lambda *shape, **options: directions.clone()  # noqa: B023
-        penalty = sigreg(projected)
-        torch.randn = draw
-        distance = (projected.mean(0) - projected).square().mean()
-        their_loss = penalty * 0.02 + distance * 0.98
-        our_loss = ours(LeJEPABatch(batch, None))
-        for optimizer, loss in ((their_optimizer, their_loss), (our_optimizer, our_loss)):
-            optimizer.zero_grad()
-            loss.backward()
-        rows.append(_row("loss", f"loss at step {step}", our_loss.item(), their_loss.item()))
-        rows += _compare_gradients(pairs, step)
-
+    sigreg = load_authors_sigreg(root, config.sigreg)
+    weight, views = config.sigreg_weight, config.views
+    limit = math.inf if training.max_grad_norm is None else training.max_grad_norm
+    independent = []
+    for step in range(total):
         rate = learning_rate_at(
             step,
             warmup_steps=warmup,
@@ -239,74 +283,101 @@ def compare_training(arm: Any, authors: dict[str, Any]) -> list[dict[str, Any]]:
             peak_lr=training.learning_rate,
             final_lr=training.final_lr,
         )
-        for group in our_optimizer.param_groups:
-            group["lr"] = rate
-        their_optimizer.step()
-        our_optimizer.step()
-        ours.on_step_end(step, total)
-        rows.append(
-            _row("schedule", f"LR at step {step}", rate, their_optimizer.param_groups[0]["lr"])
-        )
-        scheduler.step()
-    for step in range(STEPS, total):
-        if step % (total // 20) == 0 or step in (steps_per_epoch, total - 1):
-            rate = learning_rate_at(
-                step,
-                warmup_steps=warmup,
-                total_steps=total,
-                start_lr=training.start_lr,
-                peak_lr=training.learning_rate,
-                final_lr=training.final_lr,
-            )
-            rows.append(
-                _row("schedule", f"LR at step {step}", rate, their_optimizer.param_groups[0]["lr"])
-            )
+        if step < STEPS or step % (total // 20) == 0 or step in (warmup, total - 1):
+            their_rate = their_optimizer.param_groups[0]["lr"]
+            rows.append(_row("schedule", f"LR at step {step}", rate, their_rate))
         their_optimizer.zero_grad()
+        if step < STEPS:
+            large = torch.randn(BATCH_SIZE, views.num_large, 3, *[config.image_size] * 2)
+            small = torch.randn(BATCH_SIZE, views.num_small, 3, *[views.small_size] * 2)
+            embeddings = theirs([large, small])
+            penalty = sigreg(embeddings)
+            center = embeddings[: views.num_large].mean(0)
+            distance = (center - embeddings).square().mean()
+            their_loss = (1 - weight) * distance + weight * penalty
+            our_loss = ours(LeJEPABatch(large, small))
+            their_loss.backward()
+            our_optimizer.zero_grad()
+            our_loss.backward()
+            rows.append(_row("loss", f"loss at step {step}", our_loss.item(), their_loss.item()))
+            rows += _compare_gradients(pairs, step)
+
+            value = penalty.item()
+            other = combine(embeddings.detach(), views.num_large, lambda _, value=value: value, 0.5)
+            terms = ours._metrics
+            both = terms["prediction_loss"] + 0.5 * terms["sigreg"]
+            independent.append(
+                _row("loss", f"sum of both terms at step {step}", both.item(), other[0].item())
+            )
+
+            for group in our_optimizer.param_groups:
+                group["lr"] = rate
+            nn.utils.clip_grad_norm_(theirs.parameters(), limit)
+            nn.utils.clip_grad_norm_(ours.trainable_parameters(), limit)
+            our_optimizer.step()
+            ours.on_step_end(step, total)
         their_optimizer.step()
         scheduler.step()
-    decay = their_optimizer.param_groups[0]["weight_decay"]
-    rows.append(_row("schedule", "first weight decay", training.start_weight_decay, decay))
-    rows.append(_row("schedule", "last weight decay", training.final_weight_decay, decay))
-    return [{**row, "arm": arm.name, "against": "official_code"} for row in rows]
+    rows.append(_row("schedule", "first weight decay", training.start_weight_decay, 5e-2))
+    rows.append(_row("schedule", "last weight decay", training.final_weight_decay, 5e-2))
+    return [{**row, "arm": arm.name, "against": "official_code"} for row in rows] + [
+        {**row, "arm": arm.name, "against": "independent_code"} for row in independent
+    ]
 
 
-def compare_crops(arm: Any, authors: dict[str, Any], images: Path) -> list[dict[str, Any]]:
-    """Compare the statistics of random crops.
+def compare_crops(arm: Any, images: Path) -> list[dict[str, Any]]:
+    """Compare the statistics of random crops with those that the authors' README describes.
 
     Args:
         arm: Arm of the study, whose flags configure our crops.
-        authors: Loaded code of the authors.
         images: The 160 px Imagenette.
 
     Returns:
-        One row per statistic.
+        One row per statistic and crop size.
     """
-    folders = ["--experiment_name", "x", "--path_to_data", "x", "--working_directory", "x"]
-    args = build_parser().parse_args(["train", arm.variant, *arm.flags, *folders])
-    config: Any = get_recipe(arm.variant).config_from_args(args)
+    config, _ = configure(arm)
+    crops = MultiCrop(config.image_size, config.views)
     files = sorted((images / "train").glob("*/*"))
     pictures = [
         Image.open(path).convert("RGB") for path in files[:: max(1, len(files) // CROP_IMAGES)]
     ]
-    measured = []
-    for transform in (MultiCrop(config.image_size, config.views).large, authors["aug"]):
-        torch.manual_seed(0)
-        crops = torch.stack([transform(item) for item in pictures for _ in range(CROPS_PER_IMAGE)])
-        edges = (crops[..., 1:] - crops[..., :-1]).abs().mean()
-        measured.append(
-            {
-                "crop contrast": crops.std((2, 3)).mean().item(),
-                "crop detail": edges.item(),
-                "spread of crop brightness": crops.mean((1, 2, 3)).std().item(),
-                "crop second moment": crops.square().mean().item(),
-            }
+    rows = []
+    for name, ours, size, scale in (
+        ("large", crops.large, config.image_size, (0.3, 1.0)),
+        ("small", crops.small, config.views.small_size, (0.05, 0.3)),
+    ):
+        theirs = v2.Compose(
+            [
+                v2.RandomResizedCrop(size, scale),
+                v2.RandomHorizontalFlip(),
+                v2.RandomApply([v2.ColorJitter(0.4, 0.4, 0.2, 0.1)], p=0.8),
+                v2.RandomGrayscale(0.2),
+                v2.RandomApply([v2.GaussianBlur(7, (0.1, 2.0))], p=0.5),
+                v2.RandomSolarize(128, 0.2),
+                v2.ToImage(),
+                v2.ToDtype(torch.get_default_dtype(), scale=True),
+                v2.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+            ]
         )
-    ours, theirs = measured
-    return [
-        {**_row("inputs", name, ours[name], theirs[name])}
-        | {"arm": arm.name, "against": "official_code"}
-        for name in ours
-    ]
+        measured = []
+        for transform in (ours, theirs):
+            torch.manual_seed(0)
+            batch = torch.stack(
+                [transform(item) for item in pictures for _ in range(CROPS_PER_IMAGE)]
+            )
+            measured.append(
+                {
+                    "contrast": batch.std((2, 3)).mean().item(),
+                    "detail": (batch[..., 1:] - batch[..., :-1]).abs().mean().item(),
+                    "spread of brightness": batch.mean((1, 2, 3)).std().item(),
+                    "second moment": batch.square().mean().item(),
+                }
+            )
+        rows += [
+            _row("inputs", f"{name} crops: {key}", value, measured[1][key])
+            for key, value in measured[0].items()
+        ]
+    return [{**row, "arm": arm.name, "against": "official_code"} for row in rows]
 
 
 def compare_sigreg(arm: Any, independent: Any) -> list[dict[str, Any]]:
@@ -319,9 +390,7 @@ def compare_sigreg(arm: Any, independent: Any) -> list[dict[str, Any]]:
     Returns:
         A row for the value and one for the size of its gradient.
     """
-    folders = ["--experiment_name", "x", "--path_to_data", "x", "--working_directory", "x"]
-    args = build_parser().parse_args(["train", arm.variant, *arm.flags, *folders])
-    config: Any = get_recipe(arm.variant).config_from_args(args)
+    config, _ = configure(arm)
     settings = config.sigreg
     second = independent(
         num_slices=settings.num_directions,
@@ -416,13 +485,12 @@ def main() -> None:
     torch.set_default_dtype(torch.float64)
     torch.Tensor.float = torch.Tensor.double
     study = Study(Path(__file__).parent)
-    authors = load_authors_code(args.lejepa)
-    independent = load_independent_sigreg(args.stable_pretraining)
+    second_sigreg, combine = load_independent_code(args.stable_pretraining)
     rows: list[dict[str, Any]] = []
     for arm in study.plan.tuned_arms:
-        rows += compare_training(arm, authors)
-        rows += compare_crops(arm, authors, args.images)
-        rows += compare_sigreg(arm, independent)
+        rows += compare_training(arm, study.plan.confirm_epochs, args.lejepa, combine)
+        rows += compare_crops(arm, args.images)
+        rows += compare_sigreg(arm, second_sigreg)
     for row in rows:
         gap = relative_gap(row["ours"], row["reference"])
         mark = "ok" if gap <= study.plan.tolerances[row["part"]] else "OFF"
@@ -438,7 +506,7 @@ def main() -> None:
             rows,
             command="uv run studies/lejepa-imagenette/compare.py --lejepa LEJEPA "
             "--stable_pretraining STABLE_PRETRAINING --images IMAGENETTE_160",
-            reference=f"https://github.com/rbalestr-lab/lejepa at {LEJEPA_COMMIT}, MINIMAL.md",
+            reference=f"https://github.com/rbalestr-lab/lejepa at {LEJEPA_COMMIT}",
             differences=DIFFERENCES,
             not_checked=NOT_CHECKED,
         )
