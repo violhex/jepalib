@@ -1,5 +1,4 @@
 import hashlib
-import importlib.util
 import subprocess
 import sys
 import tarfile
@@ -8,19 +7,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
-
-SCRIPT = Path(__file__).parents[1] / "scripts" / "vast.py"
-
-
-@pytest.fixture
-def vast(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    spec = importlib.util.spec_from_file_location("vast", SCRIPT)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "vast", module)
-    spec.loader.exec_module(module)
-    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
-    return module
+from conftest import VAST_SCRIPT
 
 
 class FakeVast:
@@ -129,7 +116,18 @@ def test_gone_offers_do_not_count_as_tries(
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast, "rent", rent)
     monkeypatch.setattr(vast, "watch", lambda *args: 0)
-    argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
+    argv = [
+        "--output",
+        str(tmp_path),
+        "run",
+        "--name",
+        "a",
+        "--commit",
+        "abc",
+        "--exploratory",
+        "--",
+        "job.sh",
+    ]
     assert vast.main(argv) == 0
 
 
@@ -173,7 +171,18 @@ def test_next_machine_is_tried_after_a_failed_start(
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast, "rent", rent)
     monkeypatch.setattr(vast, "watch", watch)
-    argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
+    argv = [
+        "--output",
+        str(tmp_path),
+        "run",
+        "--name",
+        "a",
+        "--commit",
+        "abc",
+        "--exploratory",
+        "--",
+        "job.sh",
+    ]
     assert vast.main(argv) == 0
     assert tried == [2, 1]
 
@@ -227,7 +236,7 @@ def test_dataset_is_only_unpacked_with_the_right_hash(tmp_path: Path, intact: bo
     link.write_text(f'url = "{archive.as_uri()}"')
     target = tmp_path / "dataset"
     result = subprocess.run(
-        ["bash", SCRIPT.with_name("fetch_dataset.sh"), link, digest, target],
+        ["bash", VAST_SCRIPT.with_name("fetch_dataset.sh"), link, digest, target],
         env={"PATH": "/usr/bin:/bin", "RETRY_WAIT": "0"},
         capture_output=True,
         timeout=60,

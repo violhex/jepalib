@@ -1,0 +1,718 @@
+"""Rules that decide whether a study may take its next step.
+
+A study is a folder with a plan and one file of evidence per step. Every file names the code it was
+made with and a digest of everything before it, so changing the plan, the code, or earlier evidence
+makes the later steps count as not done. Nothing is marked as done by hand: the status is worked out
+from the files each time.
+
+This module only needs the standard library, because scripts/vast.py loads it without PyTorch.
+"""
+
+import hashlib
+import json
+import math
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from itertools import combinations
+from pathlib import Path
+from statistics import fmean
+from typing import Any
+
+MATCH_PARTS = ("loss", "gradients", "inputs", "schedule")
+MIN_CONFIRM_SEEDS = 3
+MIN_TRIALS = 10
+SIGNIFICANCE = 0.05
+METRICS = ("knn_top1", "linear_top1")
+SOURCES = ("paper", "official_code", "independent_code")
+PLANNED_FLAGS = ("--epochs", "--seed", "--path_to_data", "--working_directory", "--experiment_name")
+DIGEST = re.compile(r"[0-9a-f]{16}")
+
+
+class StudyError(RuntimeError):
+    """Raised when a study may not take a step."""
+
+
+class Step(StrEnum):
+    """Steps of a study, in the order they must happen."""
+
+    MATCH = "match"
+    MATCH_REVIEW = "match_review"
+    SHORT = "short"
+    SWEEP = "sweep"
+    CONFIRM = "confirm"
+    FINAL_REVIEW = "final_review"
+
+
+STEPS = tuple(Step)
+RENTED_STEPS = (Step.SHORT, Step.SWEEP, Step.CONFIRM)
+REVIEW_CRITERIA: Mapping[Step, Mapping[str, str]] = {
+    Step.MATCH_REVIEW: {
+        "sources_read": "The paper and the official code were read, not only the notes about them",
+        "comparison_rerun": "The comparison was run again and gave the same numbers",
+        "differences_complete": "No difference from the official code is missing from the list",
+        "plan_is_fair": "Every arm gets the same trials, data, and scoring, or the plan says not",
+    },
+    Step.FINAL_REVIEW: {
+        "numbers_recomputed": "The reported numbers follow from the raw run files",
+        "seeds_are_new": "The confirmation seeds were not used to choose the settings",
+        "tuning_is_equal": "Every tuned arm had the same number of trials on the dev split",
+        "limits_stated": "The report states what was not tuned, not checked, or not comparable",
+    },
+}
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Arm:
+    """One side of the comparison.
+
+    Attributes:
+        name: Name of the arm.
+        variant: Registered name of the variant.
+        flags: Command-line flags of the settings that the arm starts from.
+        untuned_because: Why the arm is not tuned, or None if it is.
+        scores: Scores of earlier runs by metric and seed. Only an untuned arm may have them.
+        source: Where those earlier runs are recorded.
+    """
+
+    name: str
+    variant: str
+    flags: tuple[str, ...] = ()
+    untuned_because: str | None = None
+    scores: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    source: str | None = None
+
+    @property
+    def tuned(self) -> bool:
+        """Whether the arm goes through the sweep."""
+        return self.untuned_because is None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Plan:
+    """What a study asks and how it will decide, fixed before the first run.
+
+    Attributes:
+        question: What the study should answer.
+        author: Who wrote the plan. Reviews must come from someone else.
+        metric: Score on the val split that decides the comparison.
+        min_gain: Smallest difference in that score that matters.
+        arms: Sides of the comparison, at least one of them tuned.
+        sources: Where the paper, the official code, and an independent implementation are.
+        no_independent_code_because: Why the last of those is missing, if it is.
+        tolerances: Largest relative gap to the reference for every part of the comparison.
+        trials: Sweep trials for every tuned arm.
+        sweep_epochs: Epochs of every trial.
+        sweep_seeds: Seeds of every trial.
+        short_epochs: Epochs of the short test.
+        confirm_epochs: Epochs of the confirmation runs.
+        confirm_seeds: Seeds of the confirmation runs, none of them used before.
+        tuning_images: Number of images by split that the short test and the sweep use.
+        confirm_images: Number of images by split that the confirmation uses.
+        scored_per_class: Labelled images per class that the scores use, by split.
+        min_embedding_std: Lowest spread of the features that does not count as collapse.
+        min_effective_rank: Lowest effective rank that does not count as collapse.
+        script: Script of the repository that runs a training step on a rented machine.
+        max_cost: Highest cost in dollars of every rented step.
+        max_hours: Longest rental in hours of every rented step.
+        known_limits: What readers of the result should know.
+    """
+
+    question: str
+    author: str
+    metric: str
+    min_gain: float
+    arms: tuple[Arm, ...]
+    sources: Mapping[str, str]
+    tolerances: Mapping[str, float]
+    trials: int
+    sweep_epochs: int
+    sweep_seeds: tuple[int, ...]
+    short_epochs: int
+    confirm_epochs: int
+    confirm_seeds: tuple[int, ...]
+    tuning_images: Mapping[str, int]
+    confirm_images: Mapping[str, int]
+    scored_per_class: Mapping[str, int]
+    min_embedding_std: float
+    min_effective_rank: float
+    script: str
+    max_cost: Mapping[str, float]
+    max_hours: Mapping[str, float]
+    no_independent_code_because: str | None = None
+    known_limits: tuple[str, ...] = ()
+
+    @property
+    def tuned_arms(self) -> tuple[Arm, ...]:
+        """Arms that go through the sweep."""
+        return tuple(arm for arm in self.arms if arm.tuned)
+
+    @property
+    def arms_to_run(self) -> tuple[Arm, ...]:
+        """Arms that the confirmation trains, which leaves out those with earlier scores."""
+        return tuple(arm for arm in self.arms if not arm.scores)
+
+    def problems(self) -> list[str]:
+        """List what is missing from the plan.
+
+        Returns:
+            One sentence per problem.
+        """
+        found = []
+        if not self.question.strip() or not self.author.strip():
+            found.append("the plan needs a question and an author")
+        if self.metric not in METRICS:
+            found.append(f"metric must be one of {', '.join(METRICS)}")
+        if self.min_gain <= 0:
+            found.append("min_gain must be positive")
+        names = [arm.name for arm in self.arms]
+        if len(names) < 2 or len(set(names)) != len(names):
+            found.append("the plan needs at least two arms with different names")
+        if not self.tuned_arms:
+            found.append("at least one arm must be tuned")
+        for arm in self.arms:
+            if taken := [flag for flag in arm.flags if flag.split("=")[0] in PLANNED_FLAGS]:
+                found.append(f"arm {arm.name} must leave {', '.join(taken)} to the plan")
+            if arm.untuned_because is not None and not arm.untuned_because.strip():
+                found.append(f"arm {arm.name} needs a reason for not being tuned")
+            if arm.scores and arm.tuned:
+                found.append(f"arm {arm.name} is tuned, so it cannot bring earlier scores")
+            if arm.scores and not arm.source:
+                found.append(f"arm {arm.name} needs the source of its earlier scores")
+            if arm.scores and any(
+                len(arm.scores.get(name, {})) < MIN_CONFIRM_SEEDS for name in METRICS
+            ):
+                found.append(f"arm {arm.name} needs {MIN_CONFIRM_SEEDS} earlier seeds per metric")
+        for name in SOURCES:
+            excused = name == "independent_code" and self.no_independent_code_because
+            if not self.sources.get(name, "").strip() and not excused:
+                found.append(f"the plan needs the source {name}")
+        for part in MATCH_PARTS:
+            if not self.tolerances.get(part, 0) > 0:
+                found.append(f"the plan needs a positive tolerance for {part}")
+        if self.trials < MIN_TRIALS:
+            found.append(f"a sweep needs at least {MIN_TRIALS} trials")
+        if min(self.sweep_epochs, self.short_epochs, self.confirm_epochs) < 1:
+            found.append("every step needs at least one epoch")
+        if not self.sweep_seeds or len(set(self.confirm_seeds)) < MIN_CONFIRM_SEEDS:
+            found.append(f"the plan needs sweep seeds and {MIN_CONFIRM_SEEDS} confirmation seeds")
+        used = set(self.sweep_seeds) | {
+            int(seed) for arm in self.arms for scores in arm.scores.values() for seed in scores
+        }
+        if used & set(self.confirm_seeds):
+            found.append("confirmation seeds must not appear in the sweep or in earlier runs")
+        for name, images, splits in (
+            ("tuning_images", self.tuning_images, ("train", "dev")),
+            ("confirm_images", self.confirm_images, ("train", "val")),
+            ("scored_per_class", self.scored_per_class, ("train", "dev", "val")),
+        ):
+            if any(images.get(split, 0) < 1 for split in splits):
+                found.append(f"{name} needs {', '.join(splits)}")
+        for step in RENTED_STEPS:
+            if not self.max_cost.get(step, 0) > 0 or not self.max_hours.get(step, 0) > 0:
+                found.append(f"the plan needs max_cost and max_hours for {step}")
+        return found
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StepStatus:
+    """Whether a step is done.
+
+    Attributes:
+        step: The step.
+        problems: Why its evidence does not count, or an empty list.
+        exists: Whether there is evidence at all.
+    """
+
+    step: Step
+    problems: list[str]
+    exists: bool
+
+    @property
+    def passed(self) -> bool:
+        """Whether the next step may start."""
+        return self.exists and not self.problems
+
+
+class Study:
+    """A study folder."""
+
+    def __init__(self, root: Path, code: str | None = None) -> None:
+        """Read the plan.
+
+        Args:
+            root: Folder with plan.json.
+            code: Digest of the code in use, or None to compute it.
+
+        Raises:
+            StudyError: If the plan is missing or incomplete.
+        """
+        self.root = root
+        self.code = code if code is not None else digest_code()
+        self.plan = read_plan(root / "plan.json")
+
+    def path(self, step: Step) -> Path:
+        """Locate the evidence of a step.
+
+        Args:
+            step: The step.
+
+        Returns:
+            The file, which may not exist.
+        """
+        return self.root / f"{step}.json"
+
+    def before(self, step: Step) -> str:
+        """Hash the plan and the evidence of all earlier steps.
+
+        Args:
+            step: The step.
+
+        Returns:
+            The digest that the evidence of the step must carry.
+        """
+        digest = hashlib.sha256(_canonical(self.root / "plan.json"))
+        for earlier in STEPS[: STEPS.index(step)]:
+            path = self.path(earlier)
+            digest.update(_canonical(path) if path.exists() else b"missing")
+        return digest.hexdigest()[:16]
+
+    def stamp(self, step: Step) -> dict[str, str]:
+        """Describe what new evidence builds on.
+
+        Args:
+            step: Step that the evidence is for.
+
+        Returns:
+            The fields that tie the evidence to the study.
+        """
+        return {"step": step, "code": self.code, "after": self.before(step)}
+
+    def read(self, step: Step) -> dict[str, Any]:
+        """Read the evidence of a step.
+
+        Args:
+            step: The step.
+
+        Returns:
+            The content of the file.
+        """
+        evidence: dict[str, Any] = json.loads(self.path(step).read_text(encoding="utf-8"))
+        return evidence
+
+    def status(self) -> list[StepStatus]:
+        """Work out which steps are done.
+
+        Returns:
+            One status per step, in order.
+        """
+        statuses: list[StepStatus] = []
+        for step in STEPS:
+            if not self.path(step).exists():
+                statuses.append(StepStatus(step=step, problems=[], exists=False))
+                continue
+            try:
+                evidence = self.read(step)
+                problems = self._stamp_problems(step, evidence)
+                problems += _CHECKS[step](self, evidence)
+            except (KeyError, TypeError, ValueError, AttributeError) as error:
+                problems = [f"the file cannot be read as evidence: {error!r}"]
+            blocked = next((status.step for status in statuses if not status.passed), None)
+            if blocked is not None:
+                problems.insert(0, f"{blocked} has not passed")
+            statuses.append(StepStatus(step=step, problems=problems, exists=True))
+        return statuses
+
+    def require_ready(self, step: Step) -> None:
+        """Check that a step may start.
+
+        Args:
+            step: Step about to start.
+
+        Raises:
+            StudyError: If an earlier step has not passed, or if the step already has evidence.
+        """
+        for status in self.status():
+            if status.step == step:
+                if status.exists:
+                    raise StudyError(f"{step} already has evidence, set it aside with redo first")
+                return
+            if not status.passed:
+                reason = "; ".join(status.problems) or "it has no evidence yet"
+                raise StudyError(f"{step} may not start, because {status.step} is open: {reason}")
+
+    def best_params(self, arm: Arm) -> dict[str, dict[str, float]]:
+        """Look up the best setting of a sweep.
+
+        Args:
+            arm: A tuned arm.
+
+        Returns:
+            The values of the swept fields, grouped as in the search space.
+        """
+        best = _best_trial(self.read(Step.SWEEP)["arms"][arm.name]["trials"])
+        params: dict[str, dict[str, float]] = best["params"]
+        return params
+
+    def scores(self, arm: Arm) -> dict[str, list[float]]:
+        """Collect the scores of an arm on the val split.
+
+        Args:
+            arm: The arm.
+
+        Returns:
+            One score per seed for every metric.
+        """
+        if arm.scores:
+            return {name: list(arm.scores[name].values()) for name in METRICS}
+        runs = self.read(Step.CONFIRM)["arms"][arm.name]["runs"]
+        return {name: [run["trained"][name] for run in runs] for name in METRICS}
+
+    def _stamp_problems(self, step: Step, evidence: Mapping[str, Any]) -> list[str]:
+        """Check that evidence belongs to the study as it is now.
+
+        Args:
+            step: Step of the evidence.
+            evidence: Content of the file.
+
+        Returns:
+            One sentence per problem.
+        """
+        found = []
+        if evidence["step"] != step:
+            found.append(f"this is evidence for {evidence['step']}")
+        if evidence["code"] != self.code:
+            found.append(f"it was made with other code ({evidence['code']}, now {self.code})")
+        if evidence["after"] != self.before(step):
+            found.append("the plan or an earlier step changed after it was made")
+        return found
+
+
+def read_plan(path: Path) -> Plan:
+    """Read and check a plan.
+
+    Args:
+        path: The plan.json of a study.
+
+    Returns:
+        The plan.
+
+    Raises:
+        StudyError: If the plan is missing, has unknown fields, or is incomplete.
+    """
+    try:
+        record: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        record["arms"] = tuple(
+            Arm(**{**arm, "flags": tuple(arm.get("flags", ()))}) for arm in record["arms"]
+        )
+        for name in ("sweep_seeds", "confirm_seeds", "known_limits"):
+            record[name] = tuple(record.get(name, ()))
+        plan = Plan(**record)
+        problems = plan.problems()
+    except FileNotFoundError as error:
+        raise StudyError(f"{path} does not exist") from error
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise StudyError(f"{path} is not a valid plan: {error}") from error
+    if problems:
+        raise StudyError(f"{path} is incomplete: " + "; ".join(problems))
+    return plan
+
+
+def digest_code() -> str:
+    """Hash the source code that decides results, which is all of the package but this folder.
+
+    Returns:
+        A short hash, the same on Windows and Linux.
+    """
+    root = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py"), key=lambda path: path.relative_to(root).as_posix()):
+        name = path.relative_to(root).as_posix()
+        if not name.startswith("study/"):
+            digest.update(name.encode())
+            digest.update(path.read_text(encoding="utf-8").encode())
+    return digest.hexdigest()[:16]
+
+
+def permutation_p_value(candidate: Sequence[float], reference: Sequence[float]) -> float:
+    """Compute how often shuffled labels give a mean at least this much higher.
+
+    Args:
+        candidate: Scores expected to be higher.
+        reference: Scores to compare with.
+
+    Returns:
+        The one-sided p-value of an exact permutation test. With three seeds each it is at least
+        0.05, which needs every candidate above every reference.
+    """
+    scores = [*candidate, *reference]
+    observed = math.fsum(candidate)
+    sums = [math.fsum(group) for group in combinations(scores, len(candidate))]
+    return sum(total >= observed - 1e-12 for total in sums) / len(sums)
+
+
+def verdict(candidate: Sequence[float], reference: Sequence[float], min_gain: float) -> str:
+    """Say whether one arm is better than another.
+
+    Args:
+        candidate: Scores of the arm.
+        reference: Scores of the arm to compare with.
+        min_gain: Smallest difference that matters.
+
+    Returns:
+        Either better, worse, or no clear difference.
+    """
+    gain = fmean(candidate) - fmean(reference)
+    limit = SIGNIFICANCE + 1e-9
+    if gain >= min_gain and permutation_p_value(candidate, reference) <= limit:
+        return "better"
+    if -gain >= min_gain and permutation_p_value(reference, candidate) <= limit:
+        return "worse"
+    return "no clear difference"
+
+
+def relative_gap(ours: float, reference: float) -> float:
+    """Measure how far a number is from its reference.
+
+    Args:
+        ours: Number from this package.
+        reference: Number from the reference implementation.
+
+    Returns:
+        The gap relative to the reference, or infinity if either is not finite.
+    """
+    if not math.isfinite(ours) or not math.isfinite(reference):
+        return math.inf
+    return abs(ours - reference) / max(abs(reference), 1e-12)
+
+
+def _check_match(study: Study, evidence: Mapping[str, Any]) -> list[str]:
+    """Check the side by side comparison with the reference code.
+
+    Args:
+        study: The study.
+        evidence: Content of match.json.
+
+    Returns:
+        One sentence per problem.
+    """
+    found = []
+    for name in ("command", "reference"):
+        if not str(evidence[name]).strip():
+            found.append(f"{name} is empty")
+    for name in ("differences", "not_checked"):
+        if not isinstance(evidence[name], list):
+            found.append(f"{name} must be a list, even if it is empty")
+    rows = evidence["rows"]
+    for arm in study.plan.tuned_arms:
+        for part in MATCH_PARTS:
+            if not any(
+                row["arm"] == arm.name and row["part"] == part and row["against"] == "official_code"
+                for row in rows
+            ):
+                found.append(f"{arm.name}: {part} was not compared with the official code")
+        if not study.plan.no_independent_code_because and not any(
+            row["arm"] == arm.name and row["against"] == "independent_code" for row in rows
+        ):
+            found.append(f"{arm.name}: nothing was compared with the independent code")
+    for row in rows:
+        gap = relative_gap(row["ours"], row["reference"])
+        if gap > study.plan.tolerances[row["part"]]:
+            found.append(
+                f"{row['arm']}: {row['name']} is {row['ours']:g} instead of {row['reference']:g}"
+            )
+    return found
+
+
+def _check_review(study: Study, evidence: Mapping[str, Any]) -> list[str]:
+    """Check that someone else approved every criterion.
+
+    Args:
+        study: The study.
+        evidence: Content of a review.
+
+    Returns:
+        One sentence per problem.
+    """
+    found = []
+    reviewer = str(evidence["reviewer"]).strip()
+    if not reviewer or reviewer.casefold() == study.plan.author.strip().casefold():
+        found.append("the reviewer must be named and must not be the author of the plan")
+    for name in REVIEW_CRITERIA[Step(evidence["step"])]:
+        answer = evidence["criteria"].get(name, {})
+        if answer.get("passed") is not True:
+            found.append(f"{name} did not pass: {answer.get('evidence') or 'no answer'}")
+        elif not str(answer.get("evidence", "")).strip():
+            found.append(f"{name} passed without evidence")
+    return found
+
+
+def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
+    """Check that a short run learns, does not collapse, and fits the budget.
+
+    Args:
+        study: The study.
+        evidence: Content of short.json.
+
+    Returns:
+        One sentence per problem.
+    """
+    plan = study.plan
+    found = _data_problems(evidence["data"], plan.tuning_images)
+    for arm in plan.tuned_arms:
+        run = evidence["arms"][arm.name]["run"]
+        losses, trained = run["losses"], run["trained"]
+        if len(losses) != plan.short_epochs or not all(map(math.isfinite, losses)):
+            found.append(f"{arm.name}: the loss is not finite for all {plan.short_epochs} epochs")
+        elif len(losses) > 1 and losses[-1] >= losses[0]:
+            found.append(f"{arm.name}: the loss did not fall")
+        if not trained["embedding_std"] >= plan.min_embedding_std:
+            found.append(f"{arm.name}: embedding_std is {trained['embedding_std']:.3g}")
+        if not trained["effective_rank"] >= plan.min_effective_rank:
+            found.append(f"{arm.name}: effective_rank is {trained['effective_rank']:.3g}")
+        if evidence["arms"][arm.name]["sweep_trials"] < 1:
+            found.append(f"{arm.name}: the sweep itself was not tried")
+    runs = {name: result["run"] for name, result in evidence["arms"].items()}
+    hours = {
+        Step.SWEEP: sum(
+            _run_hours(runs[arm.name], plan.sweep_epochs) * plan.trials * len(plan.sweep_seeds)
+            for arm in plan.tuned_arms
+        ),
+        Step.CONFIRM: sum(
+            _run_hours(runs[arm.name], plan.confirm_epochs) * len(plan.confirm_seeds)
+            for arm in plan.arms_to_run
+        ),
+    }
+    for step, needed in hours.items():
+        if needed > plan.max_hours[step]:
+            found.append(
+                f"{step} would take {needed:.1f} h, the plan allows {plan.max_hours[step]}"
+            )
+    return found
+
+
+def _run_hours(run: Mapping[str, Any], epochs: int) -> float:
+    """Predict how long a longer run takes, scored before and after training.
+
+    Args:
+        run: A short run.
+        epochs: Number of epochs of the longer run.
+
+    Returns:
+        The time in hours.
+    """
+    seconds: float = epochs * run["seconds_per_epoch"] + 2 * run["scoring_seconds"]
+    return seconds / 3600
+
+
+def _check_sweep(study: Study, evidence: Mapping[str, Any]) -> list[str]:
+    """Check that every tuned arm had all of its trials on the dev split.
+
+    Args:
+        study: The study.
+        evidence: Content of sweep.json.
+
+    Returns:
+        One sentence per problem.
+    """
+    plan = study.plan
+    found = _data_problems(evidence["data"], plan.tuning_images)
+    if evidence["data"] != study.read(Step.SHORT)["data"]:
+        found.append("the images are not those of the short test")
+    if evidence["split"] != "dev":
+        found.append(f"trials were ranked on {evidence['split']} instead of dev")
+    if evidence["epochs"] != plan.sweep_epochs or evidence["seeds"] != list(plan.sweep_seeds):
+        found.append("the epochs or seeds are not those of the plan")
+    for arm in plan.tuned_arms:
+        trials = evidence["arms"][arm.name]["trials"]
+        finished = [trial for trial in trials if math.isfinite(trial["metrics"]["knn_top1"])]
+        settings = {json.dumps(trial["params"], sort_keys=True) for trial in finished}
+        if len(finished) != plan.trials or len(settings) != plan.trials:
+            found.append(
+                f"{arm.name}: {len(settings)} different settings finished, "
+                f"the plan asks for {plan.trials}"
+            )
+    return found
+
+
+def _check_confirm(study: Study, evidence: Mapping[str, Any]) -> list[str]:
+    """Check that the best settings were trained again with new seeds and scored on val.
+
+    Args:
+        study: The study.
+        evidence: Content of confirm.json.
+
+    Returns:
+        One sentence per problem.
+    """
+    plan = study.plan
+    found = _data_problems(evidence["data"], plan.confirm_images)
+    if evidence["split"] != "val":
+        found.append(f"the scores are from {evidence['split']} instead of val")
+    if evidence["epochs"] != plan.confirm_epochs:
+        found.append(f"the runs have {evidence['epochs']} epochs instead of {plan.confirm_epochs}")
+    for arm in plan.arms_to_run:
+        result = evidence["arms"][arm.name]
+        if [run["seed"] for run in result["runs"]] != list(plan.confirm_seeds):
+            found.append(f"{arm.name}: the seeds are not those of the plan")
+        if arm.tuned and result["params"] != study.best_params(arm):
+            found.append(f"{arm.name}: the settings are not the best ones of the sweep")
+        for run in result["runs"]:
+            if not all(math.isfinite(run["trained"][name]) for name in METRICS):
+                found.append(f"{arm.name}: seed {run['seed']} has no finite score")
+    return found
+
+
+def _data_problems(data: Mapping[str, Any], expected: Mapping[str, int]) -> list[str]:
+    """Check that a run used the images that the plan names.
+
+    Args:
+        data: Identity of the images of the run.
+        expected: Number of images by split.
+
+    Returns:
+        One sentence per problem.
+    """
+    found = [
+        f"{split} has {data['images'].get(split)} images instead of {count}"
+        for split, count in expected.items()
+        if data["images"].get(split) != count
+    ]
+    if not DIGEST.fullmatch(data["fingerprint"]):
+        found.append("the images have no fingerprint")
+    return found
+
+
+def _best_trial(trials: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Pick the trial with the highest k-NN accuracy.
+
+    Args:
+        trials: Finished trials.
+
+    Returns:
+        The first of the best ones.
+    """
+    return max(trials, key=lambda trial: trial["metrics"]["knn_top1"])
+
+
+def _canonical(path: Path) -> bytes:
+    """Read a JSON file in a form that does not depend on its layout or line endings.
+
+    Args:
+        path: File to read.
+
+    Returns:
+        The content as compact JSON with sorted keys.
+    """
+    return json.dumps(json.loads(path.read_text(encoding="utf-8")), sort_keys=True).encode()
+
+
+_CHECKS: Mapping[Step, Callable[[Study, Mapping[str, Any]], list[str]]] = {
+    Step.MATCH: _check_match,
+    Step.MATCH_REVIEW: _check_review,
+    Step.SHORT: _check_short,
+    Step.SWEEP: _check_sweep,
+    Step.CONFIRM: _check_confirm,
+    Step.FINAL_REVIEW: _check_review,
+}

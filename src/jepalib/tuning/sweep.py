@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
@@ -70,7 +71,8 @@ def run_trial[ConfigT](
         seeds: Number of training runs.
 
     Returns:
-        Mean and standard deviation over seeds of the k-NN accuracy, and the mean final loss.
+        Mean and standard deviation over seeds of the k-NN accuracy, and the mean final loss. A
+        setting whose loss stops being finite with any seed gets an accuracy of zero and no loss.
     """
     model_config = replace_fields(model_config, params.get("model", {}))
     training_config = replace_fields(training_config, params.get("training", {}))
@@ -80,16 +82,20 @@ def run_trial[ConfigT](
     for offset in range(seeds):
         seed = (training_config.seed or 0) + offset
         epoch_losses: list[float] = []
-        model = train(
-            recipe,
-            model_config,
-            replace(
-                training_config,
-                seed=seed,
-                experiment_name=f"{training_config.experiment_name}/seed_{seed}",
-            ),
-            on_epoch_end=partial(_record_loss, epoch_losses),
-        )
+        try:
+            model = train(
+                recipe,
+                model_config,
+                replace(
+                    training_config,
+                    seed=seed,
+                    experiment_name=f"{training_config.experiment_name}/seed_{seed}",
+                ),
+                on_epoch_end=partial(_record_loss, epoch_losses),
+            )
+        except FloatingPointError as error:
+            logger.warning("the setting diverged with seed %d: %s", seed, error)
+            return {METRIC: 0.0, f"{METRIC}_std": 0.0, "train_loss": math.inf}
         result = evaluate_knn(
             model,
             recipe,
@@ -185,7 +191,11 @@ def sweep[ConfigT](
             num_samples=config.num_trials,
             search_alg=OptunaSearch(seed=base.seed),
         ),
-        run_config=tune.RunConfig(name="ray", storage_path=str(base.run_dir)),
+        run_config=tune.RunConfig(
+            name="ray",
+            storage_path=str(base.run_dir),
+            failure_config=tune.FailureConfig(max_failures=1),
+        ),
     )
     results = tuner.fit()
     best = results.get_best_result()
@@ -242,5 +252,10 @@ def _record_loss(losses: list[float], result: EpochResult) -> None:
     Args:
         losses: List to extend in place.
         result: Outcome of the epoch.
+
+    Raises:
+        FloatingPointError: If the loss is not finite.
     """
+    if not math.isfinite(result.loss):
+        raise FloatingPointError(f"the loss is {result.loss} in epoch {result.epoch}")
     losses.append(result.loss)

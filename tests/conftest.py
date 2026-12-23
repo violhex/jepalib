@@ -1,4 +1,7 @@
+import importlib.util
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 import torch
@@ -8,6 +11,19 @@ from jepalib.nn import SIGReg, TransformerConfig
 from jepalib.variants.ijepa import IJEPAConfig, MaskConfig
 from jepalib.variants.lejepa import LeJEPAConfig, ProjectorConfig, ViewConfig
 from jepalib.variants.vjepa import VJEPAConfig
+
+VAST_SCRIPT = Path(__file__).parents[1] / "scripts" / "vast.py"
+
+
+@pytest.fixture
+def vast(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    spec = importlib.util.spec_from_file_location("vast", VAST_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "vast", module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
+    return module
 
 
 @pytest.fixture

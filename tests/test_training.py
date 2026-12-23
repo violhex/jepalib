@@ -161,6 +161,20 @@ def test_sweep_trial_averages_seeds(
     assert (training_config.run_dir / "seed_1" / "config.json").is_file()
 
 
+def test_diverging_setting_loses_instead_of_ending_the_sweep(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig
+) -> None:
+    metrics = run_trial(
+        {"training": {"learning_rate": float("nan")}},
+        jepalib.get_recipe("ijepa"),
+        tiny_config,
+        training_config,
+        KNNConfig(k=1),
+        seeds=1,
+    )
+    assert metrics["knn_top1"] == 0.0
+
+
 def test_swept_fields_reach_nested_configurations() -> None:
     config = LeJEPAConfig()
     changed = replace_fields(config, {"sigreg_weight": 0.1, "encoder.drop_path": 0.2})

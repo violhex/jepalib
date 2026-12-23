@@ -197,8 +197,10 @@ If Vast.ai asks for two-factor authentication, run `uvx vastai tfa login` too. T
 
 ```bash
 uv run --no-project scripts/vast.py offers --max_hours 1
-uv run --no-project scripts/vast.py run --name timing --max_hours 1 --max_cost 1 -- scripts/imagenette.sh 3 0
+uv run --no-project scripts/vast.py run --name timing --max_hours 1 --max_cost 1 --exploratory -- scripts/imagenette.sh 3 0
 ```
+
+`--exploratory` says that the run is only for looking around. A run that should count belongs to a [study](#studies).
 
 - If a machine does not start, it is destroyed and the next one is tried, three at most. Offers that are already gone are skipped.
 - It takes the cheapest machine that fits `--max_price`, `--max_hours` and `--max_cost`, and refuses to start if the credit does not cover the full time.
@@ -210,7 +212,8 @@ A dataset that is too big to fetch from its source every time can come from your
 
 ```bash
 uv run --no-project scripts/vast.py run --name my_run --max_hours 4 --max_cost 3 \
-    --dataset s3://my-bucket/images.tar --dataset_sha256 "<hash>" --aws_profile r2 -- scripts/my_script.sh
+    --dataset s3://my-bucket/images.tar --dataset_sha256 "<hash>" --aws_profile r2 --exploratory \
+    -- scripts/my_script.sh
 ```
 
 Your storage key stays on your computer. It only signs a link that works for six hours, and the machine gets that over SSH. The archive is unpacked while it downloads, and the script only starts if the hash is right. It finds the files in `$DATASET_DIR`. The key comes from a profile in `~/.aws`. For Cloudflare R2, set `endpoint_url` and `region = auto` in it.
@@ -413,6 +416,38 @@ The ranking uses the validation labels, so report final numbers on images the sw
 
 `scripts/sweep_imagenette.sh TRIALS EPOCHS` does this for LeJEPA on Imagenette, with 150 training images per class as the `dev` split. It searches the learning rate, the warmup, the weight of SIGReg and the stochastic depth.
 
+## Studies
+
+A study answers one question, like "does tuning beat the published settings?", in six steps. Each one stays locked until the one before it has passed.
+
+| Step | What has to be there |
+| --- | --- |
+| `match` | loss, gradients, inputs and schedule side by side with the official code, within tolerances fixed beforehand, and a list of every difference that remains |
+| `match_review` | somebody else read the sources and ran the comparison again |
+| `short` | a few epochs: the loss falls, nothing collapses, the sweep starts, and the rest fits the planned hours |
+| `sweep` | the same number of trials for every tuned arm, ranked on the `dev` split |
+| `confirm` | the best setting trained again with seeds that were never used, scored on `val` |
+| `final_review` | somebody else recomputed the numbers from the raw files |
+
+Everything is decided in `studies/<name>/plan.json` before the first run: the question, the arms, the metric, the smallest gain that matters, trials, seeds, and what each step may cost.
+
+```bash
+uv run jepalib study status studies/my-study
+uv run --no-project scripts/vast.py run --name my_sweep --study studies/my-study --step sweep
+uv run jepalib study add studies/my-study sweep vast_runs/my_sweep/results/sweep.json
+uv run jepalib study report studies/my-study
+```
+
+- The status is worked out from the evidence files every time, there is no flag to set by hand. Change the plan, the code or an earlier step, and everything after it is open again.
+- `vast.py` rents nothing for a step that may not start. Command, hours and cost come from the plan.
+- `redo` repeats a step. It needs a reason, keeps the old files, and the report shows both.
+- One arm only counts as better if the gain is large enough and an exact permutation test gives p = 0.05 or less. With three seeds each, that means every seed has to win. Everything else is "no clear difference".
+- An arm that was not tuned is allowed, the report says so next to its score.
+
+The evidence is plain JSON. This catches skipped steps and honest mistakes. It does not catch somebody who invents a file, that is what the final review is for.
+
+The steps come from Google's [tuning playbook](https://github.com/google-research/tuning_playbook), [autoresearch](https://github.com/karpathy/autoresearch), and GraphCast, which [froze every choice before testing](https://arxiv.org/abs/2212.12794). Comparing with the official code number by number and confirming on new seeds are my own additions.
+
 ## Papers
 
 Papers and reports live in `papers/`, one folder each, and become PDFs with [Typst](https://typst.app). `papers/first-results` is a short sample built from the numbers in this README and the V-JEPA motion test.
@@ -446,6 +481,7 @@ To write a new one, copy `papers/first-results`. `papers/template.typ` lists eve
 | `training/` | config, schedules, training loop, checkpoints |
 | `evaluation/` | k-NN, linear and attentive probe, collapse metrics, state probe, retrieval, surprise |
 | `tuning/` | sweeps |
+| `study/` | the steps of a study, what each one needs, runner, report |
 | `benchmark/` | protocols, checks before training, runner, comparison |
 | `variants/ijepa/` | config, masking, model, recipe, reader for the official weights |
 | `variants/lejepa/` | config, crops, model, recipe |

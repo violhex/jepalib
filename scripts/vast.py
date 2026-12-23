@@ -8,12 +8,16 @@ Save an API key once with `uvx vastai set api-key`. If Vast.ai asks for two-fact
 also run `uvx vastai tfa login`. Then:
 
     uv run scripts/vast.py offers
-    uv run scripts/vast.py run --name timing --max_hours 1 -- scripts/imagenette.sh 3 0
+    uv run scripts/vast.py run --name timing --exploratory -- scripts/imagenette.sh 3 0
+    uv run scripts/vast.py run --name tune --study studies/lejepa-imagenette --step sweep
     uv run scripts/vast.py watch timing
 
 The machine is destroyed when the script ends, fails, or runs out of time. It also destroys itself
 at the time limit, in case this computer is off by then. If `run` is interrupted, `watch` picks it
 up again. Needs ssh, scp, and ssh-keygen.
+
+A run belongs to a step of a study or is marked as exploratory. For a step, nothing is rented before
+the earlier steps have passed, and the command, hours, and cost come from the plan of the study.
 
 With `--dataset` the machine first unpacks a tar archive from an S3 bucket. This computer signs a
 link that expires, so no storage key ever reaches the machine. The key comes from a profile
@@ -21,22 +25,26 @@ in `~/.aws`. `--upload` sends a local folder over SSH.
 """
 
 import hashlib
+import importlib.util
 import json
 import logging
 import math
 import shlex
 import subprocess
+import sys
 import tarfile
 import time
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, Self
 
 logger = logging.getLogger("vast")
 
+ROOT = Path(__file__).resolve().parents[1]
+GATE = ROOT / "src" / "jepalib" / "study" / "gate.py"
 REPOSITORY = "https://github.com/violhex/jepalib"
 IMAGE = "ghcr.io/astral-sh/uv:python3.14-bookworm"
 WORKSPACE = "/workspace"
@@ -229,6 +237,7 @@ class Rental:
         hourly: Price per hour in dollars.
         dataset: Archive that the job waits for, if any.
         upload: Local folder that the job waits for, if any.
+        purpose: Study and step of the run, or exploratory.
     """
 
     instance_id: int
@@ -236,6 +245,7 @@ class Rental:
     hourly: float
     dataset: Dataset | None = None
     upload: str | None = None
+    purpose: str = "exploratory"
 
     @classmethod
     def load(cls, path: Path) -> Self:
@@ -431,6 +441,51 @@ class Machine:
             target = self.run_dir / "results" / PurePosixPath(name)
             if not target.is_file() or _sha256(target) != digest:
                 raise RuntimeError(f"{name} did not arrive intact")
+
+
+def apply_study(args: Namespace) -> None:
+    """Take the command and the limits of a run from a study, if the study allows the step.
+
+    Args:
+        args: Parsed flags of the run command, changed in place.
+
+    Raises:
+        SystemExit: If the step may not start, or if the machine would not see the same files.
+    """
+    spec = importlib.util.spec_from_file_location("jepalib_study_gate", GATE)
+    assert spec is not None and spec.loader is not None
+    gate = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = gate
+    spec.loader.exec_module(gate)
+
+    root = args.study.resolve()
+    try:
+        study = gate.Study(root)
+        study.require_ready(gate.Step(args.step))
+    except gate.StudyError as error:
+        raise SystemExit(f"error: {error}") from error
+    if not root.is_relative_to(ROOT):
+        raise SystemExit(f"error: {root} is outside this repository")
+    if _git("status", "--porcelain", "--", ".") or (
+        args.commit and _git("rev-parse", args.commit) != _git("rev-parse", "HEAD")
+    ):
+        raise SystemExit("error: commit and push first, the machine runs the current commit")
+
+    args.max_hours = study.plan.max_hours[args.step]
+    args.max_cost = study.plan.max_cost[args.step]
+    args.command = [study.plan.script, root.relative_to(ROOT).as_posix(), args.step]
+
+
+def _git(*command: str) -> str:
+    """Run git in this repository.
+
+    Args:
+        *command: Arguments of git.
+
+    Returns:
+        What it printed.
+    """
+    return subprocess.check_output(["git", *command], text=True, cwd=ROOT).strip()
 
 
 def connect_to_vast() -> VastClient:
@@ -798,13 +853,23 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     run.add_argument("--name", required=True, help="Name of the run and of its folder")
     run.add_argument("--commit", help="Commit to run, the current one by default")
     run.add_argument("--upload", type=Path, help="Local folder to send to the machine")
-    run.add_argument("command", nargs="+", help="Script and its arguments, after --")
+    purpose = run.add_mutually_exclusive_group(required=True)
+    purpose.add_argument("--study", type=Path, help="Study folder that decides what may run")
+    purpose.add_argument(
+        "--exploratory", action="store_true", help="Not a step of a study, so not a result either"
+    )
+    run.add_argument("--step", choices=("short", "sweep", "confirm"), help="Step of the study")
+    run.add_argument("command", nargs="*", help="Script and its arguments, after --")
 
     for name, text in (("watch", "Pick up a run again"), ("destroy", "End a run now")):
         commands.add_parser(name, help=text).add_argument("name")
     args = parser.parse_args(argv)
     if getattr(args, "dataset", None) and not args.dataset_sha256:
         parser.error("--dataset needs --dataset_sha256")
+    if args.action == "run" and args.study and (args.command or not args.step):
+        parser.error("--study needs --step, and takes the command from the plan")
+    if args.action == "run" and args.exploratory and (args.step or not args.command):
+        parser.error("--exploratory needs a command and no --step")
     if getattr(args, "upload", None) and not args.upload.is_dir():
         parser.error(f"{args.upload} is not a folder")
     return args
@@ -821,6 +886,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     args = _parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s")
+    if args.action == "run" and args.study:
+        apply_study(args)
     client = connect_to_vast()
 
     if args.action in ("watch", "destroy"):
@@ -898,6 +965,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             logger.warning("%s", error)
             continue
         tries += 1
+        if args.study:
+            rental = replace(rental, purpose=f"{args.study.name}/{args.step}")
         rental.save(run_dir / RECORD_NAME)
         logger.info("rented machine %d with offer %d", rental.instance_id, offer.id)
         try:

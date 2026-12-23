@@ -1,5 +1,6 @@
 """Command line of the package: train, evaluate, sweep, benchmark, and convert variants."""
 
+import json
 import logging
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 from collections.abc import Collection, Sequence
@@ -10,6 +11,7 @@ from typing import Any, get_args, get_type_hints
 
 import torch
 
+from jepalib.base import Recipe
 from jepalib.benchmark import PROTOCOLS, Protocol, compare, find_results, run_benchmark
 from jepalib.data import preload_workers
 from jepalib.data.prepare import prepare_images
@@ -25,6 +27,18 @@ from jepalib.evaluation import (
 )
 from jepalib.logs import configure_logging
 from jepalib.registry import get_recipe, list_variants
+from jepalib.study import (
+    Arm,
+    Step,
+    Study,
+    StudyError,
+    add_evidence,
+    format_report,
+    format_status,
+    redo,
+    review_form,
+    run_step,
+)
 from jepalib.training import TrainingConfig, load_model, load_recipe, save_model, train
 from jepalib.tuning import SweepConfig, sweep
 from jepalib.variants.ijepa import load_official_checkpoint
@@ -142,7 +156,43 @@ def build_parser() -> ArgumentParser:
                 add_config_arguments(variant, KNNConfig)
 
     _add_benchmark_commands(commands, logging_options)
+    _add_study_commands(commands, logging_options)
     return parser
+
+
+def _add_study_commands(commands: Any, logging_options: ArgumentParser) -> None:
+    """Add the commands that take a study through its steps.
+
+    Args:
+        commands: Subcommands of the package, extended in place.
+        logging_options: Parser with the logging flags.
+    """
+    actions = commands.add_parser(
+        "study", help="Match, test, tune, confirm, and review a variant, in that order"
+    ).add_subparsers(dest="action", required=True)
+
+    folder = ArgumentParser(add_help=False)
+    folder.add_argument("study", type=Path, help="Study folder with a plan.json")
+    step = ArgumentParser(add_help=False)
+    step.add_argument("step", type=Step, choices=list(Step), help="Step of the study")
+
+    actions.add_parser("status", parents=[folder], help="Show the steps and what comes next")
+    actions.add_parser("report", parents=[folder], help="Print the result as Markdown")
+    actions.add_parser("check", parents=[folder, step], help="Fail if a step may not start yet")
+    actions.add_parser("form", parents=[folder, step], help="Print an empty review to fill in")
+    add = actions.add_parser("add", parents=[folder, step], help="Add the evidence of a step")
+    add.add_argument("evidence", type=Path, help="JSON file written by the step")
+    again = actions.add_parser(
+        "redo", parents=[folder, step], help="Set a step and all later ones aside"
+    )
+    again.add_argument("--reason", required=True, help="Why, which the report shows")
+    run = actions.add_parser(
+        "run", parents=[folder, step, logging_options], help="Run a training step as planned"
+    )
+    run.add_argument("--path_to_data", required=True, type=Path, help="Data root")
+    run.add_argument("--working_directory", required=True, type=Path, help="Folder of all runs")
+    run.add_argument("--output", required=True, type=Path, help="Folder that gets the evidence")
+    run.add_argument("--num_workers", default=16, type=int, help="Data loading processes")
 
 
 def _add_benchmark_commands(commands: Any, logging_options: ArgumentParser) -> None:
@@ -218,6 +268,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "compare":
         print(compare(find_results(args.runs)))
         return
+    if args.command == "study":
+        _study(args)
+        return
 
     configure_logging(args.log_level)
     preload_workers()
@@ -251,6 +304,65 @@ def main(argv: Sequence[str] | None = None) -> None:
             config_from_args(SweepConfig, args),
             config_from_args(KNNConfig, args),
         )
+
+
+def _study(args: Namespace) -> None:
+    """Show, check, or advance a study.
+
+    Args:
+        args: Parsed flags of the study command.
+
+    Raises:
+        SystemExit: If the study does not allow the action, or if its evidence does not pass.
+    """
+    try:
+        study = Study(args.study)
+        match args.action:
+            case "status":
+                print(format_status(study))
+            case "report":
+                print(format_report(study), end="")
+            case "check":
+                study.require_ready(args.step)
+                print(f"{args.step} may start")
+            case "form":
+                print(json.dumps(review_form(study, args.step), indent=2))
+            case "add":
+                if problems := add_evidence(study, args.step, args.evidence):
+                    raise StudyError(f"{args.step} failed: {'; '.join(problems)}")
+                print(f"{args.step} passed")
+            case "redo":
+                print(f"moved the old evidence to {redo(study, args.step, args.reason)}")
+            case "run":
+                configure_logging(args.log_level)
+                preload_workers()
+                evidence = run_step(
+                    study,
+                    args.step,
+                    _configure_arm,
+                    args.path_to_data,
+                    args.working_directory,
+                    args.output,
+                    args.num_workers,
+                )
+                print(f"wrote {evidence}")
+    except StudyError as error:
+        raise SystemExit(f"error: {error}") from error
+
+
+def _configure_arm(arm: Arm, flags: list[str]) -> tuple[Recipe[Any], Any, TrainingConfig]:
+    """Build the configurations of one arm of a study.
+
+    Args:
+        arm: The arm.
+        flags: Its flags, with those that the step adds.
+
+    Returns:
+        The recipe, the configuration of the variant, and the configuration of the run.
+    """
+    args = build_parser().parse_args(["train", arm.variant, *flags])
+    recipe = get_recipe(arm.variant)
+    return recipe, recipe.config_from_args(args), config_from_args(TrainingConfig, args)
 
 
 def _evaluate(args: Namespace) -> None:
