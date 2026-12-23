@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from jepalib.training import (
     load_model,
     weight_decay_at,
 )
-from jepalib.tuning.sweep import replace_fields, run_trial
+from jepalib.tuning.sweep import SweepResult, _write_results, replace_fields, run_trial
 from jepalib.variants.ijepa import IJEPAConfig
 from jepalib.variants.lejepa import LeJEPAConfig
 
@@ -159,6 +160,13 @@ def test_sweep_trial_averages_seeds(
     )
     assert set(metrics) == {"knn_top1", "knn_top1_std", "train_loss"}
     assert (training_config.run_dir / "seed_1" / "config.json").is_file()
+
+
+def test_best_setting_is_saved_without_the_list_of_trials(tmp_path: Path) -> None:
+    (tmp_path / "sweep_trials.json").mkdir()
+    result = SweepResult(params={"training": {"learning_rate": 1e-3}}, metrics={"knn_top1": 0.5})
+    _write_results(tmp_path, result, [])
+    assert json.loads((tmp_path / "sweep.json").read_text())["metrics"] == {"knn_top1": 0.5}
 
 
 def test_swept_fields_reach_nested_configurations() -> None:

@@ -14,27 +14,13 @@ while (($#)) && [[ $1 != -- ]]; do
     shift
 done
 if (($#)); then shift; fi
-for arg in "$@"; do
-    flag=${arg%%=*}
-    [[ $flag == --?* ]] || continue
-    # argparse accepts unique prefixes of long options.
-    for owned in --experiment_name --path_to_data --working_directory --epochs --seed; do
-        if [[ $owned == "$flag"* ]]; then
-            printf 'Cannot override %s in this script.\n' "$owned" >&2
-            exit 2
-        fi
-    done
-done
 results=${RESULTS_DIR:-results}
 data=data/imagenette2-320
 train_data=data/imagenette2-${TRAIN_SIZE:-320}
 mkdir -p data work_dir "$results"
 
-for folder in "$data" "$train_data"; do
-    if [[ ! -d $folder ]]; then
-        url=https://s3.amazonaws.com/fast-ai-imageclas/$(basename "$folder").tgz
-        curl -fsSL --retry 5 "$url" | tar -xz -C data
-    fi
+for size in 320 "${TRAIN_SIZE:-320}"; do
+    bash "$(dirname "$0")/fetch_imagenette.sh" "$size"
 done
 uv run --no-sync python scripts/describe_images.py "$train_data" | tee "$results/dataset.json"
 
@@ -57,21 +43,14 @@ trap 'kill $!' EXIT
 
 for seed in "${seeds[@]}"; do
     name=lejepa_seed$seed
-    train_args=(
-        --experiment_name "$name"
-        --path_to_data "$train_data"
-        --working_directory work_dir
-        --img_size 128 --patch_size 8 --small_crop_size 48
-        --encoder_embed_dim 384 --encoder_num_heads 6
-        --checkpoint_activations
-        --per_gpu_batch_size 256
-        --epochs "$epochs"
-        --save_checkpoint_interval "$epochs"
-        --num_workers "$workers"
-        --seed "$seed"
-        "$@"
-    )
-    uv run --no-sync python - "${train_args[@]}" <<'PYTHON'
+    # The script finds the output by these values, so extra flags must not change them.
+    fixed=(--experiment_name "$name" --path_to_data "$train_data" --working_directory work_dir
+        --epochs "$epochs" --save_checkpoint_interval "$epochs" --seed "$seed")
+    flags=("${fixed[@]}" --img_size 128 --patch_size 8 --small_crop_size 48
+        --encoder_embed_dim 384 --encoder_num_heads 6 --checkpoint_activations
+        --per_gpu_batch_size 256 --num_workers "$workers" "$@")
+    uv run --no-sync python scripts/check_flags.py $((${#fixed[@]} / 2)) train lejepa "${flags[@]}"
+    uv run --no-sync python - "${flags[@]}" <<'PYTHON'
 import sys
 
 from accelerate.utils import set_seed
@@ -90,7 +69,7 @@ PYTHON
     score "work_dir/${name}_untrained/initial" "${name}_untrained"
 
     uv run --no-sync accelerate launch --num_processes 1 --num_machines 1 --dynamo_backend no \
-        --mixed_precision bf16 -m jepalib train lejepa "${train_args[@]}" \
+        --mixed_precision bf16 -m jepalib train lejepa "${flags[@]}" \
         2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
     checkpoint=checkpoint_$((epochs - 1))

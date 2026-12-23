@@ -396,15 +396,9 @@ uv run --extra tune jepalib sweep ijepa \
 
 Trials are ranked by k-NN accuracy, not by loss. A collapsed JEPA can have a very low loss and useless features. Each trial trains once per seed, so 20 trials x 3 seeds is 60 runs. The best one lands in `sweep.json`, and all of them in `sweep_trials.json`.
 
-<!-- coderabbit-ai-generated:v1 -->
+The ranking uses the labels of the images it scores, so report final numbers on images the sweep never saw. `jepalib prepare` sets a `dev` split aside for that: sweep with `--val_split dev`, then score the winner with `jepalib evaluate CHECKPOINT --val_split val`.
 
-<!-- coderabbit-ai-generated-section:v1:b9cf977597dc4cb217d31e4e76b4331a2a6a7f0e416edff5a1462abd42553903 -->
-
-The generic command above ranks trials on `val`. For a dataset prepared with `jepalib prepare`, use the separate `dev` split for final evaluation if you ranked on `val`: pass `--val_split dev` to `jepalib evaluate`.
-
-`scripts/sweep_imagenette.sh TRIALS EPOCHS` ranks LeJEPA trials on `dev` by default, using 150 training images per class. It searches the learning rate, the warmup, the weight of SIGReg and the stochastic depth. Evaluate its winner on the prepared dataset (`data/imagenette_dev`) with `jepalib evaluate ... --val_split val` to score images held out from ranking.
-
-<!-- /coderabbit-ai-generated:v1 -->
+`scripts/sweep_imagenette.sh TRIALS EPOCHS` does this for LeJEPA on Imagenette, with 150 training images per class as the `dev` split. It searches the learning rate, the warmup, the weight of SIGReg and the stochastic depth.
 
 ## Papers
 
