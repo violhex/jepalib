@@ -31,6 +31,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import tarfile
 import time
@@ -282,6 +283,11 @@ class Rental:
     dataset: Dataset | None = None
     packed_upload: str | None = None
 
+    @property
+    def archive_name(self) -> str:
+        """Name of the archive in the run folder, which no other rental of the run uses."""
+        return f"upload-{self.instance_id}.tar"
+
     @classmethod
     def load(cls, path: Path) -> Self:
         """Read a saved rental.
@@ -308,7 +314,10 @@ class Rental:
         Args:
             path: File to write.
         """
-        _write_private(path, json.dumps(asdict(self), indent=2))
+        record = asdict(self)
+        if self.packed_upload is None:
+            del record["packed_upload"]
+        _write_private(path, json.dumps(record, indent=2))
 
 
 def ssh_addresses(row: dict[str, Any]) -> list[tuple[str, int]]:
@@ -781,7 +790,7 @@ def send_inputs(machine: Machine, rental: Rental) -> bool:
         if rental.dataset:
             machine.send_link(rental.dataset)
         if rental.packed_upload:
-            archive = machine.run_dir / ARCHIVE_NAME
+            archive = machine.run_dir / rental.archive_name
             if not machine.upload(archive, rental.packed_upload, rental.ends_at - time.time()):
                 return False
             archive.unlink(missing_ok=True)
@@ -829,13 +838,24 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
         lock.release()
 
 
+def end_rental(client: VastClient, rental: Rental, run_dir: Path) -> None:
+    """Destroy a machine and delete the archive that was meant for it.
+
+    Args:
+        client: Vast.ai client.
+        rental: Machine to destroy.
+        run_dir: Folder of the run.
+    """
+    destroy(client, rental.instance_id)
+    (run_dir / rental.archive_name).unlink(missing_ok=True)
+
+
 def _watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float) -> int:
     """Copy results while the job runs, then destroy the machine.
 
     Every check also asks Vast.ai about the machine. That notices when it is gone, and keeps a
     two-factor session from expiring. A lost connection does not end the run. An interruption with
-    Ctrl+C leaves the machine running, so that watch can be called again. The packed upload is
-    deleted with the machine, unless it did not start, since the next machine needs it then.
+    Ctrl+C leaves the machine running, so that watch can be called again.
 
     Args:
         client: Vast.ai client.
@@ -885,15 +905,10 @@ def _watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: f
             time.sleep(wait)
         else:
             raise TimeoutError("the job ran out of time")
-    except StartError:
-        destroy(client, rental.instance_id)
-        raise
     except Exception:
-        destroy(client, rental.instance_id)
-        (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
+        end_rental(client, rental, run_dir)
         raise
-    destroy(client, rental.instance_id)
-    (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
+    end_rental(client, rental, run_dir)
     return code
 
 
@@ -973,6 +988,9 @@ def _sha256(path: Path) -> str:
 def _write_private(path: Path, text: str) -> None:
     """Write a file that only this user can read and that only gets its name once it is complete.
 
+    The content reaches the disk before the name does. After a power failure the file therefore has
+    its old or its new content, as far as the file system keeps to that order.
+
     Args:
         path: File to write. An earlier version stays intact if writing fails.
         text: New content.
@@ -982,9 +1000,24 @@ def _write_private(path: Path, text: str) -> None:
         handle = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with open(handle, "w", encoding="utf-8") as file:
             file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
         part.replace(path)
     finally:
         part.unlink(missing_ok=True)
+
+
+def _link_or_copy(source: Path, target: Path) -> None:
+    """Give a file a second name, or copy it where the file system has no hard links.
+
+    Args:
+        source: Existing file.
+        target: New name, which must not exist. Only this user can read it if that holds for source.
+    """
+    try:
+        target.hardlink_to(source)
+    except OSError:
+        shutil.copy2(source, target)
 
 
 def pack_folder(folder: Path, archive: Path) -> str:
@@ -1021,10 +1054,15 @@ def pack_folder(folder: Path, archive: Path) -> str:
             member.size = path.lstat().st_size
         return member
 
-    def states() -> dict[Path, tuple[int, int]]:
-        """Describe every file by its size and the time of its last change."""
-        files = [path for path in folder.rglob("*") if path.is_file() and is_kept(path)]
-        return {path: (path.stat().st_size, path.stat().st_mtime_ns) for path in files}
+    def states() -> dict[Path, tuple[int, ...]]:
+        """Describe every file by what changes when it is written to or replaced."""
+        found = {
+            path: path.stat() for path in folder.rglob("*") if path.is_file() and is_kept(path)
+        }
+        return {
+            path: (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            for path, stat in found.items()
+        }
 
     target = archive.resolve()
     before = states()
@@ -1151,14 +1189,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_dir = args.output / args.name
         rental = Rental.load(run_dir / RECORD_NAME)
         if args.action == "destroy":
-            destroy(client, rental.instance_id)
-            (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
+            end_rental(client, rental, run_dir)
             return 0
-        try:
-            return watch(client, rental, args.key, run_dir)
-        except StartError:
-            (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
-            raise
+        return watch(client, rental, args.key, run_dir)
 
     with ExitStack() as cleanup:
         archive = marker = None
@@ -1176,7 +1209,7 @@ def _search(client: VastClient, args: Namespace, archive: Path | None, marker: s
     Args:
         client: Vast.ai client.
         args: Parsed flags.
-        archive: Packed folder to send to the machine, if any. It moves into the run folder.
+        archive: Packed folder to send to the machine, if any.
         marker: What pack_folder returned for it.
 
     Returns:
@@ -1233,8 +1266,6 @@ def _search(client: VastClient, args: Namespace, archive: Path | None, marker: s
         return 1
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
-    if archive:
-        archive.replace(run_dir / ARCHIVE_NAME)
     public_key = ensure_key(args.key)
     tries = 0
     for offer in offers:
@@ -1261,13 +1292,18 @@ def _search(client: VastClient, args: Namespace, archive: Path | None, marker: s
             logger.warning("%s", error)
             continue
         tries += 1
-        rental.save(run_dir / RECORD_NAME)
+        try:
+            if archive:
+                _link_or_copy(archive, run_dir / rental.archive_name)
+            rental.save(run_dir / RECORD_NAME)
+        except BaseException:
+            end_rental(client, rental, run_dir)
+            raise
         logger.info("rented machine %d with offer %d", rental.instance_id, offer.id)
         try:
             return watch(client, rental, args.key, run_dir)
         except StartError as error:
             logger.warning("%s", error)
-    (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
     logger.error("no machine started")
     return 1
 

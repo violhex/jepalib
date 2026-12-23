@@ -222,6 +222,8 @@ def test_rental_survives_a_restart(vast: ModuleType, tmp_path: Path) -> None:
         if sys.platform != "win32":
             assert (tmp_path / "rental.json").stat().st_mode & 0o777 == 0o600
         assert vast.Rental.load(tmp_path / "rental.json") == saved
+        record = json.loads((tmp_path / "rental.json").read_text())
+        assert ("packed_upload" in record) == (marker is not None)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
@@ -243,7 +245,7 @@ def test_job_that_ends_meanwhile_gets_no_link(
 def test_inputs_are_sent_from_the_packed_folder(
     vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    archive = tmp_path / "upload.tar"
+    archive = tmp_path / "upload-7.tar"
     archive.touch()
     send = Mock(side_effect=[False, True])
     monkeypatch.setattr(vast.Machine, "upload", send)
@@ -394,7 +396,7 @@ def test_packed_folder_keeps_its_content(vast: ModuleType, tmp_path: Path) -> No
         assert archive.stat().st_mode & 0o777 == 0o600
 
 
-def test_packed_folder_leaves_out_its_own_archive_and_dangling_links(
+def test_packed_folder_leaves_out_its_own_archive_and_keeps_hard_links(
     vast: ModuleType, tmp_path: Path
 ) -> None:
     (tmp_path / "non_finite.pt").write_text("weights")
@@ -417,7 +419,10 @@ def test_folder_that_changes_while_it_is_packed_is_refused(
 
     def change(self: tarfile.TarFile, *args: Any) -> None:
         add(self, *args)
-        (folder / "config.json").write_text("newer")
+        earlier = (folder / "config.json").stat()
+        (tmp_path / "new").write_text("new")
+        os.utime(tmp_path / "new", ns=(earlier.st_atime_ns, earlier.st_mtime_ns))
+        (tmp_path / "new").replace(folder / "config.json")
 
     monkeypatch.setattr(tarfile.TarFile, "addfile", change)
     argv = ["--output", str(tmp_path / "runs"), "run", "--name", "a", "--upload", str(folder)]
@@ -427,17 +432,27 @@ def test_folder_that_changes_while_it_is_packed_is_refused(
     assert not list((tmp_path / "runs").iterdir())
 
 
-@pytest.mark.parametrize("started", [False, True])
-def test_archive_is_deleted_with_the_machine(
-    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: bool
+def test_only_the_archive_of_the_machine_is_deleted_with_it(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    archive = tmp_path / "upload.tar"
-    archive.touch()
-    problem = RuntimeError if started else vast.StartError
-    monkeypatch.setattr(vast, "connect", Mock(side_effect=problem))
-    with pytest.raises(problem):
+    for name in ("upload-7.tar", "upload-8.tar"):
+        (tmp_path / name).touch()
+    monkeypatch.setattr(vast, "connect", Mock(side_effect=vast.StartError))
+    with pytest.raises(vast.StartError):
         vast.watch(FakeVast(), rental(vast, 60), tmp_path / "key", tmp_path)
-    assert archive.exists() is not started
+    assert [path.name for path in tmp_path.glob("upload-*")] == ["upload-8.tar"]
+
+
+def test_archive_is_copied_without_hard_links(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "hardlink_to", Mock(side_effect=OSError("not supported")))
+    (tmp_path / "models").mkdir()
+    vast.pack_folder(tmp_path / "models", tmp_path / "upload.tar")
+    vast._link_or_copy(tmp_path / "upload.tar", tmp_path / "copy.tar")
+    assert (tmp_path / "copy.tar").read_bytes() == (tmp_path / "upload.tar").read_bytes()
+    if sys.platform != "win32":
+        assert (tmp_path / "copy.tar").stat().st_mode & 0o777 == 0o600
 
 
 def test_run_is_watched_once(
@@ -755,9 +770,28 @@ def test_transfers_count_towards_budget_and_disk(
         assert saved.dataset == vast.Dataset(
             uri="s3://bucket/folder/images.tar", sha256=SHA256, profile="custom"
         )
-        with tarfile.open(tmp_path / "run" / "upload.tar") as tar:
+        with tarfile.open(tmp_path / "run" / "upload-7.tar") as tar:
             assert saved.packed_upload == tar.getnames()[-1]
     assert not list(tmp_path.glob(".upload-*"))
+
+
+def test_machine_without_a_record_is_destroyed(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeVast()
+    monkeypatch.setattr(client, "attach_ssh", Mock(return_value={"success": True}))
+    monkeypatch.setattr(client, "show_user", lambda: {"credit": 9.0}, raising=False)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
+    monkeypatch.setattr(vast, "find_commit", lambda ref, path: "f" * 40)
+    monkeypatch.setattr(vast.Rental, "save", Mock(side_effect=OSError("disk full")))
+    (tmp_path / "models").mkdir()
+    argv = ["--output", str(tmp_path / "runs"), "run", "--name", "a", "--commit", "abc"]
+    argv += ["--upload", str(tmp_path / "models"), "--", "job.sh"]
+    with pytest.raises(OSError, match="disk full"):
+        vast.main(argv)
+    assert not client.rented
+    assert not list((tmp_path / "runs").rglob("*.tar"))
 
 
 def test_commit_without_the_fetcher_is_not_rented_for(
@@ -833,7 +867,7 @@ def test_watch_resumes_transfers_before_polling(
     assert vast.main(["--output", str(tmp_path), "watch", "run"]) == 4
     assert [call[0] for call in machine.mock_calls[:3]] == ["send_link", "upload", "exit_code"]
     machine.send_link.assert_called_once_with(saved.dataset)
-    machine.upload.assert_called_once_with(run_dir / "upload.tar", "end", 1)
+    machine.upload.assert_called_once_with(run_dir / "upload-7.tar", "end", 1)
     assert not client.rented
 
 
