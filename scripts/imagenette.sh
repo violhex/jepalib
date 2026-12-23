@@ -8,15 +8,23 @@ set -euo pipefail
 epochs=$1
 shift
 results=${RESULTS_DIR:-results}
-data=data/imagenette2-160
+data=data/imagenette2-320
 mkdir -p data work_dir "$results"
 
 if [[ ! -d $data ]]; then
-    curl -fsSL --retry 5 https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-160.tgz | tar -xz -C data
+    curl -fsSL --retry 5 https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz | tar -xz -C data
 fi
 
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
+
+# Score a checkpoint on 100 + 50 images per class, then on all images.
+score() {
+    uv run --no-sync jepalib evaluate "$1" --path_to_data "$data" --num_workers "$workers" \
+        2>&1 | tee "$results/$2.log"
+    uv run --no-sync jepalib evaluate "$1" --path_to_data "$data" --num_workers "$workers" \
+        --train_images_per_class 2000 --val_images_per_class 1000 2>&1 | tee "$results/$2_all.log"
+}
 
 df -h /dev/shm
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
@@ -45,8 +53,7 @@ config = recipe.config_from_args(parser.parse_args([*flags.split(), "--encoder_n
 set_seed(int(seed))
 save_model(recipe.build_model(config), "lejepa", config, Path("work_dir", f"{name}_untrained"), "initial")
 PYTHON
-    uv run --no-sync jepalib evaluate "work_dir/${name}_untrained/initial" \
-        --path_to_data "$data" --num_workers "$workers" 2>&1 | tee "$results/${name}_untrained.log"
+    score "work_dir/${name}_untrained/initial" "${name}_untrained"
 
     uv run --no-sync accelerate launch --num_processes 1 --num_machines 1 --dynamo_backend no \
         --mixed_precision bf16 -m jepalib train lejepa \
@@ -63,8 +70,7 @@ PYTHON
         --seed "$seed" 2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
     checkpoint=checkpoint_$((epochs - 1))
-    uv run --no-sync jepalib evaluate "work_dir/$name/$checkpoint" \
-        --path_to_data "$data" --num_workers "$workers" 2>&1 | tee "$results/${name}_eval.log"
+    score "work_dir/$name/$checkpoint" "${name}_eval"
 
     mkdir -p "work_dir/keep/$checkpoint"
     cp "work_dir/$name/config.json" work_dir/keep/

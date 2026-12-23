@@ -17,7 +17,7 @@ up again. Needs ssh, scp, and ssh-keygen.
 
 With `--dataset` the machine first unpacks a tar archive from an S3 bucket. This computer signs a
 link that expires, so no storage key ever reaches the machine. The key comes from a profile
-in `~/.aws`.
+in `~/.aws`. `--upload` sends a local folder over SSH.
 """
 
 import hashlib
@@ -26,6 +26,7 @@ import logging
 import math
 import shlex
 import subprocess
+import tarfile
 import time
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
@@ -44,6 +45,7 @@ START_TIMEOUT = 12 * 60
 LINK_SECONDS = 6 * 3600
 LINK_FILE = f"{WORKSPACE}/dataset_link"
 DATASET_DIR = f"{WORKSPACE}/dataset"
+UPLOAD_DIR = f"{WORKSPACE}/upload"
 MAX_TRIES = 3
 RECORD_NAME = "rental.json"
 GONE_STATUSES = frozenset({404, 410})
@@ -222,12 +224,14 @@ class Rental:
         ends_at: Unix time after which this computer destroys the machine.
         hourly: Price per hour in dollars.
         dataset: Archive that the job waits for, if any.
+        upload: Local folder that the job waits for, if any.
     """
 
     instance_id: int
     ends_at: float
     hourly: float
     dataset: Dataset | None = None
+    upload: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> Self:
@@ -362,6 +366,31 @@ class Machine:
         )
         logger.info("sent the link to %s", dataset.uri)
 
+    def upload(self, folder: Path) -> None:
+        """Send a folder to the machine, unless it is there already.
+
+        Args:
+            folder: Folder whose content the job finds in UPLOAD_DIR.
+
+        Raises:
+            CalledProcessError: If the folder does not arrive completely.
+        """
+        if self.run(f"test -d {UPLOAD_DIR} && echo ready || true").strip():
+            return
+        part = f"{UPLOAD_DIR}.part"
+        command = f"rm -rf {part} && mkdir {part} && tar -x -C {part} && mv {part} {UPLOAD_DIR}"
+        process = subprocess.Popen(
+            ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
+            stdin=subprocess.PIPE,
+            cwd=self.run_dir,
+        )
+        assert process.stdin is not None
+        with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
+            archive.add(folder, ".")
+        if code := process.wait():
+            raise subprocess.CalledProcessError(code, "ssh")
+        logger.info("sent %s", folder)
+
     def exit_code(self) -> int | None:
         """Read how the job ended.
 
@@ -478,6 +507,7 @@ def rent(
     name: str,
     hours: float,
     dataset: Dataset | None = None,
+    upload: Path | None = None,
 ) -> Rental:
     """Rent a machine and start the job on it.
 
@@ -490,6 +520,7 @@ def rent(
         name: Name of the run.
         hours: Hours after which the machine is destroyed.
         dataset: Archive that the job waits for, if any.
+        upload: Local folder that the job waits for, if any.
 
     Returns:
         The rental.
@@ -518,6 +549,7 @@ def rent(
         ends_at=time.time() + hours * 3600,
         hourly=offer.hourly,
         dataset=dataset,
+        upload=str(upload.resolve()) if upload else None,
     )
     try:
         client.attach_ssh(rental.instance_id, public_key)
@@ -632,6 +664,8 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
         logger.info("the job is running")
         if rental.dataset:
             machine.send_link(rental.dataset)
+        if rental.upload:
+            machine.upload(Path(rental.upload))
         while time.time() < rental.ends_at:
             try:
                 if find_instance(client, rental.instance_id) is None:
@@ -677,7 +711,11 @@ def ensure_key(path: Path) -> str:
 
 
 def startup_script(
-    commit: str, command: Sequence[str], hours: float, dataset: Dataset | None = None
+    commit: str,
+    command: Sequence[str],
+    hours: float,
+    dataset: Dataset | None = None,
+    wait_for_upload: bool = False,
 ) -> str:
     """Build the script that a machine runs when it starts.
 
@@ -686,6 +724,8 @@ def startup_script(
         command: Script of the repository and its arguments.
         hours: Hours after which the machine destroys itself.
         dataset: Archive to unpack before the command, which finds it in DATASET_DIR.
+        wait_for_upload: Whether the command needs an uploaded folder, which it finds in
+            UPLOAD_DIR.
 
     Returns:
         The script.
@@ -695,6 +735,8 @@ def startup_script(
         digest = shlex.quote(dataset.sha256)
         fetch = f"bash scripts/fetch_dataset.sh {LINK_FILE} {digest} {DATASET_DIR}\n"
         fetch += f"export DATASET_DIR={DATASET_DIR}\n"
+    if wait_for_upload:
+        fetch += f"until [ -d {UPLOAD_DIR} ]; do sleep 5; done\nexport UPLOAD_DIR={UPLOAD_DIR}\n"
     return ONSTART.format(
         workspace=WORKSPACE,
         repository=REPOSITORY,
@@ -747,6 +789,7 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     run = commands.add_parser("run", parents=[search], help="Rent a machine and run a script")
     run.add_argument("--name", required=True, help="Name of the run and of its folder")
     run.add_argument("--commit", help="Commit to run, the current one by default")
+    run.add_argument("--upload", type=Path, help="Local folder to send to the machine")
     run.add_argument("command", nargs="+", help="Script and its arguments, after --")
 
     for name, text in (("watch", "Pick up a run again"), ("destroy", "End a run now")):
@@ -754,6 +797,8 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     args = parser.parse_args(argv)
     if getattr(args, "dataset", None) and not args.dataset_sha256:
         parser.error("--dataset needs --dataset_sha256")
+    if getattr(args, "upload", None) and not args.upload.is_dir():
+        parser.error(f"{args.upload} is not a folder")
     return args
 
 
@@ -820,14 +865,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
-    script = startup_script(commit.strip(), args.command, limits.max_hours, dataset)
+    script = startup_script(
+        commit.strip(), args.command, limits.max_hours, dataset, args.upload is not None
+    )
     tries = 0
     for offer in offers:
         if tries == MAX_TRIES:
             break
         try:
             rental = rent(
-                client, offer, script, public_key, disk, args.name, limits.max_hours, dataset
+                client,
+                offer,
+                script,
+                public_key,
+                disk,
+                args.name,
+                limits.max_hours,
+                dataset,
+                args.upload,
             )
         except OfferGoneError as error:
             logger.warning("%s", error)

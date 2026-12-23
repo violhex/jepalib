@@ -237,3 +237,23 @@ def test_dataset_is_only_unpacked_with_the_right_hash(tmp_path: Path, intact: bo
     assert not link.exists()
     if intact:
         assert (target / "train" / "image.txt").read_text() == "cat"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
+def test_upload_arrives_completely(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.parent.mkdir()
+    ssh.write_text('#!/bin/bash\nexec bash -c "${@: -1}"\n')
+    ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{ssh.parent}:/usr/bin:/bin")
+    monkeypatch.setattr(vast, "UPLOAD_DIR", str(tmp_path / "upload"))
+    model = tmp_path / "models" / "seed0" / "last" / "model.safetensors"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(bytes(range(256)) * 1000)
+    machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
+    for _ in range(2):
+        machine.upload(tmp_path / "models")
+    copy = tmp_path / "upload" / "seed0" / "last" / "model.safetensors"
+    assert copy.read_bytes() == model.read_bytes()
