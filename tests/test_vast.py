@@ -164,8 +164,11 @@ def test_next_machine_is_tried_after_a_failed_start(
 ) -> None:
     tried: list[int] = []
 
-    def rent(client: Any, offer: Any, *args: Any) -> Any:
+    secrets: set[str] = set()
+
+    def rent(client: Any, offer: Any, script: str, *args: Any) -> Any:
         tried.append(offer.id)
+        secrets.update(line for line in script.splitlines() if "host_secret" in line)
         return rental(vast, 60)
 
     def watch(*args: Any) -> int:
@@ -183,6 +186,7 @@ def test_next_machine_is_tried_after_a_failed_start(
     argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
     assert vast.main(argv) == 0
     assert tried == [2, 1]
+    assert len(secrets) == 2
 
 
 SHA256 = "0123456789abcdef" * 4
@@ -198,6 +202,8 @@ def test_rental_survives_a_restart(vast: ModuleType, tmp_path: Path) -> None:
             instance_id=7, ends_at=1.0, hourly=0.4, host_secret="s", dataset=archive, upload=folder
         )
         saved.save(tmp_path / "rental.json")
+        if sys.platform != "win32":
+            assert (tmp_path / "rental.json").stat().st_mode & 0o777 == 0o600
         assert vast.Rental.load(tmp_path / "rental.json") == saved
 
 
@@ -237,11 +243,14 @@ def test_broken_off_download_keeps_the_earlier_file(
     scp.write_text('#!/bin/bash\necho complete > "${@: -1}"\n')
     scp.chmod(0o755)
     machine.download("model", target)
+    sibling = target.with_name(f"{target.name}.part")
+    sibling.write_text("another result")
     scp.write_text('#!/bin/bash\necho half > "${@: -1}"\nexit 1\n')
     with pytest.raises(subprocess.CalledProcessError):
         machine.download("model", target)
     assert target.read_text() == "complete\n"
-    assert list(target.parent.iterdir()) == [target]
+    assert sibling.read_text() == "another result"
+    assert [path.name for path in run_dir.iterdir()] == ["results"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")
@@ -307,12 +316,41 @@ def test_uploads_stop_at_the_traffic_that_was_budgeted(
     folder.mkdir()
     monkeypatch.setattr(vast.Machine, "run", lambda self, command: "waiting")
     (tmp_path / "bin" / "ssh").write_text("#!/bin/bash\ncat > /dev/null\nexit 255\n")
-    machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
     for _ in range(vast.INPUT_TRIES):
         with pytest.raises(subprocess.CalledProcessError):
-            machine.upload(folder, 60)
+            vast.Machine("host", 22, tmp_path / "key", tmp_path).upload(folder, 60)
     with pytest.raises(RuntimeError, match="failed 3 times"):
-        machine.upload(folder, 60)
+        vast.Machine("host", 22, tmp_path / "key", tmp_path).upload(folder, 60)
+
+
+def test_folder_state_follows_the_content(vast: ModuleType, tmp_path: Path) -> None:
+    model = tmp_path / "models" / "model.safetensors"
+    model.parent.mkdir()
+    model.write_bytes(b"one")
+    earlier = model.stat()
+    state = vast.folder_state(model.parent)
+    model.write_bytes(b"two")
+    os.utime(model, ns=(earlier.st_atime_ns, earlier.st_mtime_ns))
+    assert vast.folder_state(model.parent) != state
+    model.write_bytes(b"one")
+    assert vast.folder_state(model.parent) == state
+
+
+def test_run_is_watched_once(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeVast()
+
+    def watch_again(*args: Any) -> Any:
+        with pytest.raises(BlockingIOError, match="another process"):
+            vast.watch(client, rental(vast, 60), tmp_path / "key", tmp_path)
+        assert client.rented
+        raise vast.StartError("enough")
+
+    monkeypatch.setattr(vast, "connect", watch_again)
+    with pytest.raises(vast.StartError, match="enough"):
+        vast.watch(client, rental(vast, 60), tmp_path / "key", tmp_path)
+    assert not client.rented
 
 
 def test_dataset_link_is_only_signed_for_https(
