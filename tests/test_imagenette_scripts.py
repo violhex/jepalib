@@ -69,7 +69,7 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
             archive.addfile(directory)
 
     monkeypatch.setenv("UPLOAD_DIR", "uploaded models")
-    models = ("seed0/last", "seed0/checkpoint_1", "seed/0_last")
+    models = ("seed0/last", "seed0/checkpoint_1", "seed/0_last", ".hidden/last")
     for model in models:
         checkpoint = tmp_path / "uploaded models" / model
         checkpoint.mkdir(parents=True)
@@ -134,7 +134,7 @@ def test_score_leaves_no_checkpoint_out(
     script = ["bash", SCRIPTS / "score.sh"]
     result = subprocess.run(script, cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert result.returncode == 1
-    assert f"models/{folder}/model.safetensors" in result.stderr
+    assert f"scored: {folder}/model.safetensors" in result.stderr
     assert "good" not in result.stderr
     assert not (tmp_path / "calls").exists()
 
@@ -144,7 +144,7 @@ def test_score_refuses_names_that_cannot_be_copied_back(
 ) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     monkeypatch.setenv("UPLOAD_DIR", "models")
-    for name in ("lambda0.05_seed0", "odd\\name"):
+    for name in ("lambda0.05_seed0", "odd\\name", "odd name"):
         checkpoint = tmp_path / "models" / name / "last"
         checkpoint.mkdir(parents=True)
         (checkpoint / "model.safetensors").touch()
@@ -152,7 +152,11 @@ def test_score_refuses_names_that_cannot_be_copied_back(
         ["bash", SCRIPTS / "score.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=10
     )
     assert result.returncode == 1
-    assert "rename odd\\name/last/model.safetensors" in result.stderr
+    lines = result.stderr.splitlines()
+    assert [line.split(":")[0] for line in lines] == [
+        "rename odd name/last/model.safetensors",
+        "rename odd\\name/last/model.safetensors",
+    ]
     assert not (tmp_path / "calls").exists()
 
 
