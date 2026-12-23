@@ -23,11 +23,13 @@ class SearchRange:
         low: Smallest value.
         high: Largest value.
         log: Whether to sample on a logarithmic scale.
+        integer: Whether to sample whole numbers, including both ends.
     """
 
     low: float
     high: float
     log: bool = False
+    integer: bool = False
 
     def __post_init__(self) -> None:
         """Validate the range."""

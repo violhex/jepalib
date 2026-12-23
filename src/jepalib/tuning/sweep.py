@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -11,6 +12,7 @@ from typing import Any
 import torch
 
 from jepalib.base import Recipe, SearchRange, SearchSpace
+from jepalib.data import preload_workers
 from jepalib.evaluation import KNNConfig, evaluate_knn
 from jepalib.training import EpochResult, TrainingConfig, train
 
@@ -117,6 +119,8 @@ def sweep[ConfigT](
     """Search for the setting with the highest k-NN accuracy.
 
     Trials are not ranked by training loss, because a collapsed model can reach a very low one.
+    They run in the current environment: under `uv run`, Ray would otherwise copy the working
+    directory, data included, and install the packages again for every worker.
 
     Args:
         recipe: Recipe of the variant.
@@ -127,12 +131,14 @@ def sweep[ConfigT](
         space: Ranges to search, or None for those of the recipe.
 
     Returns:
-        The best setting, which is also written to sweep.json in the run folder.
+        The best setting, which is also written to sweep.json in the run folder. Every finished
+        trial is in sweep_trials.json.
 
     Raises:
         ImportError: If the tune extra is not installed.
         RuntimeError: If no trial finished.
     """
+    os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
     try:
         from ray import tune
         from ray.tune.search.optuna import OptunaSearch
@@ -150,12 +156,16 @@ def sweep[ConfigT](
 
     def trainable(params: dict[str, dict[str, float]]) -> dict[str, float]:
         """Run one trial inside a Ray worker."""
+        preload_workers()
         trial_name = tune.get_context().get_trial_name()
         trial_config = replace(base, experiment_name=f"{base.experiment_name}/{trial_name}")
         return run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
 
     def to_domain(search_range: SearchRange) -> Any:
         """Convert a range to its Ray Tune equivalent."""
+        if search_range.integer:
+            whole = tune.lograndint if search_range.log else tune.randint
+            return whole(round(search_range.low), round(search_range.high) + 1)
         sampler = tune.loguniform if search_range.log else tune.uniform
         return sampler(search_range.low, search_range.high)
 
@@ -177,7 +187,8 @@ def sweep[ConfigT](
         ),
         run_config=tune.RunConfig(name="ray", storage_path=str(base.run_dir)),
     )
-    best = tuner.fit().get_best_result()
+    results = tuner.fit()
+    best = results.get_best_result()
 
     if best.config is None or best.metrics is None:
         raise RuntimeError("the sweep finished without a result")
@@ -186,6 +197,14 @@ def sweep[ConfigT](
         params=best.config,
         metrics={name: best.metrics[name] for name in (METRIC, f"{METRIC}_std", "train_loss")},
     )
+    names = (METRIC, f"{METRIC}_std", "train_loss")
+    trials = [
+        {"params": trial.config, "metrics": {name: trial.metrics[name] for name in names}}
+        for trial in (results[index] for index in range(len(results)))
+        if trial.metrics is not None and METRIC in trial.metrics
+    ]
+    trials_path = base.run_dir / "sweep_trials.json"
+    trials_path.write_text(json.dumps(trials, indent=2), encoding="utf-8")
     path = base.run_dir / "sweep.json"
     path.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
     logger.info("best setting: %s, %s", result.params, result.metrics)
@@ -197,13 +216,24 @@ def replace_fields[ConfigT](config: ConfigT, changes: Mapping[str, float]) -> Co
 
     Args:
         config: Dataclass instance to copy.
-        changes: New values by field name.
+        changes: New values by field name. A dot reaches into a nested configuration, such as
+            encoder.drop_path.
 
     Returns:
         The copy.
     """
+    values: dict[str, Any] = {}
+    nested: dict[str, dict[str, float]] = {}
+    for name, value in changes.items():
+        outer, _, inner = name.partition(".")
+        if inner:
+            nested.setdefault(outer, {})[inner] = value
+        else:
+            values[outer] = value
+    for outer, inner_changes in nested.items():
+        values[outer] = replace_fields(getattr(config, outer), inner_changes)
     copy: Any = config
-    return replace(copy, **changes)
+    return replace(copy, **values)
 
 
 def _record_loss(losses: list[float], result: EpochResult) -> None:

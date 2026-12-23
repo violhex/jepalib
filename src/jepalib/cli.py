@@ -1,7 +1,6 @@
 """Command line of the package: train, evaluate, sweep, benchmark, and convert variants."""
 
 import logging
-import multiprocessing
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 from collections.abc import Collection, Sequence
 from dataclasses import MISSING, fields
@@ -12,6 +11,7 @@ from typing import Any, get_args, get_type_hints
 import torch
 
 from jepalib.benchmark import PROTOCOLS, Protocol, compare, find_results, run_benchmark
+from jepalib.data import preload_workers
 from jepalib.data.prepare import prepare_images
 from jepalib.evaluation import (
     AttentiveProbeConfig,
@@ -220,8 +220,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
     configure_logging(args.log_level)
-    if "forkserver" in multiprocessing.get_all_start_methods():
-        multiprocessing.set_forkserver_preload(["jepalib"])
+    preload_workers()
 
     if args.command == "evaluate":
         _evaluate(args)

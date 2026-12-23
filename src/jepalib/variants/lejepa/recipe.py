@@ -161,9 +161,16 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
         """Describe the hyperparameters worth sweeping.
 
         Returns:
-            Ranges for the peak learning rate and the weight of SIGReg.
+            Ranges for the peak learning rate, the warmup, the weight of SIGReg, and the
+            stochastic depth.
         """
         return {
-            "training": {"learning_rate": SearchRange(low=1e-4, high=2e-3, log=True)},
-            "model": {"sigreg_weight": SearchRange(low=0.01, high=0.2, log=True)},
+            "training": {
+                "learning_rate": SearchRange(low=3e-4, high=4e-3, log=True),
+                "warmup_epochs": SearchRange(low=1, high=15, integer=True),
+            },
+            "model": {
+                "sigreg_weight": SearchRange(low=0.01, high=0.1, log=True),
+                "encoder.drop_path": SearchRange(low=0.0, high=0.2),
+            },
         }

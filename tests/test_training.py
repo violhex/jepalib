@@ -15,8 +15,9 @@ from jepalib.training import (
     load_model,
     weight_decay_at,
 )
-from jepalib.tuning.sweep import run_trial
+from jepalib.tuning.sweep import replace_fields, run_trial
 from jepalib.variants.ijepa import IJEPAConfig
+from jepalib.variants.lejepa import LeJEPAConfig
 
 
 @pytest.fixture
@@ -158,3 +159,16 @@ def test_sweep_trial_averages_seeds(
     )
     assert set(metrics) == {"knn_top1", "knn_top1_std", "train_loss"}
     assert (training_config.run_dir / "seed_1" / "config.json").is_file()
+
+
+def test_swept_fields_reach_nested_configurations() -> None:
+    config = LeJEPAConfig()
+    changed = replace_fields(config, {"sigreg_weight": 0.1, "encoder.drop_path": 0.2})
+    assert (changed.sigreg_weight, changed.encoder.drop_path) == (0.1, 0.2)
+    assert changed.encoder.depth == config.encoder.depth
+    assert changed.views == config.views
+
+
+def test_lejepa_search_space_names_existing_fields() -> None:
+    space = jepalib.get_recipe("lejepa").search_space()
+    replace_fields(LeJEPAConfig(), {name: value.low for name, value in space["model"].items()})
