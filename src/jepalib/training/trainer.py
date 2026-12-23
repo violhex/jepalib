@@ -8,7 +8,7 @@ from statistics import fmean
 from typing import Any, NoReturn, cast
 
 import torch
-from accelerate import Accelerator
+from accelerate import Accelerator, DistributedType
 from accelerate.utils import set_seed
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
@@ -61,11 +61,14 @@ class Trainer[ConfigT]:
             on_epoch_end: Function called on every process after each epoch, or None.
 
         Raises:
-            ValueError: If the dataset is smaller than one batch.
+            ValueError: If the dataset is smaller than one batch, or if DeepSpeed is used. DeepSpeed
+                changes the weights during the backward pass, before a step can be checked.
         """
         self.config = config
         self.on_epoch_end = on_epoch_end
         self.accelerator = self._build_accelerator(recipe.name, model_config)
+        if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
+            raise ValueError("training does not support DeepSpeed")
 
         if self.accelerator.is_main_process:
             save_run_config(recipe.name, model_config, config)
@@ -254,8 +257,7 @@ class Trainer[ConfigT]:
                     metrics = self._optimizer_step()
 
                 if self.accelerator.sync_gradients:
-                    if grad_norm is not None:
-                        metrics["grad_norm"] = grad_norm
+                    metrics["grad_norm"] = grad_norm
                     metrics |= self.model.on_step_end(self.step, self.schedule_steps)
                     losses.append(mean_loss)
                     step_loss = 0.0
@@ -268,37 +270,35 @@ class Trainer[ConfigT]:
 
         return fmean(losses)
 
-    def _is_usable(self, loss: float, grad_norm: float | None) -> bool:
+    def _is_usable(self, loss: float, grad_norm: float) -> bool:
         """Say whether a step may change the weights.
 
         With fp16, gradients overflow now and then. The gradient scaler then skips the step and
-        lowers its scale, so only the loss counts.
+        lowers its scale, so only the loss counts. The rest of the step still happens, such as the
+        update of I-JEPA's target encoder, because Meta's training loop does the same.
 
         Args:
             loss: Loss of the step.
-            grad_norm: Gradient norm of the step, or None if it is not known.
+            grad_norm: Gradient norm of the step.
 
         Returns:
             Whether the loss is finite, and the gradient too unless a scaler looks after it.
         """
-        if grad_norm is None or self.accelerator.scaler is not None:
+        if self.accelerator.scaler is not None:
             return math.isfinite(loss)
         return math.isfinite(loss) and math.isfinite(grad_norm)
 
-    def _clip_gradients(self) -> float | None:
+    def _clip_gradients(self) -> float:
         """Limit the gradient norm, if the configuration asks for it.
 
         Returns:
-            The gradient norm before clipping, or None with DeepSpeed, which clips by itself and may
-            not tell the norm.
+            The gradient norm before clipping.
         """
         limit = self.config.max_grad_norm if self.config.max_grad_norm is not None else math.inf
         norm = self.accelerator.clip_grad_norm_(self.trainable_params, limit)
-        return None if norm is None else float(norm)
+        return cast(Tensor, norm).item()
 
-    def _fail(
-        self, epoch: int, loss: float, grad_norm: float | None, batches: list[Any]
-    ) -> NoReturn:
+    def _fail(self, epoch: int, loss: float, grad_norm: float, batches: list[Any]) -> NoReturn:
         """Find out where a step that is not finite broke, save it if asked to, and stop.
 
         The forward pass is repeated with the same weights and batches. If it is finite this time,

@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from importlib.metadata import version
 from itertools import islice
@@ -76,6 +77,8 @@ class SeedResult:
         trained: Scores after training.
         code_digest: Hash of the source code of this package.
         versions: Versions of the packages that produced the result.
+        settings_digest: Hash of the variant's and the optimizer's settings, or None in older files.
+        planned_seeds: All seeds of the protocol, or None in older files.
     """
 
     variant: str
@@ -92,6 +95,8 @@ class SeedResult:
     trained: Scores
     code_digest: str
     versions: dict[str, str]
+    settings_digest: str | None = None
+    planned_seeds: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -122,8 +127,9 @@ def run_benchmark[ConfigT](
     model_config: ConfigT,
     training_config: TrainingConfig,
     protocol: Protocol,
+    seeds: Sequence[int] | None = None,
 ) -> list[SeedResult]:
-    """Train and score one variant with every seed of a protocol.
+    """Train and score one variant with the seeds of a protocol.
 
     Finished seeds are read back instead of repeated, and an interrupted seed continues from its
     last checkpoint.
@@ -134,15 +140,19 @@ def run_benchmark[ConfigT](
         training_config: Optimization settings of the variant, and the data and output folders. The
             protocol replaces the seed and the number of epochs, and warmup keeps its share.
         protocol: Conditions of the benchmark.
+        seeds: Seeds of the protocol to run now, or None for all of them.
 
     Returns:
-        One result per seed.
+        One result per seed that was asked for.
 
     Raises:
         PreflightError: If the variant is visibly broken.
-        ValueError: If the settings or the data do not fit the protocol, or if the run folder holds
-            a run with other settings.
+        ValueError: If the settings, the seeds, or the data do not fit the protocol, or if the run
+            folder holds a run with other settings.
     """
+    seeds = protocol.seeds if seeds is None else seeds
+    if len(set(seeds)) != len(seeds) or not set(seeds) <= set(protocol.seeds):
+        raise ValueError(f"seeds must be different ones of {protocol.seeds}, got {tuple(seeds)}")
     if int(os.environ.get("WORLD_SIZE", "1")) > 1:
         raise ValueError("the benchmark runs in one process, start it without several GPUs")
     protocol.check_model(model_config)
@@ -150,7 +160,7 @@ def run_benchmark[ConfigT](
     plan = _make_plan(recipe, model_config, training_config, protocol, dataset)
 
     results = []
-    for seed in protocol.seeds:
+    for seed in seeds:
         seed_config = replace(
             training_config,
             experiment_name=f"{training_config.experiment_name}/seed_{seed}",
@@ -312,6 +322,8 @@ def read_result(path: Path) -> SeedResult:
     record = json.loads(path.read_text(encoding="utf-8"))
     for name in ("untrained", "trained"):
         record[name] = Scores(**record[name])
+    if record.get("planned_seeds") is not None:
+        record["planned_seeds"] = tuple(record["planned_seeds"])
     return SeedResult(**record)
 
 
@@ -449,6 +461,8 @@ def _run_seed[ConfigT](
         trained=trained,
         code_digest=code_digest,
         versions={name: version(name) for name in ("jepalib", "torch")},
+        settings_digest=plan.settings_digest,
+        planned_seeds=protocol.seeds,
     )
 
 

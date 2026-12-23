@@ -4,7 +4,7 @@ from typing import Any, cast
 
 import pytest
 import torch
-from accelerate import Accelerator
+from accelerate import Accelerator, DistributedType
 from accelerate.state import AcceleratorState, GradientState
 
 import jepalib
@@ -227,17 +227,12 @@ def test_a_gradient_scaler_skips_an_overflow_without_stopping_the_run(
     assert all(value.isfinite().all() for value in model.state_dict().values())
 
 
-@pytest.mark.parametrize("grad_norm", [None, 3])
-def test_gradient_norm_may_be_missing_or_a_number(
-    tiny_config: IJEPAConfig,
-    training_config: TrainingConfig,
-    monkeypatch: pytest.MonkeyPatch,
-    grad_norm: int | None,
+def test_deepspeed_is_refused(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(Accelerator, "clip_grad_norm_", lambda *args: grad_norm)
-    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
-    trainer.fit()
-    assert trainer.step == trainer.total_steps
+    monkeypatch.setattr(Accelerator, "distributed_type", DistributedType.DEEPSPEED)
+    with pytest.raises(ValueError, match="DeepSpeed"):
+        Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
 
 
 def test_training_says_when_a_failure_does_not_repeat(

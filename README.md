@@ -265,7 +265,7 @@ uv run jepalib compare work_dir
 - I-JEPA trains on 512 images per step, in four parts of 128. Its masks are cut to the shortest one in each part, and Meta also uses 128 images per GPU.
 - Training stops at the first loss or gradient that is not finite. It says where the number appeared. `--save_failed_step` also saves the weights and the images of that step to `non_finite.pt`, which `scripts/benchmark.sh` turns on. With fp16 only the loss counts, because the gradient scaler skips steps that overflow.
 - Stopping is fine. The same command continues from the last checkpoint and skips finished seeds.
-- `compare` refuses to mix results from different protocols or images.
+- `compare` refuses to mix results from different protocols or images, or seeds of one run with different settings.
 - Lower `--per_gpu_batch_size` if it does not fit. The learning rate is not adjusted for you.
 - One GPU only, and image variants only. V-JEPA needs a video version of this.
 

@@ -4,6 +4,7 @@ reviews:
   profile: chill
   auto_review:
     drafts: true
+    base_branches: [".*"]
   path_filters:
     - "!uv.lock"
   path_instructions:

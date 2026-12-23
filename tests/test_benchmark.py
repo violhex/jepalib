@@ -247,7 +247,14 @@ def test_benchmark_spends_the_budget_and_continues(
     tiny_config: IJEPAConfig, benchmark_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recipe = jepalib.get_recipe("ijepa")
+    first = run_benchmark(recipe, tiny_config, benchmark_config, TINY, [0])
+    assert [result.seed for result in first] == [0]
+    assert first[0].planned_seeds == (0, 1)
     results = run_benchmark(recipe, tiny_config, benchmark_config, TINY)
+    assert results[0] == first[0]
+    for seeds in ([0, 0], [7]):
+        with pytest.raises(ValueError, match="seeds must be different ones"):
+            run_benchmark(recipe, tiny_config, benchmark_config, TINY, seeds)
 
     plan = json.loads((benchmark_config.run_dir / "plan.json").read_text())
     per_epoch = plan["flops_per_image"] * 18
@@ -322,6 +329,8 @@ def make_result(seed: int, trained: float, **changes: Any) -> SeedResult:
         trained=scores(trained),
         code_digest="c",
         versions={},
+        settings_digest="s",
+        planned_seeds=(0, 1),
     )
     return replace(result, **changes)
 
@@ -337,11 +346,17 @@ def test_compare_marks_runs_that_did_not_learn() -> None:
 
 
 def test_compare_does_not_call_a_run_learned_before_all_seeds() -> None:
-    results = [make_result(seed, 0.3, protocol="imagenet100") for seed in range(3)]
+    results = [make_result(seed, 0.3, planned_seeds=(0, 1, 2)) for seed in range(3)]
     assert compare(results[:2]).endswith("| not all seeds yet |")
     assert compare(results).endswith("| yes |")
-    failed = make_result(0, 0.1, protocol="imagenet100")
-    assert compare([failed]).endswith("| no (k-NN, linear, attentive) |")
+    assert compare([make_result(0, 0.1)]).endswith("| no (k-NN, linear, attentive) |")
+    older = [make_result(seed, 0.3, planned_seeds=None) for seed in range(2)]
+    assert compare(older).endswith("| seeds unknown |")
+
+
+def test_compare_refuses_a_run_put_together_from_different_settings() -> None:
+    with pytest.raises(ValueError, match="mixes results of different settings"):
+        compare([make_result(0, 0.3), make_result(1, 0.3, settings_digest="other")])
 
 
 @pytest.mark.parametrize("changes", [{"protocol_digest": "q"}, {"dataset_fingerprint": "e"}])
@@ -372,10 +387,13 @@ def test_compare_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
 def test_benchmark_seed_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    received: list[Protocol] = []
+    received: list[tuple[int, ...]] = []
 
-    def record(recipe: Any, model: Any, training: Any, protocol: Protocol) -> list[SeedResult]:
-        received.append(protocol)
+    def record(
+        recipe: Any, model: Any, training: Any, protocol: Protocol, seeds: list[int]
+    ) -> list[SeedResult]:
+        assert protocol == PROTOCOLS["imagenet100"]
+        received.append(tuple(seeds))
         return [make_result(0, 0.3)]
 
     monkeypatch.setattr("jepalib.cli.run_benchmark", record)
@@ -391,5 +409,4 @@ def test_benchmark_seed_selection(
         main([*command, "--seeds", "0", "0"])
     assert error.value.code == 2
     assert "--seeds must be unique" in capsys.readouterr().err
-    assert [protocol.seeds for protocol in received] == [(1,), (2, 0), (0, 1, 2)]
-    assert {protocol.digest for protocol in received} == {PROTOCOLS["imagenet100"].digest}
+    assert received == [(1,), (2, 0), (0, 1, 2)]

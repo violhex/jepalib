@@ -4,7 +4,7 @@ import logging
 import multiprocessing
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 from collections.abc import Collection, Sequence
-from dataclasses import MISSING, fields, replace
+from dataclasses import MISSING, fields
 from pathlib import Path
 from types import UnionType
 from typing import Any, get_args, get_type_hints
@@ -253,8 +253,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "train":
         train(recipe, model_config, training_config)
     elif args.command == "benchmark":
-        protocol = replace(PROTOCOLS[args.protocol], seeds=tuple(args.seeds))
-        results = run_benchmark(recipe, model_config, training_config, protocol)
+        protocol = PROTOCOLS[args.protocol]
+        results = run_benchmark(recipe, model_config, training_config, protocol, args.seeds)
         print(compare(results))
     else:
         sweep(
