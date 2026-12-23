@@ -1,0 +1,487 @@
+{
+  "step": "match_review",
+  "attempt": 4,
+  "code": "0fe1ba225f632d4c",
+  "after": "4dc1d811c0d02ca3",
+  "reviewer": "fourth separate AI reviewer",
+  "rerun": [
+    {
+      "part": "inputs",
+      "name": "number of parameters",
+      "ours": 26590912,
+      "reference": 26590912,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 0",
+      "ours": 0.0001,
+      "reference": 0.0001,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "loss",
+      "name": "loss at step 0",
+      "ours": 0.2800568900697864,
+      "reference": 0.28005689009126006,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "gradient norm at step 0",
+      "ours": 1.1041889112163012,
+      "reference": 1.1041888629269632,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "gradient cosine at step 0",
+      "ours": 0.999999999999808,
+      "reference": 1.0,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "1 + largest gap of a parameter at step 0",
+      "ours": 1.000003209332247,
+      "reference": 1.0,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 1",
+      "ours": 0.00010074074074074075,
+      "reference": 0.00010074074074074073,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "loss",
+      "name": "loss at step 1",
+      "ours": 0.2409921731420494,
+      "reference": 0.24099216481757516,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "gradient norm at step 1",
+      "ours": 0.6352760682101545,
+      "reference": 0.6352758638336439,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "gradient cosine at step 1",
+      "ours": 0.9999999999911044,
+      "reference": 1.0,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "1 + largest gap of a parameter at step 1",
+      "ours": 1.0000045225133969,
+      "reference": 1.0,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 2",
+      "ours": 0.00010148148148148149,
+      "reference": 0.00010148148148148147,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "loss",
+      "name": "loss at step 2",
+      "ours": 0.2503035831005408,
+      "reference": 0.25030360238753013,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "gradient norm at step 2",
+      "ours": 0.8311738075860401,
+      "reference": 0.831173960623429,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "gradient cosine at step 2",
+      "ours": 0.9999999999961215,
+      "reference": 1.0,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "1 + largest gap of a parameter at step 2",
+      "ours": 1.000003857929758,
+      "reference": 1.0,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 3",
+      "ours": 0.00010222222222222223,
+      "reference": 0.00010222222222222223,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "loss",
+      "name": "loss at step 3",
+      "ours": 0.23780866942321555,
+      "reference": 0.23780867275621023,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "gradient norm at step 3",
+      "ours": 0.7129515430877849,
+      "reference": 0.7129515788709501,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "gradient cosine at step 3",
+      "ours": 0.9999999999962531,
+      "reference": 1.0,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "gradients",
+      "name": "1 + largest gap of a parameter at step 3",
+      "ours": 1.0000041497330776,
+      "reference": 1.0,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 180",
+      "ours": 0.00023333333333333333,
+      "reference": 0.00023333333333333333,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 360",
+      "ours": 0.00036666666666666667,
+      "reference": 0.00036666666666666597,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 540",
+      "ours": 0.0005,
+      "reference": 0.0005,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 720",
+      "ours": 0.0004957475316460545,
+      "reference": 0.000495747531646055,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 900",
+      "ours": 0.0004831349392937379,
+      "reference": 0.0004831349392937377,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 1080",
+      "ours": 0.0004625917296484712,
+      "reference": 0.0004625917296484714,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 1260",
+      "ours": 0.00043481747707585966,
+      "reference": 0.00043481747707585966,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 1440",
+      "ours": 0.00040075800043571936,
+      "reference": 0.0004007580004357192,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 1620",
+      "ours": 0.00036157315435519054,
+      "reference": 0.00036157315435518994,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 1800",
+      "ours": 0.0003185973317705028,
+      "reference": 0.00031859733177050186,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 1980",
+      "ours": 0.0002732940227759597,
+      "reference": 0.0002732940227759593,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 2160",
+      "ours": 0.0002272059772240404,
+      "reference": 0.0002272059772240401,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 2340",
+      "ours": 0.00018190266822949735,
+      "reference": 0.0001819026682294973,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 2520",
+      "ours": 0.00013892684564480962,
+      "reference": 0.0001389268456448095,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 2700",
+      "ours": 9.974199956428074e-05,
+      "reference": 9.974199956428058e-05,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 2880",
+      "ours": 6.568252292414043e-05,
+      "reference": 6.568252292414038e-05,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 3060",
+      "ours": 3.790827035152891e-05,
+      "reference": 3.790827035152879e-05,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 3240",
+      "ours": 1.7365060706262165e-05,
+      "reference": 1.7365060706262124e-05,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 3420",
+      "ours": 4.75246835394553e-06,
+      "reference": 4.752468353945528e-06,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "LR at step 3599",
+      "ours": 5.001316231728457e-07,
+      "reference": 5.001316231728457e-07,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "first weight decay",
+      "ours": 0.05,
+      "reference": 0.05,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "schedule",
+      "name": "last weight decay",
+      "ours": 0.05,
+      "reference": 0.05,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "loss",
+      "name": "sum of both terms at step 0",
+      "ours": 1.5507713121743283,
+      "reference": 1.5507713329836281,
+      "arm": "tuned",
+      "against": "independent_code"
+    },
+    {
+      "part": "loss",
+      "name": "sum of both terms at step 1",
+      "ours": 1.4511260413655904,
+      "reference": 1.4511259715920883,
+      "arm": "tuned",
+      "against": "independent_code"
+    },
+    {
+      "part": "loss",
+      "name": "sum of both terms at step 2",
+      "ours": 1.460131086694072,
+      "reference": 1.4601311078157098,
+      "arm": "tuned",
+      "against": "independent_code"
+    },
+    {
+      "part": "loss",
+      "name": "sum of both terms at step 3",
+      "ours": 1.4234383982628356,
+      "reference": 1.4234384606854962,
+      "arm": "tuned",
+      "against": "independent_code"
+    },
+    {
+      "part": "inputs",
+      "name": "large crops: contrast",
+      "ours": 0.8462605459484545,
+      "reference": 0.8475521571050186,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "inputs",
+      "name": "large crops: detail",
+      "ours": 0.1216583970408974,
+      "reference": 0.12189577738136895,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "inputs",
+      "name": "large crops: spread of brightness",
+      "ours": 0.6831571563235858,
+      "reference": 0.6833181950378832,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "inputs",
+      "name": "large crops: second moment",
+      "ours": 1.3933829497102281,
+      "reference": 1.3960849422822095,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "inputs",
+      "name": "small crops: contrast",
+      "ours": 0.7217954407296707,
+      "reference": 0.7236385145932591,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "inputs",
+      "name": "small crops: detail",
+      "ours": 0.13814848515518308,
+      "reference": 0.1383918573363114,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "inputs",
+      "name": "small crops: spread of brightness",
+      "ours": 0.7625087285162365,
+      "reference": 0.7627417883188758,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "inputs",
+      "name": "small crops: second moment",
+      "ours": 1.3276051384823924,
+      "reference": 1.3310475623422031,
+      "arm": "tuned",
+      "against": "official_code"
+    },
+    {
+      "part": "loss",
+      "name": "SIGReg of random embeddings",
+      "ours": 74.49794966048006,
+      "reference": 74.49794966048006,
+      "arm": "tuned",
+      "against": "independent_code"
+    },
+    {
+      "part": "gradients",
+      "name": "SIGReg gradient",
+      "ours": 0.7833857057239058,
+      "reference": 0.7833857057239056,
+      "arm": "tuned",
+      "against": "independent_code"
+    }
+  ],
+  "criteria": {
+    "sources_read": {
+      "question": "The paper and the official code were read, not only the notes about them",
+      "passed": true,
+      "evidence": "Read sections 4.2.3 (end) to 6.2 of the paper (arXiv 2511.08544, text copy of the PDF), not sections 1 to 4.2.2, most of 6.3 and later, the proofs or the appendix. Algorithm 1 (17 points on [-5, 5]), Algorithm 2 (center of the large crops, (1-lambda)*prediction + lambda*SIGReg per view) and section 6.1 (lambda 0.05, 2 large + 8 small crops, 1024 directions) agree with nn/sigreg.py, lejepa/model.py and the arm. Read in the authors' clone at c293d29: README.md, MINIMAL.md, all five files in scripts/, epps_pulley.py and slicing.py. In stable-pretraining at eed06e8 only the loss part of lejepa/forward.py was read, its SIGReg was run but not read."
+    },
+    "comparison_rerun": {
+      "question": "The comparison was run again and gave the same numbers",
+      "passed": true,
+      "evidence": "Ran compare.py again on the 320 px images: 57 rows, all exactly equal to match.json. Largest relative gaps: loss 8e-8, gradients 5e-6, schedule 3e-15, crop statistics 0.26%, all far inside the tolerances. It builds our real model, crops and learning rate schedule from the plan's flags. The reference takes our positions, SIGReg range, beta2, clipping and warmup, and has antialiasing and stochastic depth off. The lists say all of that. It takes its own optimizer steps, and not_checked says so. I read trainer.py: same AdamW settings, clipping before the step, same order. git diff d28d7e2 c932a06 changes only DIFFERENCES and NOT_CHECKED in compare.py, no plan, no src and no scripts."
+    },
+    "differences_complete": {
+      "question": "No difference from the official code is missing from the list",
+      "passed": true,
+      "evidence": "Checked every sentence, found none that is wrong and no missing difference that could change the result. The corrected sentences hold: on 32 Imagenette images our patches have size 0.35 and positions 0.71 (ratio 0.49), timm's 0.70 and 0.020 (ratio 34.9). Patch weights have standard deviation 0.020 against 0.042, the last layers of block 12 0.0041 against 0.020 (a fifth). Antialiasing moved the loss of random images by 0.24%, 0.03% and 0.11% with three seeds ('up to 0.3%'). The MINIMAL.md and launch_inet10.py numbers match the files. Small gaps, not blocking: (1) the sweep changes the peak learning rate but final_lr stays 5e-7, while the README uses peak/1000, so up to 4e-6 at a peak of 4e-3. (2) The authors' ablation scripts have output size 512, ours is 64. The list says 512 only for launch_inet10.py, and Table 1d of the paper has 64 as the best size. (3) MINIMAL.md also has the 512 wide layer, SIGReg from 0 to 3 and solarizes 10% of the crops, which its sentence leaves out. (4) We compute SIGReg in float32, MINIMAL.md inside bfloat16 autocast."
+    },
+    "plan_is_fair": {
+      "question": "Every arm gets the same trials, data, and scoring, or the plan says not",
+      "passed": true,
+      "evidence": "Not verified by me: the config.json files on the user's PC say that the three old runs used imagenette2-320 (9469 training images) and the flags of old_recipe, with jepalib 0.1.0. The plan says the same. I compared the first 0.1.0 commit (4adb4f7) with today's code: same crops, SIGReg, schedule, decay on all weights and beta2 0.95, and its weights load into today's model. Both arms: 100 epochs, 3 seeds, all 9469 training images, the same flags apart from activation checkpointing, which does not change the result, and the same rescoring code on val (runner.py, _run_rescore). Only the new arm is searched (12 trials, one seed), and the plan says why. The sweep uses 7969 training and 1500 dev images and never val. Confirmation seeds 10 to 12 are new. The search space in recipe.py contains the old settings. verdict in gate.py fits the plan: at least 1 point, and p <= 0.05 needs every new seed above every old one. The plan names its weak points: k-NN ranks but the linear probe decides, val was looked at before, few trials with one seed, short trials favour fast starts, warmup in epochs, older package and other machine. Time by gate.py's formula at 26 s per tuning epoch and 34 s per scoring: sweep 3.4 h (limit 3.7), confirmation 3.2 h (limit 3.5), rescoring 0.5 h (limit 0.6). Above about 29 s per epoch the short test stops the study, for at most $0.27. At $0.40 per hour every hour limit costs less than its cost limit. The cost limits add up to $3.77."
+    }
+  }
+}
