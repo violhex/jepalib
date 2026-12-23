@@ -19,7 +19,7 @@ if ((workers > 24)); then workers=24; fi
 
 for weights in "$UPLOAD_DIR"/*/*/model.safetensors; do
     checkpoint=$(dirname "$weights")
-    name=$(basename "$(dirname "$checkpoint")")
+    name=$(basename "$(dirname "$checkpoint")")_$(basename "$checkpoint")
     uv run --no-sync jepalib evaluate "$checkpoint" --path_to_data "$data" \
         --num_workers "$workers" 2>&1 | tee "$results/${name}_default.log"
     uv run --no-sync jepalib evaluate "$checkpoint" --path_to_data "$data" \

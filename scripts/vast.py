@@ -48,7 +48,7 @@ DATASET_DIR = f"{WORKSPACE}/dataset"
 UPLOAD_DIR = f"{WORKSPACE}/upload"
 MAX_TRIES = 3
 RECORD_NAME = "rental.json"
-GONE_STATUSES = frozenset({404, 410})
+REFUSED_STATUSES = frozenset({400, 404, 410})
 FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
 
 ONSTART = """\
@@ -105,7 +105,7 @@ class StartError(RuntimeError):
 
 
 class OfferGoneError(RuntimeError):
-    """An offer that can no longer be rented."""
+    """An offer that Vast.ai refused to rent out, usually because it is gone."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -118,6 +118,7 @@ class Limits:
         max_cost: Highest total in dollars, for the full time and the expected downloads.
         download_gb: Expected downloads in GB.
         min_cores: Lowest number of virtual CPUs.
+        min_ghz: Lowest CPU clock rate in GHz.
     """
 
     max_price: float
@@ -125,6 +126,7 @@ class Limits:
     max_cost: float
     download_gb: float = DOWNLOAD_GB
     min_cores: int = 12
+    min_ghz: float = 0.0
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -190,6 +192,7 @@ class Offer:
         machine_id: Identifier of the physical machine, which can have several offers.
         gpu: Name of the GPU.
         cores: Number of virtual CPUs.
+        cpu: Name of the CPU.
         country: Location of the machine.
         hourly: Price per hour in dollars, with storage.
         download_price: Price per downloaded GB in dollars.
@@ -199,6 +202,7 @@ class Offer:
     machine_id: int
     gpu: str
     cores: float
+    cpu: str
     country: str
     hourly: float
     download_price: float
@@ -464,12 +468,15 @@ def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list
         f"disk_space>={disk} duration>={limits.max_hours / 24 + 0.1:.2f} "
         f"dph_total<={limits.max_price} geolocation notin [CN]"
     )
+    if limits.min_ghz:
+        query += f" cpu_ghz>={limits.min_ghz}"
     offers = [
         Offer(
             id=row["id"],
             machine_id=row["machine_id"],
             gpu=row["gpu_name"],
             cores=row["cpu_cores_effective"],
+            cpu=row.get("cpu_name") or "unknown CPU",
             country=row.get("geolocation") or "unknown",
             hourly=row["dph_total"],
             download_price=row["inet_down_cost"],
@@ -526,7 +533,7 @@ def rent(
         The rental.
 
     Raises:
-        OfferGoneError: If somebody else rented the machine or it went offline.
+        OfferGoneError: If Vast.ai refuses, for example because the machine is already taken.
     """
     try:
         created = client.create_instance(
@@ -541,8 +548,8 @@ def rent(
         )
     except Exception as error:
         response = getattr(error, "response", None)
-        if getattr(response, "status_code", None) in GONE_STATUSES:
-            raise OfferGoneError(f"offer {offer.id} is no longer available") from error
+        if response is not None and response.status_code in REFUSED_STATUSES:
+            raise OfferGoneError(f"offer {offer.id} was refused: {response.text[:300]}") from error
         raise
     rental = Rental(
         instance_id=int(created["new_contract"]),
@@ -778,6 +785,7 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     search.add_argument("--gpu", default="RTX_4090", help="GPU name, with underscores")
     search.add_argument("--disk", type=int, default=40, help="Disk space in GB, without --dataset")
     search.add_argument("--min_cores", type=int, default=12, help="Fewest virtual CPUs")
+    search.add_argument("--min_ghz", type=float, default=0.0, help="Lowest CPU clock rate")
     search.add_argument("--max_price", type=float, default=0.7, help="Dollars per hour")
     search.add_argument("--max_hours", type=float, default=1.0, help="Hours until destruction")
     search.add_argument("--max_cost", type=float, default=2.0, help="Dollars for the whole run")
@@ -834,15 +842,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_cost=args.max_cost,
         download_gb=DOWNLOAD_GB + dataset_gb,
         min_cores=args.min_cores,
+        min_ghz=args.min_ghz,
     )
     disk = args.disk + math.ceil(dataset_gb * 1.1)
     offers = find_offers(client, args.gpu, disk, limits)
     for offer in offers[:10]:
         logger.info(
-            "offer %d: %s, %.0f cores, %s, $%.3f/h, at most $%.2f",
+            "offer %d: %s, %.0f cores, %s, %s, $%.3f/h, at most $%.2f",
             offer.id,
             offer.gpu,
             offer.cores,
+            offer.cpu,
             offer.country,
             offer.hourly,
             offer.cost(limits),
