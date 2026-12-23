@@ -39,11 +39,13 @@ class EpochResult:
     Attributes:
         epoch: Index of the epoch.
         loss: Mean training loss.
+        metrics: Mean of everything else that was logged in the epoch, such as embedding_std.
         model: Model after the epoch, without distributed wrappers.
     """
 
     epoch: int
     loss: float
+    metrics: Mapping[str, float]
     model: JEPAModel
 
 
@@ -151,7 +153,7 @@ class Trainer[ConfigT]:
         )
 
         for epoch in range(first_epoch, self.config.epochs):
-            loss = self._train_epoch(epoch)
+            loss, metrics = self._train_epoch(epoch)
             self._log_info("epoch=%d loss=%.4f", epoch, loss)
 
             is_last_epoch = epoch == self.config.epochs - 1
@@ -161,7 +163,9 @@ class Trainer[ConfigT]:
                 self._log_info("saved %s", checkpoint)
 
             if self.on_epoch_end is not None:
-                self.on_epoch_end(EpochResult(epoch=epoch, loss=loss, model=self.model))
+                self.on_epoch_end(
+                    EpochResult(epoch=epoch, loss=loss, metrics=metrics, model=self.model)
+                )
 
         self.accelerator.end_training()
         return self.model
@@ -239,14 +243,14 @@ class Trainer[ConfigT]:
         self._log_info("resumed from %s", name)
         return first_epoch
 
-    def _train_epoch(self, epoch: int) -> float:
+    def _train_epoch(self, epoch: int) -> tuple[float, dict[str, float]]:
         """Train for one epoch.
 
         Args:
             epoch: Index of the epoch.
 
         Returns:
-            The mean loss over the optimizer steps.
+            The mean loss and the mean of every logged metric over the optimizer steps.
 
         Raises:
             FloatingPointError: If the loss or the gradient of a step is not finite. The weights are
@@ -254,6 +258,7 @@ class Trainer[ConfigT]:
         """
         self.wrapped_model.train()
         losses: list[float] = []
+        logged: list[dict[str, float]] = []
         step_loss: Tensor | float = 0.0
         step_batches: list[Any] = []
 
@@ -279,6 +284,7 @@ class Trainer[ConfigT]:
                     metrics["grad_norm"] = grad_norm
                     metrics |= self.model.on_step_end(self.step, self.schedule_steps)
                     losses.append(mean_loss)
+                    logged.append(metrics)
                     step_loss = 0.0
                     step_batches.clear()
 
@@ -287,7 +293,8 @@ class Trainer[ConfigT]:
                     progress_bar.set_postfix({"loss": mean_loss, **metrics})
                     progress_bar.update()
 
-        return fmean(losses)
+        means = {name: fmean(metrics[name] for metrics in logged) for name in logged[0]}
+        return fmean(losses), means
 
     def _clip_gradients(self) -> float:
         """Limit the gradient norm, if the configuration asks for it.

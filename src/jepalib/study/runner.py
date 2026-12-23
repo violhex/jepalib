@@ -213,7 +213,8 @@ def train_and_score(
         knn_config: Samples and split to score.
 
     Returns:
-        The seed, the loss of every epoch, the scores, and the speed and memory of the run.
+        The seed, the loss of every epoch, the collapse metrics of the training batches in the last
+        epoch, the scores, and the speed and memory of the run.
     """
     assert config.seed is not None
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -223,6 +224,7 @@ def train_and_score(
     del untrained
 
     losses: list[float] = []
+    batches: dict[str, float] = {}
     ends = [time.perf_counter()]
 
     def record(result: EpochResult) -> None:
@@ -230,6 +232,7 @@ def train_and_score(
         if not math.isfinite(result.loss):
             raise FloatingPointError(f"the loss is {result.loss} in epoch {result.epoch}")
         losses.append(result.loss)
+        batches.update({name: result.metrics[name] for name in ("embedding_std", "effective_rank")})
         ends.append(time.perf_counter())
 
     if torch.cuda.is_available():
@@ -240,6 +243,7 @@ def train_and_score(
     return {
         "seed": config.seed,
         "losses": losses,
+        "batches": batches,
         "untrained": before,
         "trained": after,
         "scoring_seconds": time.perf_counter() - ends[-1],

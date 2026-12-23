@@ -83,6 +83,7 @@ def make_plan() -> dict[str, Any]:
         "confirm_images": {"train": 16, "val": 8},
         "scored_per_class": {"train": 8, "dev": 4, "val": 4},
         "max_rescore_gap": 0.002,
+        "min_batch_std": 1e-9,
         "min_embedding_std": 1e-9,
         "min_effective_rank": 1.0,
         "script": "scripts/study_imagenette.sh",
@@ -190,6 +191,7 @@ def add_short(root: Path, *, untuned: dict[str, Any] | None = None, **changes: A
     study = Study(root)
     run = {
         "losses": [1.0, 0.5],
+        "batches": {"embedding_std": 0.5, "effective_rank": 5.0},
         "trained": {"embedding_std": 0.5, "effective_rank": 5.0},
         "seconds_per_epoch": 1.0,
         "scoring_seconds": 1.0,
@@ -534,6 +536,8 @@ def test_author_cannot_review_and_doubts_block(root: Path) -> None:
     [
         {"losses": [1.0, float("nan")]},
         {"losses": [1.0, 1.1]},
+        {"batches": {"embedding_std": 0.0, "effective_rank": 5.0}},
+        {"batches": {"embedding_std": math.nan, "effective_rank": 5.0}},
         {"trained": {"embedding_std": 0.0, "effective_rank": 5.0}},
         {"trained": {"embedding_std": 0.5, "effective_rank": float("nan")}},
         {"seconds_per_epoch": 3600.0},

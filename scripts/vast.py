@@ -72,6 +72,7 @@ WAITING_SUFFIX = ".waiting"
 MAX_TRIES = 3
 TRANSFER_TRIES = 5
 INPUT_TRIES = 3
+CLAIM_SECONDS = 60
 UPLOADS_NAME = "upload_tries"
 GIT_TIMEOUT = 300
 SSH_FAILED = 255
@@ -1046,6 +1047,7 @@ def startup_script(
     host_secret: str,
     dataset: Dataset | None = None,
     wait_for_upload: bool = False,
+    delay: int = 0,
 ) -> str:
     """Build the script that a machine runs when it starts.
 
@@ -1057,14 +1059,16 @@ def startup_script(
         dataset: Archive to unpack before the command, which finds it in DATASET_DIR.
         wait_for_upload: Whether the command needs an uploaded folder, which it finds in
             UPLOAD_DIR.
+        delay: Seconds before the command starts, so that a machine that turns out to be a
+            duplicate is destroyed first.
 
     Returns:
         The script.
     """
-    fetch = ""
+    fetch = f"sleep {delay}\n" if delay else ""
     if dataset:
         digest = shlex.quote(dataset.sha256)
-        fetch = f"bash {FETCHER} {LINK_FILE} {digest} {DATASET_DIR}\n"
+        fetch += f"bash {FETCHER} {LINK_FILE} {digest} {DATASET_DIR}\n"
         fetch += f"export DATASET_DIR={DATASET_DIR}\n"
     if wait_for_upload:
         fetch += f"touch {UPLOAD_DIR}{WAITING_SUFFIX}\n"
@@ -1320,7 +1324,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             continue
         host_secret = secrets.token_hex(32)
         script = startup_script(
-            commit, args.command, limits.max_hours, host_secret, dataset, args.upload is not None
+            commit,
+            args.command,
+            limits.max_hours,
+            host_secret,
+            dataset,
+            args.upload is not None,
+            CLAIM_SECONDS if args.study else 0,
         )
         try:
             rental = rent(

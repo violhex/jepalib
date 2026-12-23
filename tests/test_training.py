@@ -1,10 +1,14 @@
 import json
+import math
 from dataclasses import replace
 from pathlib import Path
+from statistics import fmean
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 import torch
+from accelerate import Accelerator
 from accelerate.state import AcceleratorState, GradientState
 
 import jepalib
@@ -21,6 +25,7 @@ from jepalib.training import (
 from jepalib.tuning.sweep import (
     SweepConfig,
     SweepResult,
+    _record_loss,
     _write_results,
     replace_fields,
     run_trial,
@@ -320,6 +325,34 @@ def test_sweep_results_are_replaced_together(
         _write_results(tmp_path, result, [], {"variant": "ijepa"})
     assert '"variant": "ijepa"' in caplog.text
     assert [path.read_text() for path in tmp_path.iterdir()] == [written]
+
+
+def test_epochs_with_a_broken_loss_end_a_trial() -> None:
+    losses: list[float] = []
+    for loss in (1.0, math.nan):
+        result = EpochResult(epoch=0, loss=loss, metrics={}, model=Mock())
+        if math.isfinite(loss):
+            _record_loss(losses, result)
+        else:
+            with pytest.raises(FloatingPointError, match="the loss is nan in epoch 0"):
+                _record_loss(losses, result)
+    assert losses == [1.0]
+
+
+def test_epochs_report_the_mean_of_what_was_logged(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: list[dict[str, float]] = []
+    results: list[EpochResult] = []
+    monkeypatch.setattr(Accelerator, "log", lambda self, values, **kwargs: logged.append(values))
+    jepalib.train(jepalib.get_recipe("ijepa"), tiny_config, training_config, results.append)
+    steps = len(logged) // len(results)
+    assert steps > 1
+    for index, result in enumerate(results):
+        epoch = logged[index * steps : (index + 1) * steps]
+        assert result.loss == pytest.approx(fmean(step["train_loss"] for step in epoch))
+        for name in ("embedding_std", "effective_rank", "grad_norm"):
+            assert result.metrics[name] == pytest.approx(fmean(step[name] for step in epoch))
 
 
 def test_swept_fields_reach_nested_configurations() -> None:
