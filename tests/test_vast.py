@@ -1113,6 +1113,9 @@ def test_a_step_runs_on_one_machine_only(
     else:
         assert vast.main(argv) == (0 if claimed == "never" else 1)
     assert client.create_instance.called == (claimed != "before")
+    if client.create_instance.called:
+        script = client.create_instance.call_args.kwargs["onstart_cmd"]
+        assert script.index("\nsleep 60\n") < script.index("job.sh\nJOB")
     assert client.destroy_instance.called == (claimed in ("meanwhile", "unknown"))
     assert watch.called == (claimed == "never")
     if claimed == "never":
