@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["boto3==1.45.7", "vastai==1.15.1"]
+# dependencies = ["boto3==1.45.7", "filelock==4.7.0", "vastai==1.15.1"]
 # ///
 """Run a script of this repository on a rented Vast.ai GPU, then destroy the machine.
 
@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import shlex
@@ -35,7 +36,7 @@ import tarfile
 import time
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from posixpath import normpath
@@ -43,6 +44,8 @@ from tempfile import TemporaryDirectory
 from threading import Timer
 from typing import Any, Protocol, Self
 from uuid import uuid4
+
+from filelock import FileLock, Timeout
 
 logger = logging.getLogger("vast")
 
@@ -59,6 +62,7 @@ WAITING_SUFFIX = ".waiting"
 MAX_TRIES = 3
 TRANSFER_TRIES = 5
 INPUT_TRIES = 3
+UPLOADS_NAME = "upload_tries"
 GIT_TIMEOUT = 300
 SSH_FAILED = 255
 RECORD_NAME = "rental.json"
@@ -161,31 +165,36 @@ class Dataset:
         uri: Location, such as s3://bucket/folder/images.tar.
         sha256: Digest of the archive in hexadecimal.
         profile: Profile in ~/.aws that can read it.
+        etag: Version of the archive that links are signed for, from pinned.
     """
 
     uri: str
     sha256: str
     profile: str
+    etag: str | None = None
 
-    def gigabytes(self) -> float:
-        """Look up the size of the archive.
+    def pinned(self) -> tuple[Self, float]:
+        """Look up the archive as it is now.
 
         Returns:
-            The size in GB.
+            The dataset with the version of the archive, and its size in GB.
         """
-        size: int = self._client().head_object(**self._location())["ContentLength"]
-        return size / 1e9
+        found = self._client().head_object(**self._location())
+        return replace(self, etag=found["ETag"]), found["ContentLength"] / 1e9
 
     def link(self) -> str:
         """Sign a link that anyone can download the archive with until it expires.
 
         Returns:
-            The link, which must stay out of logs and files on this computer.
+            A curl config with the link, which must stay out of logs and files on this computer. It
+            stops working if another archive takes the place of the pinned one.
         """
+        version = {"IfMatch": self.etag} if self.etag else {}
         link: str = self._client().generate_presigned_url(
-            "get_object", Params=self._location(), ExpiresIn=LINK_SECONDS
+            "get_object", Params=self._location() | version, ExpiresIn=LINK_SECONDS
         )
-        return link
+        header = f"If-Match: {self.etag}".replace('"', '\\"')
+        return f'url = "{link}"\n' + (f'header = "{header}"\n' if self.etag else "")
 
     def _location(self) -> dict[str, str]:
         """Split the location into the names that S3 uses.
@@ -286,12 +295,19 @@ class Rental:
         return cls(**record, dataset=Dataset(**dataset) if dataset else None)
 
     def save(self, path: Path) -> None:
-        """Write the rental to a file.
+        """Write the rental to a file that only this user can read.
 
         Args:
             path: File to write.
         """
-        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        part = path.with_name(f"{path.name}.{uuid4().hex}.part")
+        try:
+            handle = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(handle, "w", encoding="utf-8") as file:
+                file.write(json.dumps(asdict(self), indent=2))
+            part.replace(path)
+        finally:
+            part.unlink(missing_ok=True)
 
 
 def ssh_addresses(row: dict[str, Any]) -> list[tuple[str, int]]:
@@ -328,7 +344,6 @@ class Machine:
         self.port = port
         self.run_dir = run_dir
         self.linked = False
-        self.uploads = 0
         self.options = [
             "-i",
             str(key.resolve()),
@@ -402,7 +417,7 @@ class Machine:
             target: Path inside the run folder.
         """
         target.parent.mkdir(parents=True, exist_ok=True)
-        part = target.with_name(f"{target.name}.part")
+        part = self.run_dir / f"{uuid4().hex}.part"
         try:
             subprocess.run(
                 [
@@ -412,7 +427,7 @@ class Machine:
                     "-P",
                     str(self.port),
                     f"root@{self.host}:{source}",
-                    f"./{part.relative_to(self.run_dir).as_posix()}",
+                    f"./{part.name}",
                 ],
                 check=True,
                 stdin=subprocess.DEVNULL,
@@ -425,16 +440,17 @@ class Machine:
             part.unlink(missing_ok=True)
 
     def send_link(self, dataset: Dataset) -> None:
-        """Give the job a link to its dataset once, unless it has unpacked it already.
+        """Give the job a link to its dataset once, unless it has unpacked it or ended already.
 
         Args:
             dataset: Archive to link to.
         """
-        if self.linked or self.run(f"test -d {DATASET_DIR} && echo ready || true").strip():
+        done = f"[ -d {DATASET_DIR} ] || [ -f {WORKSPACE}/exit_code ]"
+        if self.linked or self.run(f"if {done}; then echo done; fi").strip():
             return
         self.run(
             f"umask 077 && cat > {LINK_FILE}.part && mv {LINK_FILE}.part {LINK_FILE}",
-            text=f'url = "{dataset.link()}"',
+            text=dataset.link(),
         )
         self.linked = True
         logger.info("sent the link to %s", dataset.uri)
@@ -458,10 +474,12 @@ class Machine:
         Raises:
             CalledProcessError: If the folder does not arrive completely.
             TimeoutExpired: If the transfer takes too long.
-            RuntimeError: If earlier tries used up the traffic that the cost limit allows for.
+            RuntimeError: If earlier tries, also of an earlier watch, used up the traffic that the
+                cost limit allows for.
             OSError: If a file cannot be read, or if the folder is not in the expected state or
                 changes in the meantime.
         """
+        ends_at = time.monotonic() + seconds
         answer = self.run(
             f"if [ -d {UPLOAD_DIR} ]; then echo ready; "
             f"elif [ -f {UPLOAD_DIR}{WAITING_SUFFIX} ] && [ ! -f {WORKSPACE}/exit_code ]; "
@@ -469,7 +487,9 @@ class Machine:
         ).strip()
         if answer != "waiting":
             return answer == "ready"
-        if self.uploads == INPUT_TRIES:
+        record = self.run_dir / UPLOADS_NAME
+        tries = int(record.read_text(encoding="utf-8")) if record.exists() else 0
+        if tries >= INPUT_TRIES:
             raise RuntimeError(f"sending {folder} failed {INPUT_TRIES} times")
         before = folder_state(folder)
         if state is not None and before != state:
@@ -481,15 +501,14 @@ class Machine:
             f"mkdir {part} && tar -x -C {part} && rm {part}/{last} && mv -T {part} {UPLOAD_DIR} || "
             f"{{ code=$?; rm -rf {part}; exit $code; }}"
         )
-        self.uploads += 1
+        record.write_text(str(tries + 1), encoding="utf-8")
         process = subprocess.Popen(
             ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
             stdin=subprocess.PIPE,
             cwd=self.run_dir,
         )
         assert process.stdin is not None
-        ends_at = time.monotonic() + seconds
-        timer = Timer(max(0.0, seconds), process.kill)
+        timer = Timer(max(0.0, ends_at - time.monotonic()), process.kill)
         timer.start()
         try:
             with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
@@ -796,6 +815,39 @@ def send_inputs(machine: Machine, rental: Rental) -> bool:
 
 
 def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float = 30.0) -> int:
+    """Watch a machine, unless another process does so already.
+
+    Args:
+        client: Vast.ai client.
+        rental: Machine to watch.
+        key: Private key.
+        run_dir: Folder that receives the results.
+        wait: Seconds between checks.
+
+    Returns:
+        The exit code of the job.
+
+    Raises:
+        BlockingIOError: If another process watches the run. The machine is left running.
+        ValueError: If the machine has no secret to prove its host key with. It is left running.
+    """
+    if not rental.host_secret:
+        raise ValueError(
+            f"machine {rental.instance_id} was rented by an older version of this script, which "
+            "can still watch it; destroy works with this one"
+        )
+    lock = FileLock(run_dir / "watch.lock", blocking=False)
+    try:
+        lock.acquire()
+    except Timeout as error:
+        raise BlockingIOError(f"another process is watching {run_dir}") from error
+    try:
+        return _watch(client, rental, key, run_dir, wait)
+    finally:
+        lock.release()
+
+
+def _watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float) -> int:
     """Copy results while the job runs, then destroy the machine.
 
     Every check also asks Vast.ai about the machine. That notices when it is gone, and keeps a
@@ -818,13 +870,7 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
         TimeoutError: If the job runs out of time.
         CalledProcessError: If the machine keeps refusing the inputs of the job.
         OSError: If the folder to upload stays unreadable.
-        ValueError: If the machine has no secret to prove its host key with. It is left running.
     """
-    if not rental.host_secret:
-        raise ValueError(
-            f"machine {rental.instance_id} was rented by an older version of this script, which "
-            "can still watch it; destroy works with this one"
-        )
     try:
         machine = connect(client, rental, key, run_dir, wait)
         logger.info("the job is running")
@@ -937,18 +983,16 @@ def _sha256(path: Path) -> str:
 
 
 def folder_state(folder: Path) -> str:
-    """Summarize what changes when a file in a folder is written or replaced.
+    """Summarize the content of a folder.
 
     Args:
         folder: Folder to look at.
 
     Returns:
-        A digest of the size and the time of the last change of every path.
+        A digest of the name and the content of every file, and of the names of all folders.
     """
-    states = sorted(
-        (path.relative_to(folder).as_posix(), path.lstat()) for path in folder.rglob("*")
-    )
-    lines = [[name, state.st_size, state.st_mtime_ns] for name, state in states]
+    paths = sorted((path.relative_to(folder).as_posix(), path) for path in folder.rglob("*"))
+    lines = [[name, _sha256(path) if path.is_file() else ""] for name, path in paths]
     return hashlib.sha256(json.dumps(lines).encode()).hexdigest()
 
 
@@ -1082,7 +1126,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     dataset, dataset_gb = None, 0.0
     if args.dataset:
         dataset = Dataset(uri=args.dataset, sha256=args.dataset_sha256, profile=args.aws_profile)
-        dataset_gb = dataset.gigabytes()
+        dataset, dataset_gb = dataset.pinned()
         logger.info("dataset: %.1f GB", dataset_gb)
     upload = getattr(args, "upload", None)
     upload_gb = _folder_gigabytes(upload) if upload else 0.0
@@ -1132,14 +1176,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
-    host_secret = secrets.token_hex(32)
-    script = startup_script(
-        commit, args.command, limits.max_hours, host_secret, dataset, args.upload is not None
-    )
     tries = 0
     for offer in offers:
         if tries == MAX_TRIES:
             break
+        host_secret = secrets.token_hex(32)
+        script = startup_script(
+            commit, args.command, limits.max_hours, host_secret, dataset, args.upload is not None
+        )
         try:
             rental = rent(
                 client,
