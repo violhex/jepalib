@@ -16,6 +16,7 @@ from jepalib.evaluation import (
     score_linear,
 )
 from jepalib.evaluation.linear import fit_probe
+from jepalib.nn import TransformerConfig, normalize_targets
 from jepalib.training.checkpoints import save_model
 from jepalib.variants.ijepa import IJEPA, IJEPABatch, IJEPAConfig
 
@@ -65,17 +66,36 @@ def test_ijepa_logs_collapse_metrics_without_changing_the_loss(tiny_config: IJEP
     torch.manual_seed(0)
     model = IJEPA(tiny_config)
     ids = torch.arange(64).expand(4, -1)
-    batch = IJEPABatch(torch.randn(4, 3, 32, 32), ids[:, :20], ids[:, 30:50])
+    batch = IJEPABatch(torch.randn(4, 3, 32, 32), ids[:, :20], ids[:, None, 30:50])
     state = torch.get_rng_state()
 
     loss = model(batch)
 
     assert torch.equal(torch.get_rng_state(), state)
-    expected = model.predictor(model.context_encoder(batch[0], batch[1]), batch[1], batch[2])
-    assert loss == model.distance(expected, model.target_encoder(batch[0])[:, 30:50])
+    context = model.context_encoder(batch[0], batch[1])
+    predictions = model.predictor(context, batch[1], batch[2][:, 0])
+    targets = normalize_targets(model.target_encoder(batch[0]))
+    assert loss == model.distance(predictions, targets[:, 30:50])
     metrics = model.on_step_end(step=0, total_steps=10)
     assert set(metrics) == {"ema_momentum", "embedding_std", "effective_rank"}
     assert metrics["embedding_std"] > 0
+
+
+def test_features_can_join_the_last_layers() -> None:
+    torch.manual_seed(0)
+    encoder = TransformerConfig(embed_dim=16, depth=3, num_heads=2)
+    model = IJEPA(IJEPAConfig(image_size=32, patch_size=8, encoder=encoder)).eval()
+    images = torch.randn(2, 3, 32, 32)
+    before_last: list[torch.Tensor] = []
+    model.target_encoder.blocks[1].register_forward_hook(
+        lambda module, args, output: before_last.append(output)
+    )
+    features = model.encode(images, num_layers=2)
+    assert features.shape == (2, 16, 32)
+    assert torch.equal(features[..., 16:], model.encode(images))
+    assert torch.equal(features[..., :16], model.target_encoder.norm(before_last[0]))
+    with pytest.raises(ValueError, match="between 1 and 3"):
+        model.encode(images, num_layers=4)
 
 
 def make_clusters(per_class: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:

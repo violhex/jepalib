@@ -14,7 +14,7 @@ from jepalib.variants.ijepa import (
 def make_batch(config: IJEPAConfig) -> IJEPABatch:
     masks = IJEPAMaskSampler(config.grid_size, config.mask).sample(batch_size=2)
     images = torch.randn(2, 3, config.image_size, config.image_size)
-    return IJEPABatch(images, masks.context_ids, masks.target_ids.flatten(1))
+    return IJEPABatch(images, masks.context_ids, masks.target_ids)
 
 
 def test_context_never_overlaps_targets() -> None:
@@ -38,6 +38,37 @@ def test_gradients_reach_only_trainable_parameters(tiny_config: IJEPAConfig) -> 
 
     assert all(p.grad is not None for p in model.trainable_parameters() if p.requires_grad)
     assert all(p.grad is None for p in model.target_encoder.parameters())
+
+
+def test_targets_are_normalized_and_blocks_predicted_alone(tiny_config: IJEPAConfig) -> None:
+    model = IJEPA(tiny_config).eval()
+    images, context_ids, target_ids = batch = make_batch(tiny_config)
+
+    context = model.context_encoder(images, context_ids)
+    targets = model.target_encoder(images)
+    targets = targets - targets.mean(-1, keepdim=True)
+    targets = targets / (targets.var(-1, correction=0, keepdim=True) + 1e-5).sqrt()
+    losses = []
+    for block in range(target_ids.shape[1]):
+        ids = target_ids[:, block]
+        predictions = model.predictor(context, context_ids, ids)
+        expected = targets.gather(1, ids[..., None].expand(-1, -1, targets.shape[-1]))
+        losses.append(model.distance(predictions, expected))
+    torch.testing.assert_close(model(batch), torch.stack(losses).mean())
+
+
+def test_predictions_do_not_depend_on_the_other_blocks(tiny_config: IJEPAConfig) -> None:
+    model = IJEPA(tiny_config).eval()
+    predictions: list[torch.Tensor] = []
+    model.distance = lambda predicted, target: predictions.append(predicted) or predicted.sum()
+    images, context_ids, target_ids = make_batch(tiny_config)
+    model(IJEPABatch(images, context_ids, target_ids))
+    changed = target_ids.clone()
+    changed[:, 1:] = target_ids[:, 1:].flip(0)
+    model(IJEPABatch(images, context_ids, changed))
+    size = target_ids.shape[2]
+    first, second = (p.reshape(2, 4, size, -1) for p in predictions)
+    torch.testing.assert_close(first[:, 0], second[:, 0])
 
 
 def test_target_encoder_moves_toward_context_encoder(tiny_config: IJEPAConfig) -> None:

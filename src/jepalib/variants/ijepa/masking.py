@@ -28,7 +28,7 @@ class IJEPABatch(NamedTuple):
     Attributes:
         images: Images with shape (B, C, H, W).
         context_ids: Context patches with shape (B, Nc).
-        target_ids: Patches of all target blocks with shape (B, Nt).
+        target_ids: Target patches with shape (B, num_targets, Nt).
     """
 
     images: Tensor
@@ -180,7 +180,7 @@ class IJEPACollator:
         """
         images = torch.stack([image for image, _ in samples])
         masks = self.mask_sampler.sample(len(samples))
-        return IJEPABatch(images, masks.context_ids, masks.target_ids.flatten(1))
+        return IJEPABatch(images, masks.context_ids, masks.target_ids)
 
 
 def _stack_to_shortest(sequences: Sequence[Tensor]) -> Tensor:

@@ -58,7 +58,7 @@ def test_official_weights_give_the_same_loss_and_features(
     loaded = load_official_checkpoint(official_file)
     images = torch.randn(2, 3, 32, 32)
     ids = torch.arange(16).expand(2, -1)
-    batch = IJEPABatch(images, ids[:, :6], ids[:, 8:])
+    batch = IJEPABatch(images, ids[:, :6], ids[:, 8:].unflatten(1, (2, 4)))
 
     assert torch.equal(loaded.encode(images), model.encode(images))
     assert loaded(batch) == model(batch)

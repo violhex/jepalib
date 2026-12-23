@@ -3,10 +3,11 @@
 from jepalib.nn.embedding import PatchEmbed, TubeletEmbed, sincos_1d, sincos_2d, sincos_3d
 from jepalib.nn.predictor import Predictor
 from jepalib.nn.sigreg import SIGReg
-from jepalib.nn.targets import EMATarget
+from jepalib.nn.targets import EMATarget, normalize_targets
 from jepalib.nn.tokens import gather_tokens
 from jepalib.nn.transformer import (
     MLP,
+    DropPath,
     SelfAttention,
     TransformerBlock,
     TransformerConfig,
@@ -19,6 +20,7 @@ from jepalib.nn.vision_transformer import VisionTransformer
 
 __all__ = [
     "MLP",
+    "DropPath",
     "EMATarget",
     "PatchEmbed",
     "Predictor",
@@ -32,6 +34,7 @@ __all__ = [
     "build_blocks",
     "gather_tokens",
     "init_weights",
+    "normalize_targets",
     "rescale_residuals",
     "sincos_1d",
     "sincos_2d",

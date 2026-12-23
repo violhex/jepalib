@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import cast
 
+import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
@@ -21,6 +22,8 @@ class TransformerConfig:
         attn_p: Dropout probability of the attention weights.
         proj_p: Dropout probability of the attention output projection.
         mlp_p: Dropout probability of the MLP layers.
+        drop_path: Probability that the last block skips a residual layer for a sample while
+            training. It grows linearly from zero at the first block.
         fused_attention: Whether to use PyTorch's fused scaled dot-product attention.
     """
 
@@ -31,6 +34,7 @@ class TransformerConfig:
     attn_p: float = 0.0
     proj_p: float = 0.0
     mlp_p: float = 0.0
+    drop_path: float = 0.0
     fused_attention: bool = True
 
     def __post_init__(self) -> None:
@@ -41,6 +45,8 @@ class TransformerConfig:
             raise ValueError(
                 f"embed_dim ({self.embed_dim}) must be divisible by num_heads ({self.num_heads})"
             )
+        if not 0.0 <= self.drop_path < 1.0:
+            raise ValueError(f"drop_path must be at least 0 and below 1, got {self.drop_path}")
 
 
 class SelfAttention(nn.Module):
@@ -121,20 +127,53 @@ class MLP(nn.Module):
         return self.drop2(self.fc2(hidden))
 
 
+class DropPath(nn.Module):
+    """Stochastic depth, which removes a residual layer from random samples of a batch.
+
+    Reference: https://arxiv.org/abs/1603.09382
+    """
+
+    def __init__(self, p: float) -> None:
+        """Initialize the layer.
+
+        Args:
+            p: Probability of removing the residual of a sample.
+        """
+        super().__init__()
+        self.p = p
+
+    def forward(self, residual: Tensor) -> Tensor:
+        """Remove the residual of random samples while training.
+
+        Args:
+            residual: Output of a residual layer with shape (B, N, D).
+
+        Returns:
+            The residual, rescaled so that its expected value does not change.
+        """
+        if not self.training or self.p == 0.0:
+            return residual
+        keep = 1.0 - self.p
+        kept = residual.new_empty(residual.shape[0], 1, 1).bernoulli_(keep)
+        return residual * kept / keep
+
+
 class TransformerBlock(nn.Module):
     """Pre-norm Transformer block with residual attention and MLP layers."""
 
-    def __init__(self, config: TransformerConfig) -> None:
+    def __init__(self, config: TransformerConfig, drop_path: float = 0.0) -> None:
         """Initialize the attention, MLP, and normalization layers.
 
         Args:
             config: Configuration of the Transformer.
+            drop_path: Probability of skipping a residual layer for a sample while training.
         """
         super().__init__()
         self.norm1 = nn.LayerNorm(config.embed_dim, eps=1e-6)
         self.attn = SelfAttention(config)
         self.norm2 = nn.LayerNorm(config.embed_dim, eps=1e-6)
         self.mlp = MLP(config)
+        self.drop_path = DropPath(drop_path)
 
     def forward(self, tokens: Tensor) -> Tensor:
         """Apply the residual attention and MLP layers.
@@ -145,8 +184,8 @@ class TransformerBlock(nn.Module):
         Returns:
             Transformed tokens with shape (B, N, D).
         """
-        tokens = tokens + self.attn(self.norm1(tokens))
-        return tokens + self.mlp(self.norm2(tokens))
+        tokens = tokens + self.drop_path(self.attn(self.norm1(tokens)))
+        return tokens + self.drop_path(self.mlp(self.norm2(tokens)))
 
 
 def build_blocks(config: TransformerConfig) -> nn.ModuleList:
@@ -158,7 +197,36 @@ def build_blocks(config: TransformerConfig) -> nn.ModuleList:
     Returns:
         The blocks in order.
     """
-    return nn.ModuleList([TransformerBlock(config) for _ in range(config.depth)])
+    last = max(config.depth - 1, 1)
+    return nn.ModuleList(
+        [TransformerBlock(config, config.drop_path * layer / last) for layer in range(config.depth)]
+    )
+
+
+def run_blocks(blocks: nn.ModuleList, norm: nn.Module, tokens: Tensor, num_layers: int) -> Tensor:
+    """Apply Transformer blocks and collect the normalized output of the last ones.
+
+    Args:
+        blocks: Transformer blocks in order.
+        norm: Normalization applied to every collected output.
+        tokens: Input tokens with shape (B, N, D).
+        num_layers: Number of blocks at the end whose outputs are collected.
+
+    Returns:
+        The collected outputs, concatenated in order, with shape (B, N, num_layers * D).
+
+    Raises:
+        ValueError: If there are fewer than num_layers blocks.
+    """
+    if not 1 <= num_layers <= len(blocks):
+        raise ValueError(f"num_layers must be between 1 and {len(blocks)}, got {num_layers}")
+
+    outputs = []
+    for index, block in enumerate(blocks):
+        tokens = block(tokens)
+        if index >= len(blocks) - num_layers:
+            outputs.append(norm(tokens))
+    return torch.cat(outputs, dim=-1)
 
 
 def init_weights(module: nn.Module) -> None:

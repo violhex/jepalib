@@ -42,7 +42,23 @@ def test_schedules_can_be_longer_than_the_run() -> None:
 
 
 def test_weight_decay_schedule() -> None:
-    assert weight_decay_at(5, total_steps=10, start=0.0, final=0.4) == pytest.approx(0.2)
+    assert weight_decay_at(0, total_steps=10, start=0.04, final=0.4) == pytest.approx(0.04)
+    assert weight_decay_at(10, total_steps=10, start=0.04, final=0.4) == pytest.approx(0.4)
+
+
+def test_schedules_match_the_optimizer_state_of_released_checkpoints() -> None:
+    def ijepa_lr(epoch: int) -> float:
+        return learning_rate_at(
+            epoch, warmup_steps=40, total_steps=300, start_lr=2e-4, peak_lr=1e-3, final_lr=1e-6
+        )
+
+    assert weight_decay_at(299, total_steps=300, start=0.04, final=0.4) == pytest.approx(
+        0.3999901620426842, rel=1e-6
+    )
+    assert ijepa_lr(299) == pytest.approx(1.0363464855494767e-06, rel=1e-3)
+    assert weight_decay_at(300, total_steps=375, start=0.04, final=0.4) == pytest.approx(
+        0.36562305898749053, rel=1e-6
+    )
 
 
 @pytest.mark.parametrize("variant", ["ijepa", "lejepa", "vjepa"])

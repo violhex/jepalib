@@ -109,16 +109,17 @@ class LeJEPA(JEPAModel):
         return self.projector(torch.cat(features)).unflatten(0, (-1, batch_size))
 
     @override
-    def encode(self, images: Tensor) -> Tensor:
+    def encode(self, images: Tensor, num_layers: int = 1) -> Tensor:
         """Encode complete images.
 
         Args:
             images: Images with shape (B, C, H, W).
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
 
         Returns:
-            Patch representations with shape (B, N, D), before the projector.
+            Patch representations with shape (B, N, num_layers * D), before the projector.
         """
-        return self.encoder(images)
+        return self.encoder(images, num_layers=num_layers)
 
     @override
     def trainable_parameters(self) -> list[nn.Parameter]:

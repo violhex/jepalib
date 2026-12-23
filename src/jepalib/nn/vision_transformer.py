@@ -10,6 +10,7 @@ from jepalib.nn.transformer import (
     build_blocks,
     init_weights,
     rescale_residuals,
+    run_blocks,
 )
 
 
@@ -38,25 +39,27 @@ class VisionTransformer(nn.Module):
         self.apply(init_weights)
         rescale_residuals(self.blocks)
 
-    def forward(self, images: Tensor, patch_ids: Tensor | None = None) -> Tensor:
+    def forward(
+        self, images: Tensor, patch_ids: Tensor | None = None, num_layers: int = 1
+    ) -> Tensor:
         """Encode image patches.
 
         Args:
             images: Images with shape (B, C, H, W), of any size that patch_size divides.
             patch_ids: Indices of the patches the encoder may see with shape (B, K), or None to use
                 every patch.
+            num_layers: Number of blocks at the end whose normalized outputs are concatenated.
 
         Returns:
-            Normalized tokens with shape (B, K, D), or (B, N, D) if patch_ids is None.
+            Normalized tokens with shape (B, K, num_layers * D), or (B, N, num_layers * D) if
+            patch_ids is None.
         """
         height, width = (side // self.patch_size for side in images.shape[-2:])
         tokens = self.patch_embed(images) + self._positions(height, width)
         if patch_ids is not None:
             tokens = gather_tokens(tokens, patch_ids)
 
-        for block in self.blocks:
-            tokens = block(tokens)
-        return self.norm(tokens)
+        return run_blocks(self.blocks, self.norm, tokens, num_layers)
 
     def _positions(self, height: int, width: int) -> Tensor:
         """Fit the position embeddings to a patch grid.
