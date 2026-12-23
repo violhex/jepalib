@@ -102,10 +102,14 @@ def add_evidence(study: Study, step: Step, source: Path) -> list[str]:
         Why the evidence does not pass, or an empty list.
 
     Raises:
-        StudyError: If the step may not start or already has evidence.
+        StudyError: If the step may not start or already has evidence, or if the evidence comes
+            from an attempt that was set aside.
     """
     study.require_ready(step)
     content = source.read_bytes()
+    attempt = json.loads(content).get("attempt")
+    if attempt != study.attempt(step):
+        raise StudyError(f"it comes from attempt {attempt}, but this is {study.attempt(step)}")
     try:
         with study.path(step).open("xb") as file:
             file.write(content)
@@ -116,6 +120,9 @@ def add_evidence(study: Study, step: Step, source: Path) -> list[str]:
 
 def redo(study: Study, step: Step, reason: str) -> Path:
     """Set the evidence of a step and of all later ones aside, so that they can be repeated.
+
+    The last step moves first, so that an interrupted call leaves a valid study, and calling it
+    again sets the rest aside.
 
     Args:
         study: The study.
@@ -135,12 +142,14 @@ def redo(study: Study, step: Step, reason: str) -> Path:
         raise StudyError(f"{step} has no evidence to set aside")
     parent = study.root / SUPERSEDED
     parent.mkdir(exist_ok=True)
-    folder = parent / f"{sum(path.is_dir() for path in parent.iterdir()) + 1:02d}-{step}"
-    folder.mkdir()
-    for path in old:
+    folder = parent / f"{sum(1 for _ in parent.glob('[0-9]*')) + 1:02d}-{step}"
+    draft = parent / ".draft"
+    draft.mkdir(exist_ok=True)
+    shutil.copyfile(study.root / "plan.json", draft / "plan.json")
+    (draft / "reason.txt").write_text(f"{reason.strip()}\n", encoding="utf-8")
+    draft.rename(folder)
+    for path in reversed(old):
         path.rename(folder / path.name)
-    shutil.copyfile(study.root / "plan.json", folder / "plan.json")
-    (folder / "reason.txt").write_text(f"{reason.strip()}\n", encoding="utf-8")
     return folder
 
 
@@ -284,6 +293,5 @@ def _repeated_steps(study: Study) -> list[str]:
         return []
     return [
         f"{path.name}: {(path / 'reason.txt').read_text(encoding='utf-8').strip()}"
-        for path in sorted(folder.iterdir())
-        if path.is_dir()
+        for path in sorted(folder.glob("[0-9]*"))
     ]

@@ -27,8 +27,7 @@ from jepalib.study import (
     write_match,
 )
 from jepalib.study import runner as study_runner
-from jepalib.study.gate import MATCH_PARTS, permutation_p_value, verdict
-from jepalib.study.runner import hash_file
+from jepalib.study.gate import MATCH_PARTS, hash_file, permutation_p_value, verdict
 from jepalib.tuning.sweep import run_trial
 
 FLAGS = [
@@ -438,7 +437,9 @@ def test_retired_run_cannot_come_back(root: Path) -> None:
     redo(Study(root), Step.SHORT, "wrong machine")
     path = root.parent / "late.json"
     path.write_bytes(old)
-    assert add_evidence(Study(root), Step.SHORT, path) == ["it comes from attempt 1, but this is 2"]
+    with pytest.raises(StudyError, match="it comes from attempt 1, but this is 2"):
+        add_evidence(Study(root), Step.SHORT, path)
+    assert not Study(root).path(Step.SHORT).exists()
 
 
 def test_second_evidence_does_not_replace_the_first(
@@ -932,6 +933,54 @@ def test_rental_takes_command_and_limits_from_the_plan(
     args.commit = "HEAD"
     with pytest.raises(SystemExit, match="not a regular file in the selected commit"):
         vast.apply_study(args)
+
+
+def test_interrupted_redo_can_be_repeated(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    advance(root, Step.SHORT)
+    rename = Path.rename
+
+    def stop_at_the_review(path: Path, target: Path) -> Path:
+        if path.name == "match_review.json":
+            raise KeyboardInterrupt
+        return rename(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", stop_at_the_review)
+        with pytest.raises(KeyboardInterrupt):
+            redo(Study(root), Step.MATCH_REVIEW, "a mistake")
+    assert [status.passed for status in Study(root).status()][:3] == [True, True, False]
+    assert (root / "superseded" / "01-match_review" / "reason.txt").read_text() == "a mistake\n"
+    folder = redo(Study(root), Step.MATCH_REVIEW, "a mistake")
+    assert folder.name == "02-match_review"
+    assert Study(root).attempt(Step.MATCH_REVIEW) == Study(root).attempt(Step.SHORT) == 2
+
+
+def test_missing_models_are_found_before_renting(
+    vast: ModuleType, root: Path, tmp_path: Path
+) -> None:
+    advance(root, Step.CONFIRM)
+    with pytest.raises(SystemExit, match="lacks"):
+        vast.apply_study(Namespace(study=root, step="rescore", upload=tmp_path))
+
+
+def test_untracked_evidence_is_refused_even_when_ignored(
+    vast: ModuleType, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*command: str) -> str:
+        return "" if "--exclude-standard" in command else answers.get(command[0], "x")
+
+    answers = {"status": "", "ls-files": "short.json"}
+    advance(root, Step.MATCH_REVIEW)
+    script = root / "scripts" / "study_imagenette.sh"
+    script.parent.mkdir()
+    script.touch()
+    monkeypatch.setattr(vast, "ROOT", root)
+    monkeypatch.setattr(vast, "_git", git)
+    with pytest.raises(SystemExit, match="commit and push"):
+        vast.apply_study(Namespace(study=root, step="short", commit=None, upload=None))
+    answers["ls-files"] = "__pycache__/compare.pyc"
+    with pytest.raises(SystemExit, match="not a regular file"):
+        vast.apply_study(Namespace(study=root, step="short", commit=None, upload=None))
 
 
 def test_rental_rejects_a_study_outside_the_repository(

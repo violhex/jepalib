@@ -72,6 +72,7 @@ INPUT_TRIES = 3
 GIT_TIMEOUT = 300
 SSH_FAILED = 255
 RECORD_NAME = "rental.json"
+LABEL_PREFIX = "jepalib-"
 FETCHER = "scripts/fetch_dataset.sh"
 REFUSED_STATUSES = frozenset({400, 404, 410})
 FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
@@ -579,6 +580,8 @@ def apply_study(args: Namespace) -> None:
     try:
         study = gate.Study(root)
         study.require_ready(gate.Step(args.step))
+        if args.step == gate.Step.RESCORE:
+            study.find_models(args.upload)
     except gate.StudyError as error:
         raise SystemExit(f"error: {error}") from error
     if not root.is_relative_to(ROOT):
@@ -597,6 +600,10 @@ def apply_study(args: Namespace) -> None:
     if (
         _git("status", "--porcelain", "--untracked-files=no")
         or _git("ls-files", "--others", "--exclude-standard", "--", *untracked)
+        or any(
+            name.endswith(".json")
+            for name in _git("ls-files", "--others", "--", f":(literal){root}").splitlines()
+        )
         or not _git("branch", "--remotes", "--contains", commit)
         or _git("rev-parse", "HEAD") != commit
     ):
@@ -744,7 +751,7 @@ def rent(
             offer.id,
             image=IMAGE,
             disk=disk,
-            label=f"jepalib-{name}",
+            label=f"{LABEL_PREFIX}{name}",
             onstart_cmd=script,
             ssh=True,
             direct=True,
@@ -770,6 +777,22 @@ def rent(
         destroy(client, rental.instance_id)
         raise
     return rental
+
+
+def find_claim(client: VastClient, name: str, before: int | None = None) -> int | None:
+    """Look for a machine of the account that already works on a run.
+
+    Args:
+        client: Vast.ai client.
+        name: Name of the run, which every machine carries as its label.
+        before: Only count machines that were rented before this one.
+
+    Returns:
+        The identifier of the oldest such machine, or None.
+    """
+    label = f"{LABEL_PREFIX}{name}"
+    machines = [int(item["id"]) for item in client.show_instances() if item.get("label") == label]
+    return min((id for id in machines if before is None or id < before), default=None)
 
 
 def destroy(client: VastClient, instance_id: int, attempts: int = 10, wait: float = 15.0) -> None:
@@ -1230,6 +1253,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except LookupError as error:
         logger.error("%s", error)
         return 1
+    purpose = f"{args.study.resolve().name}/{args.step}" if args.study else "exploratory"
+    label = purpose if args.study else args.name
+    if args.study and (claim := find_claim(client, label)) is not None:
+        logger.error("machine %d already works on %s", claim, purpose)
+        return 1
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
@@ -1252,7 +1280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 script,
                 public_key,
                 disk,
-                args.name,
+                label,
                 limits.max_hours,
                 host_secret,
                 dataset,
@@ -1262,10 +1290,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             logger.warning("%s", error)
             continue
         tries += 1
-        if args.study:
-            rental = replace(rental, purpose=f"{args.study.name}/{args.step}")
+        rental = replace(rental, purpose=purpose)
         rental.save(run_dir / RECORD_NAME)
         logger.info("rented machine %d with offer %d", rental.instance_id, offer.id)
+        if args.study:
+            try:
+                claim = find_claim(client, label, rental.instance_id)
+            except BaseException:
+                destroy(client, rental.instance_id)
+                raise
+            if claim is not None:
+                logger.error("machine %d started on %s at the same time", claim, purpose)
+                destroy(client, rental.instance_id)
+                return 1
         try:
             return watch(client, rental, args.key, run_dir)
         except StartError as error:

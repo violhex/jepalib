@@ -27,7 +27,7 @@ from jepalib.evaluation import (
     score_knn,
     score_linear,
 )
-from jepalib.study.gate import REVIEW_CRITERIA, Arm, Step, Study, StudyError
+from jepalib.study.gate import REVIEW_CRITERIA, Arm, Step, Study, StudyError, hash_file
 from jepalib.training import EpochResult, TrainingConfig, train
 from jepalib.training.checkpoints import WEIGHTS_NAME, checkpoint_name
 from jepalib.tuning import SweepConfig, sweep
@@ -120,19 +120,6 @@ def run_step(
             evidence["tuning_data"] = _planned_data(tuning_data, plan.tuning_images)
             _run_rescore(study, configure_arm, evidence, save, tuning_data, models)
     return path
-
-
-def hash_file(path: Path) -> str:
-    """Hash the content of a file.
-
-    Args:
-        path: File to read.
-
-    Returns:
-        The SHA-256 in hexadecimal.
-    """
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def _planned_data(root: Path, expected: Mapping[str, int]) -> dict[str, Any]:
@@ -394,12 +381,7 @@ def _run_rescore(
     Raises:
         StudyError: If a model is missing or does not fit its arm.
     """
-    files = {hash_file(path): path for path in sorted(folder.rglob("*.safetensors"))}
-    arms = study.plan.arms
-    needed = [digest for arm in arms for digest in study.models(arm).values()]
-    needed += [digest for arm in arms for models in study.trial_models(arm) for digest in models]
-    if missing := [digest for digest in needed if digest not in files]:
-        raise StudyError(f"{folder} lacks {len(missing)} models: {', '.join(missing)}")
+    files = study.find_models(folder)
 
     def load(
         arm: Arm, digest: str, params: Mapping[str, Mapping[str, float]]
@@ -425,11 +407,11 @@ def _run_rescore(
         model.to("cuda" if torch.cuda.is_available() else "cpu")
         return _score(model, recipe, model_config, config, _knn_config(study, split))
 
-    for arm in arms:
+    for arm in study.plan.arms:
         for digest in study.models(arm).values():
             load(arm, digest, study.best_params(arm) if arm.tuned else {})
 
-    for arm in arms:
+    for arm in study.plan.arms:
         best = study.best_params(arm) if arm.tuned else {}
         result: dict[str, Any] = {"val": [], "dev": []}
         evidence["arms"][arm.name] = result

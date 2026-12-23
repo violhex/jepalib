@@ -453,6 +453,26 @@ class Study:
             return []
         return [trial["models"] for trial in self.read(Step.SWEEP)["arms"][arm.name]["trials"]]
 
+    def find_models(self, folder: Path) -> dict[str, Path]:
+        """Find the weights of every model that the rescoring needs.
+
+        Args:
+            folder: Folder with the weights, at any depth.
+
+        Returns:
+            The files by the SHA-256 of their content.
+
+        Raises:
+            StudyError: If a model is missing.
+        """
+        files = {hash_file(path): path for path in sorted(folder.rglob("*.safetensors"))}
+        arms = self.plan.arms
+        needed = [digest for arm in arms for digest in self.models(arm).values()]
+        needed += [digest for arm in arms for models in self.trial_models(arm) for digest in models]
+        if missing := [digest for digest in needed if digest not in files]:
+            raise StudyError(f"{folder} lacks {len(missing)} models: {', '.join(missing)}")
+        return files
+
     def _stamp_problems(self, step: Step, evidence: Mapping[str, Any]) -> list[str]:
         """Check that evidence belongs to the study as it is now.
 
@@ -475,6 +495,19 @@ class Study:
         if evidence["after"] != self.before(step):
             found.append("the plan or an earlier step changed after it was made")
         return found
+
+
+def hash_file(path: Path) -> str:
+    """Hash the content of a file.
+
+    Args:
+        path: File to read.
+
+    Returns:
+        The SHA-256 in hexadecimal.
+    """
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def read_plan(path: Path) -> Plan:
