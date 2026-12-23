@@ -68,12 +68,19 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
             directory.mode = 0o755
             archive.addfile(directory)
 
-    monkeypatch.setenv("UPLOAD_DIR", "uploaded models")
-    models = ("seed0/last", "seed0/checkpoint_1", "seed/0_last")
+    monkeypatch.setenv("UPLOAD_DIR", "uploaded models" if cached else "uploaded models//")
+    models = ("seed0/last", "seed0/checkpoint_1", "seed/0_last", ".hidden/last")
     for model in models:
         checkpoint = tmp_path / "uploaded models" / model
         checkpoint.mkdir(parents=True)
         (checkpoint / "model.safetensors").touch()
+    linked = tmp_path / "elsewhere" / "last"
+    (linked / "deeper" / "copy").mkdir(parents=True)
+    (linked / "model.safetensors").touch()
+    (linked / "deeper" / "copy" / "model.safetensors").touch()
+    (tmp_path / "uploaded models" / "linked").symlink_to(linked.parent)
+    (tmp_path / "uploaded models" / "seed0" / "last" / "loop").symlink_to(tmp_path)
+    models = (*models, "linked/last")
 
     subprocess.run(["bash", SCRIPTS / "score.sh"], cwd=tmp_path, check=True, timeout=10)
 
@@ -109,16 +116,20 @@ def test_interrupted_download_is_not_used(tmp_path: Path, commands: Path) -> Non
     assert [path.name for path in (tmp_path / "data").iterdir()] == ["imagenette2-320"]
 
 
+@pytest.mark.parametrize("exists", [True, False])
 def test_score_needs_a_checkpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: Path
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: Path, exists: bool
 ) -> None:
     (tmp_path / DATA).mkdir(parents=True)
+    if exists:
+        (tmp_path / "nothing").mkdir()
     monkeypatch.setenv("UPLOAD_DIR", "nothing")
     result = subprocess.run(
         ["bash", SCRIPTS / "score.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=10
     )
     assert result.returncode == 1
-    assert "no checkpoints in nothing" in result.stderr
+    problem = "no checkpoints" if exists else "could not list every checkpoint"
+    assert f"{problem} in nothing" in result.stderr
     assert [path.name for path in commands.iterdir()] == ["dataset.json"]
 
 
@@ -134,7 +145,7 @@ def test_score_leaves_no_checkpoint_out(
     script = ["bash", SCRIPTS / "score.sh"]
     result = subprocess.run(script, cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert result.returncode == 1
-    assert f"models/{folder}/model.safetensors" in result.stderr
+    assert f"scored: {folder}/model.safetensors" in result.stderr
     assert "good" not in result.stderr
     assert not (tmp_path / "calls").exists()
 
@@ -144,7 +155,7 @@ def test_score_refuses_names_that_cannot_be_copied_back(
 ) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     monkeypatch.setenv("UPLOAD_DIR", "models")
-    for name in ("lambda0.05_seed0", "odd\\name"):
+    for name in ("lambda0.05_seed0", "odd\\name", "odd name"):
         checkpoint = tmp_path / "models" / name / "last"
         checkpoint.mkdir(parents=True)
         (checkpoint / "model.safetensors").touch()
@@ -152,7 +163,11 @@ def test_score_refuses_names_that_cannot_be_copied_back(
         ["bash", SCRIPTS / "score.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=10
     )
     assert result.returncode == 1
-    assert "rename odd\\name/last/model.safetensors" in result.stderr
+    lines = result.stderr.splitlines()
+    assert [line.split(":")[0] for line in lines] == [
+        "rename odd name/last/model.safetensors",
+        "rename odd\\name/last/model.safetensors",
+    ]
     assert not (tmp_path / "calls").exists()
 
 

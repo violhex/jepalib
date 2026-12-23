@@ -31,18 +31,21 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import tarfile
 import time
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, replace
+from fnmatch import fnmatchcase
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from posixpath import normpath
+from stat import S_ISDIR, S_ISREG
 from tempfile import TemporaryDirectory
-from threading import Timer
-from typing import Any, Protocol, Self
+from typing import Any, BinaryIO, Protocol, Self
 from uuid import uuid4
 
 from filelock import FileLock, Timeout
@@ -63,6 +66,8 @@ MAX_TRIES = 3
 TRANSFER_TRIES = 5
 INPUT_TRIES = 3
 UPLOADS_NAME = "upload_tries"
+ARCHIVE_NAME = "upload.tar"
+FAILED_STEP_FILES = "non_finite.*"
 GIT_TIMEOUT = 300
 SSH_FAILED = 255
 RECORD_NAME = "rental.json"
@@ -268,8 +273,8 @@ class Rental:
         hourly: Price per hour in dollars.
         host_secret: Secret of the startup script, with which the machine proves its host key.
         dataset: Archive that the job waits for, if any.
-        upload: Local folder that the job waits for, if any.
-        upload_state: State of that folder when the machine was rented, from folder_state.
+        packed_upload: What pack_folder returned for the archive in the run folder that the job
+            waits for, if any. It is empty if an earlier version rented the machine for a folder.
     """
 
     instance_id: int
@@ -277,12 +282,19 @@ class Rental:
     hourly: float
     host_secret: str = ""
     dataset: Dataset | None = None
-    upload: str | None = None
-    upload_state: str | None = None
+    packed_upload: str | None = None
+
+    @property
+    def archive_name(self) -> str:
+        """Name of the archive in the run folder, which no other rental of the run uses."""
+        return f"upload-{self.instance_id}.tar"
 
     @classmethod
     def load(cls, path: Path) -> Self:
         """Read a saved rental.
+
+        Earlier versions sent the folder itself instead of an archive. Once it is on the machine,
+        their rentals can be watched like others.
 
         Args:
             path: File to read.
@@ -291,6 +303,9 @@ class Rental:
             The rental.
         """
         record = json.loads(path.read_text(encoding="utf-8"))
+        record.pop("upload_state", None)
+        if record.pop("upload", None):
+            record["packed_upload"] = ""
         dataset = record.pop("dataset", None)
         return cls(**record, dataset=Dataset(**dataset) if dataset else None)
 
@@ -300,14 +315,10 @@ class Rental:
         Args:
             path: File to write.
         """
-        part = path.with_name(f"{path.name}.{uuid4().hex}.part")
-        try:
-            handle = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with open(handle, "w", encoding="utf-8") as file:
-                file.write(json.dumps(asdict(self), indent=2))
-            part.replace(path)
-        finally:
-            part.unlink(missing_ok=True)
+        record = asdict(self)
+        if self.packed_upload is None:
+            del record["packed_upload"]
+        _write_private(path, json.dumps(record, indent=2))
 
 
 def ssh_addresses(row: dict[str, Any]) -> list[tuple[str, int]]:
@@ -448,25 +459,28 @@ class Machine:
         done = f"[ -d {DATASET_DIR} ] || [ -f {WORKSPACE}/exit_code ]"
         if self.linked or self.run(f"if {done}; then echo done; fi").strip():
             return
-        self.run(
-            f"umask 077 && cat > {LINK_FILE}.part && mv {LINK_FILE}.part {LINK_FILE}",
+        answer = self.run(
+            f"if {done}; then echo done; else "
+            f"umask 077 && cat > {LINK_FILE}.part && mv {LINK_FILE}.part {LINK_FILE}; fi",
             text=dataset.link(),
         )
         self.linked = True
-        logger.info("sent the link to %s", dataset.uri)
+        if not answer.strip():
+            logger.info("sent the link to %s", dataset.uri)
 
-    def upload(self, folder: Path, seconds: float, state: str | None = None) -> bool:
-        """Send a folder to the machine once the job waits for it, unless it is there already.
+    def upload(self, archive: Path, marker: str, seconds: float) -> bool:
+        """Send a packed folder to the machine once the job waits for it, unless it is there.
 
-        A job that failed earlier never waits, so its machine never gets the folder. The archive
-        ends with an empty file of a random name, and the folder only gets its final name when that
-        file has arrived, so an interrupted transfer never looks complete. Every try unpacks into a
-        folder of its own, so a stalled earlier try cannot publish a later one.
+        A job that failed earlier never waits, so its machine never gets the folder. It only gets
+        its final name when the marker at the end of the archive has arrived, so an interrupted
+        transfer never looks complete. Every try unpacks into a folder of its own, so a stalled
+        earlier try cannot publish a later one.
 
         Args:
-            folder: Folder whose content the job finds in UPLOAD_DIR.
+            archive: Archive from pack_folder, whose content the job finds in UPLOAD_DIR.
+            marker: What pack_folder returned for it, or nothing if there is no archive because an
+                earlier version of this script should have sent the folder.
             seconds: Time after which the transfer is given up.
-            state: What folder_state must return for the folder, or None to accept any.
 
         Returns:
             Whether the folder is on the machine. If not, the job does not wait for it yet.
@@ -476,8 +490,8 @@ class Machine:
             TimeoutExpired: If the transfer takes too long.
             RuntimeError: If earlier tries, also of an earlier watch, used up the traffic that the
                 cost limit allows for.
-            OSError: If a file cannot be read, or if the folder is not in the expected state or
-                changes in the meantime.
+            LookupError: If the job waits for a folder and there is no archive.
+            OSError: If the archive cannot be read.
         """
         ends_at = time.monotonic() + seconds
         answer = self.run(
@@ -487,45 +501,27 @@ class Machine:
         ).strip()
         if answer != "waiting":
             return answer == "ready"
+        if not marker:
+            raise LookupError("the job waits for a folder that only an earlier version can send")
         record = self.run_dir / UPLOADS_NAME
         tries = int(record.read_text(encoding="utf-8")) if record.exists() else 0
         if tries >= INPUT_TRIES:
-            raise RuntimeError(f"sending {folder} failed {INPUT_TRIES} times")
-        before = folder_state(folder)
-        if state is not None and before != state:
-            raise OSError(f"{folder} changed since the machine was rented")
-        token = uuid4().hex
-        part = f"{UPLOAD_DIR}.{token}.part"
-        last = f".complete-{token}"
+            raise RuntimeError(f"sending {archive} failed {INPUT_TRIES} times")
+        part = f"{UPLOAD_DIR}.{uuid4().hex}.part"
         command = (
-            f"mkdir {part} && tar -x -C {part} && rm {part}/{last} && mv -T {part} {UPLOAD_DIR} || "
-            f"{{ code=$?; rm -rf {part}; exit $code; }}"
+            f"mkdir {part} && tar -x -C {part} && rm {part}/{marker} && "
+            f"mv -T {part} {UPLOAD_DIR} || {{ code=$?; rm -rf {part}; exit $code; }}"
         )
-        record.write_text(str(tries + 1), encoding="utf-8")
-        process = subprocess.Popen(
-            ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
-            stdin=subprocess.PIPE,
-            cwd=self.run_dir,
-        )
-        assert process.stdin is not None
-        timer = Timer(max(0.0, ends_at - time.monotonic()), process.kill)
-        timer.start()
-        try:
-            with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
-                archive.add(folder, ".")
-                if folder_state(folder) != before:
-                    raise OSError(f"{folder} changed while it was sent")
-                archive.addfile(tarfile.TarInfo(last))
-        except BrokenPipeError:
-            logger.warning("the machine stopped reading %s", folder)
-        finally:
-            code = process.wait()
-            timer.cancel()
-        if code and time.monotonic() >= ends_at:
-            raise subprocess.TimeoutExpired("ssh", seconds)
-        if code:
-            raise subprocess.CalledProcessError(code, "ssh")
-        logger.info("sent %s", folder)
+        with archive.open("rb") as file:
+            _write_private(record, str(tries + 1))
+            subprocess.run(
+                ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
+                check=True,
+                stdin=file,
+                timeout=max(0.0, ends_at - time.monotonic()),
+                cwd=self.run_dir,
+            )
+        logger.info("sent the folder")
         return True
 
     def exit_code(self) -> int | None:
@@ -648,7 +644,7 @@ def rent(
     hours: float,
     host_secret: str,
     dataset: Dataset | None = None,
-    upload: Path | None = None,
+    packed_upload: str | None = None,
 ) -> Rental:
     """Rent a machine and start the job on it.
 
@@ -662,7 +658,7 @@ def rent(
         hours: Hours after which the machine is destroyed.
         host_secret: Secret in the startup script.
         dataset: Archive that the job waits for, if any.
-        upload: Local folder that the job waits for, if any.
+        packed_upload: What pack_folder returned for the archive that the job waits for, if any.
 
     Returns:
         The rental.
@@ -670,7 +666,6 @@ def rent(
     Raises:
         OfferGoneError: If Vast.ai refuses, for example because the machine is already taken.
     """
-    upload_state = folder_state(upload) if upload else None
     try:
         created = client.create_instance(
             offer.id,
@@ -693,8 +688,7 @@ def rent(
         hourly=offer.hourly,
         host_secret=host_secret,
         dataset=dataset,
-        upload=str(upload.resolve()) if upload else None,
-        upload_state=upload_state,
+        packed_upload=packed_upload,
     )
     try:
         client.attach_ssh(rental.instance_id, public_key)
@@ -795,14 +789,17 @@ def send_inputs(machine: Machine, rental: Rental) -> bool:
 
     Raises:
         CalledProcessError: If the machine itself refuses the inputs.
-        OSError: If the folder cannot be read or changes in the meantime.
+        LookupError: If the job waits for a folder from an earlier version of this script.
+        OSError: If the packed folder cannot be read.
     """
     try:
         if rental.dataset:
             machine.send_link(rental.dataset)
-        if rental.upload:
-            seconds = rental.ends_at - time.time()
-            return machine.upload(Path(rental.upload), seconds, rental.upload_state)
+        if rental.packed_upload is not None:
+            archive = machine.run_dir / rental.archive_name
+            if not machine.upload(archive, rental.packed_upload, rental.ends_at - time.time()):
+                return False
+            archive.unlink(missing_ok=True)
     except subprocess.TimeoutExpired as error:
         logger.warning("could not send the inputs, trying again: %s", error)
         return False
@@ -814,7 +811,14 @@ def send_inputs(machine: Machine, rental: Rental) -> bool:
     return True
 
 
-def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float = 30.0) -> int:
+def watch(
+    client: VastClient,
+    rental: Rental,
+    key: Path,
+    run_dir: Path,
+    wait: float = 30.0,
+    staged: Path | None = None,
+) -> int:
     """Watch a machine, unless another process does so already.
 
     Args:
@@ -823,6 +827,7 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
         key: Private key.
         run_dir: Folder that receives the results.
         wait: Seconds between checks.
+        staged: Another copy of the packed folder, which is deleted once the machine has its own.
 
     Returns:
         The exit code of the job.
@@ -842,12 +847,31 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
     except Timeout as error:
         raise BlockingIOError(f"another process is watching {run_dir}") from error
     try:
-        return _watch(client, rental, key, run_dir, wait)
+        return _watch(client, rental, key, run_dir, wait, staged)
     finally:
         lock.release()
 
 
-def _watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float) -> int:
+def end_rental(client: VastClient, rental: Rental, run_dir: Path) -> None:
+    """Destroy a machine and delete the archive that was meant for it.
+
+    Args:
+        client: Vast.ai client.
+        rental: Machine to destroy.
+        run_dir: Folder of the run.
+    """
+    destroy(client, rental.instance_id)
+    (run_dir / rental.archive_name).unlink(missing_ok=True)
+
+
+def _watch(
+    client: VastClient,
+    rental: Rental,
+    key: Path,
+    run_dir: Path,
+    wait: float,
+    staged: Path | None,
+) -> int:
     """Copy results while the job runs, then destroy the machine.
 
     Every check also asks Vast.ai about the machine. That notices when it is gone, and keeps a
@@ -860,16 +884,18 @@ def _watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: f
         key: Private key.
         run_dir: Folder that receives the results.
         wait: Seconds between checks.
+        staged: Another copy of the packed folder, which is deleted once the machine has its own.
 
     Returns:
         The exit code of the job.
 
     Raises:
         StartError: If the machine does not get ready.
-        LookupError: If the machine disappears.
+        LookupError: If the machine disappears, or if its job waits for a folder that only an
+            earlier version of this script can send.
         TimeoutError: If the job runs out of time.
         CalledProcessError: If the machine keeps refusing the inputs of the job.
-        OSError: If the folder to upload stays unreadable.
+        OSError: If the packed folder stays unreadable.
     """
     try:
         machine = connect(client, rental, key, run_dir, wait)
@@ -890,6 +916,9 @@ def _watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: f
                     if failures == TRANSFER_TRIES:
                         raise
                     logger.warning("sending the inputs failed, trying again: %s", error)
+                if delivered and staged:
+                    with suppress(OSError):
+                        staged.unlink(missing_ok=True)
             try:
                 code = machine.exit_code()
                 machine.sync_results()
@@ -903,9 +932,9 @@ def _watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: f
         else:
             raise TimeoutError("the job ran out of time")
     except Exception:
-        destroy(client, rental.instance_id)
+        end_rental(client, rental, run_dir)
         raise
-    destroy(client, rental.instance_id)
+    end_rental(client, rental, run_dir)
     return code
 
 
@@ -982,18 +1011,133 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def folder_state(folder: Path) -> str:
-    """Summarize the content of a folder.
+def _create_private(path: Path) -> BinaryIO:
+    """Create a file that nobody else could ever read, not even before it has any content.
 
     Args:
-        folder: Folder to look at.
+        path: File to create, which must not exist.
 
     Returns:
-        A digest of the name and the content of every file, and of the names of all folders.
+        The file, open for writing.
     """
-    paths = sorted((path.relative_to(folder).as_posix(), path) for path in folder.rglob("*"))
-    lines = [[name, _sha256(path) if path.is_file() else ""] for name, path in paths]
-    return hashlib.sha256(json.dumps(lines).encode()).hexdigest()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    return open(os.open(path, flags, 0o600), "wb")
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write a file that only this user can read and that only gets its name once it is complete.
+
+    The content reaches the disk before the name does. After a power failure the file therefore has
+    its old or its new content, as far as the file system keeps to that order.
+
+    Args:
+        path: File to write. An earlier version stays intact if writing fails.
+        text: New content.
+    """
+    part = path.with_name(f"{path.name}.{uuid4().hex}.part")
+    try:
+        with _create_private(part) as file:
+            file.write(text.encode())
+            file.flush()
+            os.fsync(file.fileno())
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def _link_or_copy(source: Path, target: Path) -> None:
+    """Give a private file a second name, or copy it where the file system has no hard links.
+
+    Args:
+        source: Existing file that only this user can read.
+        target: New name, which must not exist. Only this user can read it, even during the copy.
+    """
+    try:
+        target.hardlink_to(source)
+    except OSError:
+        with source.open("rb") as original, _create_private(target) as copy:
+            shutil.copyfileobj(original, copy)
+
+
+def pack_folder(folder: Path, archive: Path) -> str:
+    """Copy a folder into an archive, so that later changes to the folder have no effect on a run.
+
+    Files named like FAILED_STEP_FILES are left out, because they hold training images and no run
+    needs them. So is the archive itself, if it is inside the folder.
+
+    Args:
+        folder: Folder to pack.
+        archive: File to write, which must not exist. Only this user can read it.
+
+    Returns:
+        The name of an empty file at the end of the archive, which shows that it is complete.
+
+    Raises:
+        RuntimeError: If the folder changed in the meantime, so the copy may mix old and new files.
+    """
+
+    def is_kept(path: Path) -> bool:
+        """Tell whether a file or folder belongs into the archive."""
+        if path.is_dir():
+            return True
+        return not fnmatchcase(path.name, FAILED_STEP_FILES) and path.resolve() != target
+
+    def keep(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        """Leave out what does not belong, and store hard links as files of their own."""
+        path = folder / member.name
+        if not is_kept(path):
+            return None
+        if member.islnk():
+            member.type = tarfile.REGTYPE
+            member.linkname = ""
+            member.size = path.lstat().st_size
+        return member
+
+    def states() -> dict[Path, tuple[int, ...]]:
+        """Describe files and links by what changes when they are written to or replaced.
+
+        Folders count by name only, because the archive itself may change the times of one.
+        """
+        found = {path: path.lstat() for path in folder.rglob("*") if is_kept(path)}
+        return {
+            path: ()
+            if S_ISDIR(stat.st_mode)
+            else (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            for path, stat in found.items()
+        }
+
+    def contents_match() -> bool:
+        """Compare retained regular files with the bytes that actually went into the archive."""
+        with tarfile.open(archive, "r:") as tar:
+            for member in tar:
+                if not member.isfile() or member.name == marker:
+                    continue
+                path = folder / member.name
+                try:
+                    if not S_ISREG(path.lstat().st_mode):
+                        return False
+                    digest = _sha256(path)
+                except OSError as error:
+                    raise RuntimeError(
+                        f"{folder} could not be checked after packing: {error}"
+                    ) from error
+                packed = tar.extractfile(member)
+                if packed is None:
+                    return False
+                with packed:
+                    if hashlib.file_digest(packed, "sha256").hexdigest() != digest:
+                        return False
+        return True
+
+    target = archive.resolve()
+    before = states()
+    marker = f".complete-{uuid4().hex}"
+    with _create_private(archive) as file, tarfile.open(fileobj=file, mode="w") as tar:
+        tar.add(folder, ".", filter=keep)
+        tar.addfile(tarfile.TarInfo(marker))
+    if not contents_match() or states() != before:
+        raise RuntimeError(f"{folder} changed while it was packed, start again")
+    return marker
 
 
 def find_commit(ref: str, path: str) -> str:
@@ -1041,18 +1185,6 @@ def find_commit(ref: str, path: str) -> str:
     return commit
 
 
-def _folder_gigabytes(folder: Path) -> float:
-    """Add up the files of a folder.
-
-    Args:
-        folder: Folder to measure.
-
-    Returns:
-        The size in GB.
-    """
-    return sum(path.lstat().st_size for path in folder.rglob("*") if path.is_file()) / 1e9
-
-
 def _parse_args(argv: Sequence[str] | None) -> Namespace:
     """Parse the command line.
 
@@ -1085,7 +1217,9 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     run = commands.add_parser("run", parents=[search], help="Rent a machine and run a script")
     run.add_argument("--name", required=True, help="Name of the run and of its folder")
     run.add_argument("--commit", help="Commit to run, the current one by default")
-    run.add_argument("--upload", type=Path, help="Local folder to send to the machine")
+    run.add_argument(
+        "--upload", type=Path, help="Local folder to send, without its non_finite.* files"
+    )
     run.add_argument("command", nargs="+", help="Script and its arguments, after --")
 
     for name, text in (("watch", "Pick up a run again"), ("destroy", "End a run now")):
@@ -1119,18 +1253,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_dir = args.output / args.name
         rental = Rental.load(run_dir / RECORD_NAME)
         if args.action == "destroy":
-            destroy(client, rental.instance_id)
+            end_rental(client, rental, run_dir)
             return 0
         return watch(client, rental, args.key, run_dir)
 
+    with ExitStack() as cleanup:
+        archive = marker = None
+        if upload := getattr(args, "upload", None):
+            args.output.mkdir(parents=True, exist_ok=True)
+            staging = TemporaryDirectory(prefix=".upload-", dir=args.output)
+            archive = Path(cleanup.enter_context(staging)) / ARCHIVE_NAME
+            marker = pack_folder(upload, archive)
+        return _search(client, args, archive, marker)
+
+
+def _search(client: VastClient, args: Namespace, archive: Path | None, marker: str | None) -> int:
+    """Look for machines that fit, and for the run command also rent one and watch it.
+
+    Args:
+        client: Vast.ai client.
+        args: Parsed flags.
+        archive: Packed folder to send to the machine, if any.
+        marker: What pack_folder returned for it.
+
+    Returns:
+        The exit code.
+    """
     dataset, dataset_gb = None, 0.0
     if args.dataset:
         dataset = Dataset(uri=args.dataset, sha256=args.dataset_sha256, profile=args.aws_profile)
         dataset, dataset_gb = dataset.pinned()
         logger.info("dataset: %.1f GB", dataset_gb)
-    upload = getattr(args, "upload", None)
-    upload_gb = _folder_gigabytes(upload) if upload else 0.0
-    if upload:
+    upload_gb = archive.stat().st_size / 1e9 if archive else 0.0
+    if archive:
         logger.info("upload: %.1f GB", upload_gb)
     limits = Limits(
         max_price=args.max_price,
@@ -1182,7 +1337,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             break
         host_secret = secrets.token_hex(32)
         script = startup_script(
-            commit, args.command, limits.max_hours, host_secret, dataset, args.upload is not None
+            commit, args.command, limits.max_hours, host_secret, dataset, marker is not None
         )
         try:
             rental = rent(
@@ -1195,16 +1350,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 limits.max_hours,
                 host_secret,
                 dataset,
-                args.upload,
+                marker,
             )
         except OfferGoneError as error:
             logger.warning("%s", error)
             continue
         tries += 1
-        rental.save(run_dir / RECORD_NAME)
+        try:
+            rental.save(run_dir / RECORD_NAME)
+            if archive:
+                _link_or_copy(archive, run_dir / rental.archive_name)
+        except BaseException:
+            end_rental(client, rental, run_dir)
+            raise
         logger.info("rented machine %d with offer %d", rental.instance_id, offer.id)
         try:
-            return watch(client, rental, args.key, run_dir)
+            return watch(client, rental, args.key, run_dir, staged=archive)
         except StartError as error:
             logger.warning("%s", error)
     logger.error("no machine started")
