@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import mmap
 import os
 import shutil
 import subprocess
@@ -435,6 +436,44 @@ def test_folder_that_changes_while_it_is_packed_is_refused(
     with pytest.raises(RuntimeError, match="changed while it was packed"):
         vast.main([*argv, "--", "job.sh"])
     assert not list((tmp_path / "runs").iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="depends on Linux mmap metadata behavior")
+def test_packing_refuses_mmap_changes_without_metadata_changes(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "models"
+    folder.mkdir()
+    a, b = folder / "a.pt", folder / "b.pt"
+    for path in (a, b):
+        path.write_bytes(b"---")
+    add = tarfile.TarFile.addfile
+
+    def metadata() -> list[tuple[int, ...]]:
+        return [
+            (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            for s in (a.stat(), b.stat())
+        ]
+
+    with (
+        a.open("r+b") as a_file,
+        b.open("r+b") as b_file,
+        mmap.mmap(a_file.fileno(), 0) as a_map,
+        mmap.mmap(b_file.fileno(), 0) as b_map,
+    ):
+        a_map[:], b_map[:] = b"old", b"old"
+        before = metadata()
+
+        def add_and_change(self: tarfile.TarFile, member: tarfile.TarInfo, *args: Any) -> None:
+            add(self, member, *args)
+            if member.name == "./a.pt":
+                a_map[:], b_map[:] = b"new", b"new"
+                if metadata() != before:
+                    pytest.skip("filesystem recorded the mapped writes")
+
+        monkeypatch.setattr(tarfile.TarFile, "addfile", add_and_change)
+        with pytest.raises(RuntimeError, match="changed while it was packed"):
+            vast.pack_folder(folder, tmp_path / "upload.tar")
 
 
 def test_only_the_archive_of_the_machine_is_deleted_with_it(

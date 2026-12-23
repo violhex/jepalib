@@ -43,7 +43,7 @@ from fnmatch import fnmatchcase
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from posixpath import normpath
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISREG
 from tempfile import TemporaryDirectory
 from typing import Any, BinaryIO, Protocol, Self
 from uuid import uuid4
@@ -1106,13 +1106,36 @@ def pack_folder(folder: Path, archive: Path) -> str:
             for path, stat in found.items()
         }
 
+    def contents_match() -> bool:
+        """Compare retained regular files with the bytes that actually went into the archive."""
+        with tarfile.open(archive, "r:") as tar:
+            for member in tar:
+                if not member.isfile() or member.name == marker:
+                    continue
+                path = folder / member.name
+                try:
+                    if not S_ISREG(path.lstat().st_mode):
+                        return False
+                    digest = _sha256(path)
+                except OSError as error:
+                    raise RuntimeError(
+                        f"{folder} could not be checked after packing: {error}"
+                    ) from error
+                packed = tar.extractfile(member)
+                if packed is None:
+                    return False
+                with packed:
+                    if hashlib.file_digest(packed, "sha256").hexdigest() != digest:
+                        return False
+        return True
+
     target = archive.resolve()
     before = states()
     marker = f".complete-{uuid4().hex}"
     with _create_private(archive) as file, tarfile.open(fileobj=file, mode="w") as tar:
         tar.add(folder, ".", filter=keep)
         tar.addfile(tarfile.TarInfo(marker))
-    if states() != before:
+    if not contents_match() or states() != before:
         raise RuntimeError(f"{folder} changed while it was packed, start again")
     return marker
 
