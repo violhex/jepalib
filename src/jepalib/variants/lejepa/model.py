@@ -140,6 +140,18 @@ class LeJEPA(JEPAModel):
         return self.class_head(self.encoder(images)[:, :1])
 
     @override
+    def encode_tokens(self, images: Tensor) -> Tensor:
+        """Encode complete images into every token that the encoder puts out.
+
+        Args:
+            images: Images with shape (B, C, H, W).
+
+        Returns:
+            Token representations with shape (B, N, D). A class token comes before the patches.
+        """
+        return self.encoder(images)
+
+    @override
     def trainable_parameters(self) -> list[nn.Parameter]:
         """List the parameters of the encoder, the class head, and the projector.
 

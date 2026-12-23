@@ -1,7 +1,8 @@
 """Configuration of LeJEPA."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from jepalib.base import ADDED_LATER
 from jepalib.nn import SIGReg, TransformerConfig
 
 
@@ -25,9 +26,11 @@ class ViewConfig:
     small_size: int = 96
     large_scale: tuple[float, float] = (0.3, 1.0)
     small_scale: tuple[float, float] = (0.05, 0.3)
-    color_jitter: tuple[float, float, float, float] = (0.4, 0.4, 0.2, 0.1)
-    blur_kernel_size: int | None = None
-    solarize_probability: float = 0.2
+    color_jitter: tuple[float, float, float, float] = field(
+        default=(0.4, 0.4, 0.2, 0.1), metadata=ADDED_LATER
+    )
+    blur_kernel_size: int | None = field(default=None, metadata=ADDED_LATER)
+    solarize_probability: float = field(default=0.2, metadata=ADDED_LATER)
 
     def __post_init__(self) -> None:
         """Validate the counts and ranges."""
@@ -91,7 +94,7 @@ class LeJEPAConfig:
     patch_size: int = 16
     in_channels: int = 3
     encoder: TransformerConfig = TransformerConfig(drop_path=0.1)
-    class_token_dim: int | None = None
+    class_token_dim: int | None = field(default=None, metadata=ADDED_LATER)
     projector: ProjectorConfig = ProjectorConfig()
     views: ViewConfig = ViewConfig()
     sigreg: SIGReg = SIGReg()

@@ -5,6 +5,7 @@ from argparse import ArgumentParser, Namespace
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from PIL import Image
@@ -13,6 +14,9 @@ from torch.utils.data import Dataset
 
 type ImageTransform = Callable[[Image.Image], Tensor]
 type SearchSpace = Mapping[str, Mapping[str, SearchRange]]
+
+ADDED_LATER: Mapping[str, bool] = MappingProxyType({"added_later": True})
+"""Metadata of a configuration field that did not exist when older benchmark runs started."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -80,6 +84,18 @@ class JEPAModel(nn.Module, ABC):
         Returns:
             Token representations with shape (B, N, num_layers * D).
         """
+
+    def encode_tokens(self, images: Tensor) -> Tensor:
+        """Encode complete images into every token that the encoder puts out.
+
+        Args:
+            images: Images with shape (B, C, H, W).
+
+        Returns:
+            Token representations with shape (B, N, D), which include the patches even if encode
+            reduces them to fewer tokens.
+        """
+        return self.encode(images)
 
     @abstractmethod
     def trainable_parameters(self) -> list[nn.Parameter]:

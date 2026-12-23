@@ -5,7 +5,7 @@ checks look for the mistakes that show within a few steps.
 """
 
 import copy
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -95,7 +95,10 @@ def check_attention(model: JEPAModel, images: Tensor) -> None:
     """
     changed = images.clone()
     changed[..., :4, :4] += 1.0
-    difference = (_encode(model, images) - _encode(model, changed)).abs().amax((0, 2))
+    tokens, changed_tokens = (
+        _evaluate(model, model.encode_tokens, batch) for batch in (images, changed)
+    )
+    difference = (tokens - changed_tokens).abs().amax((0, 2))
     if (difference == 0).any():
         raise PreflightError(
             f"{int((difference == 0).sum())} of {len(difference)} tokens ignore the rest of the "
@@ -103,7 +106,6 @@ def check_attention(model: JEPAModel, images: Tensor) -> None:
         )
 
 
-@torch.no_grad()
 def _encode(model: JEPAModel, images: Tensor) -> Tensor:
     """Encode images the way an evaluation does.
 
@@ -114,8 +116,23 @@ def _encode(model: JEPAModel, images: Tensor) -> Tensor:
     Returns:
         Tokens with shape (B, N, D).
     """
+    return _evaluate(model, model.encode, images)
+
+
+@torch.no_grad()
+def _evaluate(model: JEPAModel, encode: Callable[[Tensor], Tensor], images: Tensor) -> Tensor:
+    """Encode images in evaluation mode and return to the earlier mode.
+
+    Args:
+        model: Model to use.
+        encode: Method of the model that encodes images.
+        images: Images with shape (B, C, H, W).
+
+    Returns:
+        Tokens with shape (B, N, D).
+    """
     was_training = model.training
     model.eval()
-    tokens = model.encode(images)
+    tokens = encode(images)
     model.train(was_training)
     return tokens
