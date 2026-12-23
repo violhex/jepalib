@@ -5,11 +5,9 @@ from typing import Any, cast
 
 import pytest
 import torch
-from accelerate import Accelerator, DistributedType
 from accelerate.state import AcceleratorState, GradientState
 
 import jepalib
-import jepalib.training.trainer as trainer_module
 from jepalib.base import SearchRange
 from jepalib.evaluation import KNNConfig, evaluate_knn, score_knn
 from jepalib.training import (
@@ -133,36 +131,6 @@ def test_gradients_are_clipped_only_on_request(
     assert all(norm > 1e-4 if limit is None else norm < 1.01e-6 for norm in norms)
 
 
-@pytest.mark.parametrize("num_batches", [5, 6])
-def test_partial_accumulation_step_averages_loss_and_gradients(
-    tiny_config: IJEPAConfig,
-    training_config: TrainingConfig,
-    monkeypatch: pytest.MonkeyPatch,
-    num_batches: int,
-) -> None:
-    images = sorted((training_config.path_to_data / "train").glob("*/*.png"))
-    for image in images[num_batches:]:
-        image.unlink()
-    config = replace(training_config, epochs=1, gradient_accumulation_steps=4)
-    results: list[EpochResult] = []
-    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config, results.append)
-    parameter = cast(IJEPA, trainer.model).predictor.mask_token
-
-    def loss_for_batch(batch: object) -> torch.Tensor:
-        value = parameter.flatten()[0]
-        return 2.0 + (value - value.detach())
-
-    monkeypatch.setattr(trainer.wrapped_model, "forward", loss_for_batch)
-    grads: list[float] = []
-    trainer.optimizer.optimizer.register_step_pre_hook(
-        lambda optimizer, args, kwargs: grads.append(parameter.grad.flatten()[0].item())
-    )
-    trainer.fit()
-
-    assert grads == pytest.approx([1.0, 1.0])
-    assert results[0].loss == pytest.approx(2.0)
-
-
 @pytest.mark.parametrize(
     ("module_name", "origin"),
     [
@@ -177,7 +145,7 @@ def test_training_stops_before_a_broken_step_changes_the_weights(
     module_name: str | None,
     origin: str,
 ) -> None:
-    config = replace(training_config, gradient_accumulation_steps=2, save_failed_step=True)
+    config = replace(training_config, gradient_accumulation_steps=2)
     trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
     model = cast(IJEPA, trainer.model)
     broken_batch: list[torch.Tensor] = []
@@ -214,100 +182,6 @@ def test_training_stops_before_a_broken_step_changes_the_weights(
     assert torch.equal(saved["batches"][1].images, broken_batch[0])
 
 
-class ScalingAccelerator(Accelerator):
-    """Accelerator that scales on the CPU, where fp16 does not."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.scaler = torch.amp.GradScaler("cpu", init_scale=2.0)
-
-
-def test_a_gradient_scaler_skips_an_overflow_without_stopping_the_run(
-    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(trainer_module, "Accelerator", ScalingAccelerator)
-    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
-    model = cast(IJEPA, trainer.model)
-    factors = iter([torch.inf])
-    model.predictor.output_proj.weight.register_hook(lambda grad: grad * next(factors, 1.0))
-
-    trainer.fit()
-
-    scaler = trainer.accelerator.scaler
-    assert scaler is not None and scaler.get_scale() == 1.0
-    assert all(value.isfinite().all() for value in model.state_dict().values())
-
-
-def test_a_gradient_scaler_does_not_hide_a_gradient_that_stays_broken(
-    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(trainer_module, "Accelerator", ScalingAccelerator)
-    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
-    model = cast(IJEPA, trainer.model)
-    model.predictor.output_proj.weight.register_hook(lambda grad: grad * torch.nan)
-    with pytest.raises(FloatingPointError, match="step 2: .*grad_norm=nan"):
-        trainer.fit()
-
-
-def test_a_failed_diagnosis_does_not_hide_the_failed_step(
-    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def fail(trainer: Trainer[IJEPAConfig], batch: object) -> str | None:
-        raise RuntimeError("device error")
-
-    config = replace(training_config, save_failed_step=True)
-    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
-    model = cast(IJEPA, trainer.model)
-    model.predictor.output_proj.weight.register_hook(lambda grad: grad * torch.nan)
-    monkeypatch.setattr(Trainer, "_first_non_finite_module", fail)
-    with pytest.raises(FloatingPointError, match="unknown, because"):
-        trainer.fit()
-    assert (config.run_dir / "non_finite.pt").exists()
-
-
-def test_a_failed_save_does_not_hide_the_failed_step(
-    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def fill_the_disk(record: object, path: Path) -> None:
-        path.write_bytes(b"partial")
-        raise OSError("no space left on device")
-
-    config = replace(training_config, save_failed_step=True)
-    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
-    model = cast(IJEPA, trainer.model)
-    model.predictor.output_proj.weight.register_hook(lambda grad: grad * torch.nan)
-    monkeypatch.setattr("jepalib.training.trainer.torch.save", fill_the_disk)
-    with pytest.raises(FloatingPointError, match="grad_norm=nan"):
-        trainer.fit()
-    assert not list(config.run_dir.glob("non_finite.*"))
-
-
-@pytest.mark.parametrize("backend", [DistributedType.DEEPSPEED, DistributedType.FSDP])
-def test_backends_that_hide_the_step_are_refused(
-    tiny_config: IJEPAConfig,
-    training_config: TrainingConfig,
-    monkeypatch: pytest.MonkeyPatch,
-    backend: DistributedType,
-) -> None:
-    monkeypatch.setattr(Accelerator, "distributed_type", backend)
-    with pytest.raises(ValueError, match="does not support"):
-        Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
-
-
-def test_a_failed_step_is_saved_as_it_was_before_the_diagnosis(
-    tiny_lejepa_config: LeJEPAConfig, training_config: TrainingConfig
-) -> None:
-    config = replace(training_config, save_failed_step=True)
-    trainer = Trainer(jepalib.get_recipe("lejepa"), tiny_lejepa_config, config)
-    first = next(param for param in trainer.trainable_params if param.requires_grad)
-    first.register_hook(lambda grad: grad * torch.nan)
-    with pytest.raises(FloatingPointError, match="nothing when the forward pass is repeated"):
-        trainer.fit()
-    saved = torch.load(config.run_dir / "non_finite.pt", weights_only=False)["model"]
-    counters = [value for name, value in saved.items() if name.endswith("num_batches_tracked")]
-    assert counters and all(value == 1 for value in counters)
-
-
 def test_training_says_when_a_failure_does_not_repeat(
     tiny_config: IJEPAConfig, training_config: TrainingConfig
 ) -> None:
@@ -320,7 +194,6 @@ def test_training_says_when_a_failure_does_not_repeat(
     )
     with pytest.raises(FloatingPointError, match="nothing when the forward pass is repeated"):
         trainer.fit()
-    assert not (training_config.run_dir / "non_finite.pt").exists()
 
 
 def test_resumed_training_repeats_the_same_steps(

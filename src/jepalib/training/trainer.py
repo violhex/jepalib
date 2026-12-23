@@ -3,14 +3,14 @@
 import logging
 import math
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
 from statistics import fmean
 from typing import Any, NoReturn, cast
 
 import torch
-from accelerate import Accelerator, DistributedType
+from accelerate import Accelerator
 from accelerate.utils import set_seed
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
@@ -69,9 +69,7 @@ class Trainer[ConfigT]:
             on_epoch_end: Function called on every process after each epoch, or None.
 
         Raises:
-            ValueError: If the dataset is smaller than one batch, or if DeepSpeed or FSDP is used.
-                DeepSpeed changes the weights before a step can be checked, and FSDP measures
-                gradients only for whole models, while some variants train a part.
+            ValueError: If the dataset is smaller than one batch.
             FileExistsError: If the run folder holds weights of a model with other settings.
         """
         resuming = config.resume_from_checkpoint is not None
@@ -82,9 +80,6 @@ class Trainer[ConfigT]:
         self.config = config
         self.on_epoch_end = on_epoch_end
         self.accelerator = self._build_accelerator(recipe.name, model_config)
-        backend = self.accelerator.distributed_type
-        if backend in (DistributedType.DEEPSPEED, DistributedType.FSDP):
-            raise ValueError(f"training does not support {backend.value}")
 
         self._save_run_config = partial(save_run_config, recipe.name, model_config, config)
         if config.seed is not None:
@@ -247,9 +242,6 @@ class Trainer[ConfigT]:
     def _train_epoch(self, epoch: int) -> float:
         """Train for one epoch.
 
-        The last step can hold fewer batches than the others. Accelerate still divides its gradient
-        by the configured number, so its loss is scaled up to make it a mean over its own batches.
-
         Args:
             epoch: Index of the epoch.
 
@@ -264,28 +256,22 @@ class Trainer[ConfigT]:
         losses: list[float] = []
         step_loss: Tensor | float = 0.0
         step_batches: list[Any] = []
-        accumulation_steps = self.config.gradient_accumulation_steps
-        num_batches = len(self.loader)
-        tail_size = num_batches % accumulation_steps
 
         with tqdm(
             total=self.steps_per_epoch,
             desc=f"epoch {epoch}",
             disable=not self.accelerator.is_local_main_process,
         ) as progress_bar:
-            for index, batch in enumerate(self.loader):
-                group_size = tail_size if index >= num_batches - tail_size else accumulation_steps
+            for batch in self.loader:
                 with self.accelerator.accumulate(self.wrapped_model):
                     loss = self.wrapped_model(batch)
-                    step_loss += loss.detach() / group_size
-                    if group_size != accumulation_steps:
-                        loss = loss * (accumulation_steps / group_size)
+                    step_loss += loss.detach() / self.config.gradient_accumulation_steps
                     self.accelerator.backward(loss)
                     step_batches.append(batch)
                     if self.accelerator.sync_gradients:
                         mean_loss = self.accelerator.gather_for_metrics(step_loss).mean().item()
                         grad_norm = self._clip_gradients()
-                        if not self._is_usable(mean_loss, grad_norm):
+                        if not (math.isfinite(mean_loss) and math.isfinite(grad_norm)):
                             self._fail(epoch, mean_loss, grad_norm, step_batches)
                     metrics = self._optimizer_step()
 
@@ -303,25 +289,6 @@ class Trainer[ConfigT]:
 
         return fmean(losses)
 
-    def _is_usable(self, loss: float, grad_norm: float) -> bool:
-        """Say whether a step may change the weights.
-
-        With fp16, gradients overflow now and then. The gradient scaler then skips the step and
-        halves its scale. The rest of the step still happens, such as the update of I-JEPA's target
-        encoder, because Meta's training loop does the same. Once the scale is below one, scaling
-        cannot be what makes the gradient overflow, so the step counts as broken.
-
-        Args:
-            loss: Loss of the step.
-            grad_norm: Gradient norm of the step.
-
-        Returns:
-            Whether the loss is finite, and the gradient too unless a scaler can still help.
-        """
-        scaler = self.accelerator.scaler
-        can_rescale = scaler is not None and scaler.get_scale() >= 1
-        return math.isfinite(loss) and (math.isfinite(grad_norm) or can_rescale)
-
     def _clip_gradients(self) -> float:
         """Limit the gradient norm, if the configuration asks for it.
 
@@ -333,12 +300,10 @@ class Trainer[ConfigT]:
         return cast(Tensor, norm).item()
 
     def _fail(self, epoch: int, loss: float, grad_norm: float, batches: list[Any]) -> NoReturn:
-        """Find out where a step that is not finite broke, save it if asked to, and stop.
+        """Save a step that is not finite, find out where it broke, and stop.
 
         The forward pass is repeated with the same weights and batches. If it is finite this time,
-        the inputs and weights are not enough to explain the failure. Every process repeats all of
-        its batches, because the processes wait for each other in LeJEPA's loss. The saved state is
-        from before that, since batch normalization changes in every forward pass.
+        the inputs and weights are not enough to explain the failure.
 
         Args:
             epoch: Index of the epoch.
@@ -349,30 +314,17 @@ class Trainer[ConfigT]:
         Raises:
             FloatingPointError: Always.
         """
-        is_saved = self.config.save_failed_step and self.accelerator.is_main_process
-        state = {
-            name: value.to("cpu", copy=True)
-            for name, value in (self.model.state_dict().items() if is_saved else ())
-        }
-        modules: list[str | None] = []
-        fallback = "nothing when the forward pass is repeated"
-        try:
-            modules.extend(self._first_non_finite_module(batch) for batch in batches)
-        except RuntimeError:
-            logger.exception("could not repeat the forward pass")
-            fallback = "unknown, because the forward pass could not be repeated"
-        if is_saved:
-            self._save_failure({"model": state, "batches": batches})
-        self.accelerator.wait_for_everyone()
+        if self.accelerator.is_main_process:
+            path = self.config.run_dir / FAILURE_NAME
+            torch.save({"model": self.model.state_dict(), "batches": batches}, path)
+            logger.error("saved the weights and batches of the failed step to %s", path)
 
-        origin = next(
-            (
-                f"the output of {module} in batch {index} of the step"
-                for index, module in enumerate(modules)
-                if module is not None
-            ),
-            fallback,
-        )
+        origin = "nothing when the forward pass is repeated"
+        for index, batch in enumerate(batches):
+            module = self._first_non_finite_module(batch)
+            if module is not None:
+                origin = f"the output of {module} in batch {index} of the step"
+                break
         broken = [
             name
             for name, param in self.model.named_parameters()
@@ -382,24 +334,6 @@ class Trainer[ConfigT]:
             f"epoch {epoch}, step {self.step}: loss={loss}, grad_norm={grad_norm}; not finite: "
             f"{origin}; {len(broken)} gradients" + (f", such as {broken[0]}" if broken else "")
         )
-
-    def _save_failure(self, record: dict[str, Any]) -> None:
-        """Save a failed step, or log why that did not work.
-
-        Args:
-            record: Weights and batches of the step.
-        """
-        path = self.config.run_dir / FAILURE_NAME
-        unfinished = path.with_suffix(".tmp")
-        try:
-            torch.save(record, unfinished)
-            unfinished.replace(path)
-        except OSError, RuntimeError:
-            with suppress(OSError):
-                unfinished.unlink(missing_ok=True)
-            logger.exception("could not save the failed step to %s", path)
-        else:
-            logger.error("saved the weights and batches of the failed step to %s", path)
 
     @torch.no_grad()
     def _first_non_finite_module(self, batch: Any) -> str | None:
@@ -428,12 +362,10 @@ class Trainer[ConfigT]:
             for name, module in self.model.named_modules()
             if name
         ]
-        try:
-            with self.accelerator.autocast():
-                check("the loss", self.model(batch))
-        finally:
-            for hook in hooks:
-                hook.remove()
+        with self.accelerator.autocast():
+            check("the loss", self.model(batch))
+        for hook in hooks:
+            hook.remove()
         return found[0] if found else None
 
     def _optimizer_step(self) -> dict[str, float]:

@@ -59,10 +59,6 @@ class TrainingConfig:
     resume_from_checkpoint: str | None = field(
         default=None, metadata={"help": "Checkpoint of this run to continue from: checkpoint_9"}
     )
-    save_failed_step: bool = field(
-        default=False,
-        metadata={"help": "Save weights and training batches of a step with a non-finite number"},
-    )
     num_workers: int = field(default=16, metadata={"help": "Data loading processes"})
     seed: int | None = field(default=None, metadata={"help": "Random seed, unset by default"})
 
