@@ -599,6 +599,7 @@ def apply_study(args: Namespace) -> None:
     try:
         study = gate.Study(root)
         study.require_ready(gate.Step(args.step))
+        args.claim = study.before(gate.Step(args.step))[:8]
         if args.step == gate.Step.RESCORE:
             study.find_models(args.upload)
     except gate.StudyError as error:
@@ -1221,6 +1222,10 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
         parser.error("--exploratory needs a command and no --step")
     if getattr(args, "upload", None) and not args.upload.is_dir():
         parser.error(f"{args.upload} is not a folder")
+    if getattr(args, "upload", None):
+        links = [path for path in args.upload.rglob("*") if path.is_symlink()]
+        if links:
+            parser.error(f"{links[0]} is a link, the machine would not get the file behind it")
     return args
 
 
@@ -1298,7 +1303,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("%s", error)
         return 1
     purpose = f"{args.study.resolve().name}/{args.step}" if args.study else "exploratory"
-    label = purpose if args.study else args.name
+    label = f"{purpose}/{args.claim}" if args.study else args.name
     if args.study and (claim := find_claim(client, label)) is not None:
         logger.error("machine %d already works on %s", claim, purpose)
         return 1

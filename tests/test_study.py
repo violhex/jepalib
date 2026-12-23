@@ -42,6 +42,12 @@ def digest(name: str) -> str:
     return hashlib.sha256(name.encode()).hexdigest()
 
 
+def save_models(folder: Path, *names: str) -> None:
+    folder.mkdir(exist_ok=True)
+    for name in names:
+        (folder / f"{digest(name)}.safetensors").write_bytes(name.encode())
+
+
 def make_plan() -> dict[str, Any]:
     return {
         "question": "Does tuning help?",
@@ -176,6 +182,7 @@ def add_sweep(
     }
     path = root.parent / "sweep.json"
     path.write_text(json.dumps(evidence))
+    save_models(path.parent / "models", *(f"trial {index}" for index in range(count)))
     return add_evidence(study, Step.SWEEP, path)
 
 
@@ -223,6 +230,7 @@ def add_confirm(root: Path, **changes: Any) -> list[str]:
     }
     path = root.parent / "confirm.json"
     path.write_text(json.dumps(evidence))
+    save_models(path.parent / "models", "new 10", "new 11", "new 12")
     return add_evidence(study, Step.CONFIRM, path)
 
 
@@ -608,6 +616,7 @@ def test_every_run_needs_a_model_of_its_own(root: Path) -> None:
     advance(root, Step.SWEEP)
     score = {"knn_top1": 0.6, "linear_top1": 0.6}
     runs = [{"seed": seed, "trained": score, "model": digest("same")} for seed in (10, 11, 12)]
+    save_models(root.parent / "models", "same")
     assert add_confirm(root, runs=runs) == ["two runs have the same model"]
 
 
@@ -789,6 +798,7 @@ def test_diverged_confirmation_keeps_the_other_seeds(
     evidence = tmp_path / "out" / "confirm.json"
     runs = json.loads(evidence.read_text())["arms"]["tuned"]["runs"]
     assert [run["seed"] for run in runs] == [10, 11, 12]
+    save_models(evidence.parent / "models", "10", "12")
     assert add_evidence(Study(root), Step.CONFIRM, evidence) == [
         "tuned: seed 11 failed: the loss is nan"
     ]
@@ -987,6 +997,67 @@ def test_interrupted_redo_can_be_repeated(root: Path, monkeypatch: pytest.Monkey
     folder = redo(Study(root), Step.MATCH_REVIEW, "a mistake")
     assert folder.name == "02-match_review"
     assert Study(root).attempt(Step.MATCH_REVIEW) == Study(root).attempt(Step.SHORT) == 2
+
+
+@pytest.mark.parametrize("step", [Step.SWEEP, Step.CONFIRM])
+def test_evidence_without_its_models_is_refused(root: Path, tmp_path: Path, step: Step) -> None:
+    advance(root, step)
+    record = json.loads((root / f"{step}.json").read_text())
+    redo(Study(root), step, "try again")
+    source = tmp_path / "results" / f"{step}.json"
+    source.parent.mkdir()
+    source.write_text(json.dumps(record | Study(root).stamp(step)))
+    names = [f"trial {index}" for index in range(1, TRIALS)]
+    names = names if step is Step.SWEEP else ["new 10", "new 11", "new 12"]
+    save_models(source.parent / "models", *names[:-1])
+    with pytest.raises(StudyError, match=f"lacks the weights of 1 runs: {digest(names[-1])}"):
+        add_evidence(Study(root), step, source)
+    assert not Study(root).path(step).exists()
+    save_models(source.parent / "models", names[-1])
+    assert add_evidence(Study(root), step, source) == []
+
+
+@pytest.mark.parametrize("changed", ["images", "tuning images", "nothing"])
+def test_images_that_change_while_scoring_void_the_scores(
+    root: Path, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    tuning = tmp_path / "tuning"
+    shutil.copytree(data, tuning)
+
+    def rescore(*args: Any) -> None:
+        args[3]()
+        if changed != "nothing":
+            folder = data if changed == "images" else tuning
+            next(folder.rglob("*.png")).write_bytes(b"other")
+
+    monkeypatch.setattr(study_runner, "_run_rescore", rescore)
+    advance(root, Step.CONFIRM)
+    output = tmp_path / "out"
+    run = ["study", "run", str(root), "rescore", "--path_to_data", str(data)]
+    run += ["--working_directory", str(tmp_path), "--output", str(output)]
+    run += ["--tuning_data", str(tuning), "--models", str(tmp_path)]
+    if changed == "nothing":
+        main(run)
+    else:
+        with pytest.raises(SystemExit, match="the images changed"):
+            main(run)
+    assert (output / "rescore.json").exists() == (changed == "nothing")
+
+
+def test_weights_that_change_before_scoring_are_refused(
+    root: Path, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    advance(root, Step.CONFIRM)
+    save_models(tmp_path / "models", "swapped")
+    swapped = tmp_path / "models" / f"{digest('swapped')}.safetensors"
+    study = Study(root)
+    files = {item: swapped for arm in study.plan.arms for item in study.models(arm).values()}
+    monkeypatch.setattr(Study, "find_models", lambda *args: files)
+    run = ["study", "run", str(root), "rescore", "--path_to_data", str(data)]
+    run += ["--working_directory", str(tmp_path), "--output", str(tmp_path / "out")]
+    run += ["--tuning_data", str(data), "--models", str(tmp_path)]
+    with pytest.raises(SystemExit, match="changed while the models were scored"):
+        main(run)
 
 
 def test_missing_models_are_found_before_renting(

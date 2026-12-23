@@ -16,7 +16,7 @@ from typing import Any
 
 import torch
 from accelerate.utils import set_seed
-from safetensors.torch import load_file
+from safetensors.torch import load
 
 from jepalib.base import JEPAModel, Recipe
 from jepalib.data.images import image_files
@@ -27,15 +27,21 @@ from jepalib.evaluation import (
     score_knn,
     score_linear,
 )
-from jepalib.study.gate import REVIEW_CRITERIA, Arm, Step, Study, StudyError, hash_file
+from jepalib.study.gate import (
+    MODELS_FOLDER,
+    REVIEW_CRITERIA,
+    Arm,
+    Step,
+    Study,
+    StudyError,
+    hash_file,
+)
 from jepalib.training import EpochResult, TrainingConfig, train
 from jepalib.training.checkpoints import WEIGHTS_NAME, checkpoint_name
 from jepalib.tuning import SweepConfig, sweep
 from jepalib.tuning.sweep import replace_fields
 
 logger = logging.getLogger(__name__)
-
-MODELS_FOLDER = "models"
 
 type Configure = Callable[[Arm, list[str]], tuple[Recipe[Any], Any, TrainingConfig]]
 
@@ -71,7 +77,8 @@ def run_step(
         The evidence file.
 
     Raises:
-        StudyError: If the step may not start, does not train, or has other images than planned.
+        StudyError: If the step may not start, does not train, or has other images than planned, or
+            if the images change during the rescoring.
     """
     if step in REVIEW_CRITERIA or step is Step.MATCH:
         raise StudyError(f"{step} is not a step that runs here")
@@ -119,6 +126,12 @@ def run_step(
                 raise StudyError("rescore needs the data of the sweep and the saved models")
             evidence["tuning_data"] = _planned_data(tuning_data, plan.tuning_images)
             _run_rescore(study, configure_arm, evidence, save, tuning_data, models)
+            if (describe_data(path_to_data), describe_data(tuning_data)) != (
+                data,
+                evidence["tuning_data"],
+            ):
+                path.unlink()
+                raise StudyError("the images changed while the models were scored, so start again")
     return path
 
 
@@ -375,19 +388,22 @@ def _run_rescore(
         folder: Folder with the weights.
 
     Raises:
-        StudyError: If a model is missing or does not fit its arm.
+        StudyError: If a model is missing, changes during the run, or does not fit its arm.
     """
     files = study.find_models(folder)
 
-    def load(
+    def load_model(
         arm: Arm, digest: str, params: Mapping[str, Mapping[str, float]]
     ) -> tuple[JEPAModel, Any]:
         """Load one saved model with the settings of its run."""
         recipe, model_config, _ = configure(arm)
         model_config = replace_fields(model_config, params.get("model", {}))
+        weights = files[digest].read_bytes()
+        if hashlib.sha256(weights).hexdigest() != digest:
+            raise StudyError(f"{files[digest]} changed while the models were scored")
         model = recipe.build_model(model_config)
         try:
-            model.load_state_dict(load_file(files[digest]))
+            model.load_state_dict(load(weights))
         except RuntimeError as error:
             raise StudyError(f"{files[digest]} does not fit arm {arm.name}: {error}") from error
         return model, model_config
@@ -399,13 +415,13 @@ def _run_rescore(
         recipe, _, config = configure(arm)
         if split == "dev":
             config = replace(config, path_to_data=tuning_data)
-        model, model_config = load(arm, digest, params)
+        model, model_config = load_model(arm, digest, params)
         model.to("cuda" if torch.cuda.is_available() else "cpu")
         return _score(model, recipe, model_config, config, _knn_config(study, split))
 
     for arm in study.plan.arms:
         for digest in study.models(arm).values():
-            load(arm, digest, study.best_params(arm) if arm.tuned else {})
+            load_model(arm, digest, study.best_params(arm) if arm.tuned else {})
 
     for arm in study.plan.arms:
         best = study.best_params(arm) if arm.tuned else {}

@@ -10,12 +10,14 @@ from typing import Any
 
 from jepalib.study.gate import (
     METRICS,
+    MODELS_FOLDER,
     REVIEW_CRITERIA,
     STEPS,
     SUPERSEDED,
     Step,
     Study,
     StudyError,
+    hash_file,
     permutation_p_value,
     verdict,
 )
@@ -103,19 +105,44 @@ def add_evidence(study: Study, step: Step, source: Path) -> list[str]:
 
     Raises:
         StudyError: If the step may not start or already has evidence, or if the evidence comes
-            from an attempt that was set aside.
+            from an attempt that was set aside or lost the weights of a run.
     """
     study.require_ready(step)
     content = source.read_bytes()
-    attempt = json.loads(content).get("attempt")
+    evidence = json.loads(content)
+    attempt = evidence.get("attempt")
     if attempt != study.attempt(step):
         raise StudyError(f"it comes from attempt {attempt}, but this is {study.attempt(step)}")
+    if step in (Step.SWEEP, Step.CONFIRM):
+        folder = source.parent / MODELS_FOLDER
+        saved = {hash_file(path) for path in folder.glob("*.safetensors")}
+        if lost := sorted(_named_models(evidence) - saved):
+            raise StudyError(f"{folder} lacks the weights of {len(lost)} runs: {', '.join(lost)}")
     try:
         with study.path(step).open("xb") as file:
             file.write(content)
     except FileExistsError as error:
         raise StudyError(f"{step} got evidence from someone else in the meantime") from error
     return next(status.problems for status in study.status() if status.step == step)
+
+
+def _named_models(value: Any) -> set[str]:
+    """Collect the hashes of all models that evidence names, whatever its layout.
+
+    Args:
+        value: Evidence, or a part of it.
+
+    Returns:
+        The SHA-256 of every model.
+    """
+    if isinstance(value, list):
+        return {digest for item in value for digest in _named_models(item)}
+    if not isinstance(value, dict):
+        return set()
+    found = {digest for item in value.values() for digest in _named_models(item)}
+    models = value.get("models")
+    named = [value.get("model"), *(models if isinstance(models, list) else [])]
+    return found | {digest for digest in named if isinstance(digest, str)}
 
 
 def redo(study: Study, step: Step, reason: str) -> Path:

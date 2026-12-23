@@ -41,6 +41,7 @@ WRITTEN_FIELDS = (
     "misuse",
 )
 SUPERSEDED = "superseded"
+MODELS_FOLDER = "models"
 UNHASHED = ("study/__init__.py", "study/gate.py", "study/report.py")
 RERUN_KEYS = ("arm", "part", "against", "name")
 PLANNED_FLAGS = ("--epochs", "--seed", "--path_to_data", "--working_directory", "--experiment_name")

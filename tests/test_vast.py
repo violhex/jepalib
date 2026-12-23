@@ -1077,20 +1077,23 @@ def test_purpose_and_command_have_to_fit(
 def test_a_step_runs_on_one_machine_only(
     vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claimed: str
 ) -> None:
-    other = {"id": 3, "label": "jepalib-a/short"}
-    ours = {"id": 7, "label": "jepalib-a/short"}
+    def allow(args: Any) -> None:
+        args.command, args.claim = ["job.sh"], "1a2b"
+
+    other = {"id": 3, "label": "jepalib-a/short/1a2b"}
+    ours = {"id": 7, "label": "jepalib-a/short/1a2b"}
     answers = {
         "before": [[other]],
         "meanwhile": [[], [other, ours], [other]],
         "unknown": [[], ConnectionError("no network"), []],
-        "never": [[{"id": 2, "label": "jepalib-a/sweep"}, {"id": 1}], [ours]],
+        "never": [[{"id": 2, "label": "jepalib-a/short/ffff"}, {"id": 1}], [ours]],
     }
     client = Mock(wraps=FakeVast())
     client.show_user = lambda: {"credit": 5.0}
     client.attach_ssh = Mock()
     client.show_instances = Mock(side_effect=answers[claimed])
     watch = Mock(return_value=0)
-    monkeypatch.setattr(vast, "apply_study", lambda args: setattr(args, "command", ["job.sh"]))
+    monkeypatch.setattr(vast, "apply_study", allow)
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast, "find_commit", lambda ref, path: ref)
@@ -1106,5 +1109,21 @@ def test_a_step_runs_on_one_machine_only(
     assert client.destroy_instance.called == (claimed in ("meanwhile", "unknown"))
     assert watch.called == (claimed == "never")
     if claimed == "never":
-        assert client.create_instance.call_args.kwargs["label"] == "jepalib-a/short"
+        assert client.create_instance.call_args.kwargs["label"] == "jepalib-a/short/1a2b"
         assert vast.Rental.load(tmp_path / "x" / "rental.json").purpose == "a/short"
+
+
+def test_links_in_the_upload_are_refused_before_renting(
+    vast: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    upload = tmp_path / "upload"
+    upload.mkdir()
+    (tmp_path / "weights").touch()
+    try:
+        (upload / "a.safetensors").symlink_to(tmp_path / "weights")
+    except OSError:
+        pytest.skip("this account may not create links")
+    argv = ["run", "--name", "a", "--upload", str(upload), "--exploratory", "--", "job.sh"]
+    with pytest.raises(SystemExit):
+        vast.main(argv)
+    assert "is a link" in capsys.readouterr().err
