@@ -10,7 +10,7 @@ import jepalib
 from jepalib.evaluation.features import FeatureConfig, collect_features
 from jepalib.nn import DropPath, TransformerConfig, build_blocks
 from jepalib.training import Trainer, TrainingConfig, load_model, save_model
-from jepalib.training.checkpoints import check_run_folder
+from jepalib.training.checkpoints import check_run_folder, save_run_config
 from jepalib.variants.lejepa import (
     LeJEPA,
     LeJEPABatch,
@@ -160,6 +160,26 @@ def test_run_folder_is_checked_again_before_training(
     with pytest.raises(FileExistsError, match="other settings"):
         trainer.fit()
     assert (run_dir / "config.json").read_text() == saved
+
+
+def test_interrupted_record_keeps_the_earlier_one(
+    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training_config = TrainingConfig(
+        experiment_name="run", path_to_data=tmp_path, working_directory=tmp_path
+    )
+    save_run_config("lejepa", tiny_lejepa_config, training_config)
+    saved = (tmp_path / "run" / "config.json").read_text()
+    write = Path.write_text
+
+    def break_off(path: Path, text: str, encoding: str) -> int:
+        write(path, text[:1], encoding)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", break_off)
+    with pytest.raises(OSError, match="disk full"):
+        save_run_config("lejepa", tiny_lejepa_config, training_config)
+    assert [path.read_text() for path in (tmp_path / "run").iterdir()] == [saved]
 
 
 def test_attentive_probe_reads_the_patches_behind_a_class_token(
