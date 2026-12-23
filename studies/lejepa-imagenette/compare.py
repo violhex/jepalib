@@ -69,10 +69,12 @@ DIFFERENCES = [
     "MINIMAL.md, the authors' example for a ViT-S/8 on Imagenette at 128 px, is another recipe: "
     "SIGReg weight 0.02, learning rate 2e-3 after 1 epoch of warmup, 4 crops of the same size with "
     "the center over all of them, a class token, output size 16, stronger color jitter, "
-    "stochastic depth 0.1, 160 px images, a last learning rate of 1e-3, no clipping and 800 epochs",
+    "256 directions, crops of 8% to 100%, stochastic depth 0.1, 160 px images, a last learning "
+    "rate of 1e-3, no clipping and 800 epochs",
     "launch_inet10.py, the authors' script for Imagenette, uses 224 px, batches of 512, "
-    "400 epochs, 8 equal views, output size 512, and learning rates of 3e-3 and 1e-4",
-    "The authors' scripts for ViTs use stochastic depth 0.1. The arm starts from 0 and the sweep "
+    "400 epochs, 8 equal views, output size 512, no stochastic depth, SIGReg weights from 0.01 to "
+    "0.1, learning rates of 3e-3 and 1e-4 and weight decays of 3e-2 and 1e-5",
+    "The authors' ablation scripts use stochastic depth 0.1. The arm starts from 0 and the sweep "
     "searches it",
     "We blur with PIL, the reference with a kernel of 7 px",
     "The authors probe the last two layers, we probe the last one",
@@ -88,14 +90,18 @@ DIFFERENCES = [
     "Our starting weights are smaller in the last layer of every attention and MLP, down to a "
     "fifth of timm's, as in I-JEPA",
     "Our patch embedding starts with weights of standard deviation 0.02 and no bias, timm's with "
-    "0.042 and random biases. So our patches start at half the size next to the positions",
-    "Neither difference in the starting weights shows in the numbers, because the comparison "
-    "copies the weights of timm into our model before the first step",
+    "0.042 and random biases, so our patches start at half the size",
+    "Our positions have a size of 0.71, timm's start at 0.02. Together with the smaller patches, "
+    "the patches start at half the size of the positions, in timm at about 35 times their size",
+    "None of these differences at the start shows in the numbers, because the comparison copies "
+    "timm's weights into our model and our positions into timm's. Their effect on the scores is "
+    "not known",
     "timm normalizes the averaged patches by default, the arm averages the normalized ones",
     "stable-pretraining adds SIGReg to the prediction loss instead of weighting both, and pools "
     "all views into one batch for it, so its terms are compared one by one",
 ]
 NOT_CHECKED = [
+    "The loss and gradients of real photos. Their rows use batches of 8 images of random noise",
     "bfloat16 on a GPU, and single precision. Everything runs in double precision here",
     "The training loop in trainer.py. The comparison takes its optimizer steps itself, with the "
     "same optimizer settings and clipping",
