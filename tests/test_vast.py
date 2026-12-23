@@ -131,6 +131,7 @@ def test_gone_offers_do_not_count_as_tries(
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast, "rent", rent)
+    monkeypatch.setattr(vast, "_can_run", lambda commit, path: path == "job.sh")
     monkeypatch.setattr(vast, "watch", lambda *args: 0)
     argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
     assert vast.main(argv) == 0
@@ -175,6 +176,7 @@ def test_next_machine_is_tried_after_a_failed_start(
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast, "rent", rent)
+    monkeypatch.setattr(vast, "_can_run", lambda commit, path: path == "job.sh")
     monkeypatch.setattr(vast, "watch", watch)
     argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
     assert vast.main(argv) == 0
@@ -207,7 +209,10 @@ def test_dataset_link_is_only_sent_over_ssh(
     monkeypatch.setattr(vast.Dataset, "link", lambda self: "https://secret")
     monkeypatch.setattr(vast.Machine, "run", run)
     caplog.set_level("INFO")
-    vast.Machine("host", 22, tmp_path / "key", tmp_path).send_link(dataset(vast))
+    machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
+    machine.send_link(dataset(vast))
+    machine.send_link(dataset(vast))
+    assert len(sent) == 2
     assert sent[-1][1] == 'url = "https://secret"'
     assert all("secret" not in command for command, _ in sent)
     assert "secret" not in caplog.text
@@ -252,7 +257,9 @@ def local_ssh(vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     ssh.write_text('#!/bin/bash\nexec bash -c "${@: -1}"\n')
     ssh.chmod(0o755)
     monkeypatch.setenv("PATH", f"{ssh.parent}:/usr/bin:/bin")
+    monkeypatch.setattr(vast, "WORKSPACE", str(tmp_path))
     monkeypatch.setattr(vast, "UPLOAD_DIR", str(tmp_path / "upload"))
+    (tmp_path / "upload.waiting").touch()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
@@ -275,11 +282,47 @@ def test_interrupted_upload_is_not_published(
         patch.setattr(tarfile.TarFile, "add", add_one_file)
         with pytest.raises(OSError, match="next file"):
             machine.upload(folder, 60)
-    assert (tmp_path / "upload.part" / "a.txt").read_text() == "a.txt"
+    (part,) = tmp_path.glob("upload.*.part")
+    assert (part / "a.txt").read_text() == "a.txt"
     assert not (tmp_path / "upload").exists()
 
-    machine.upload(folder, 60)
+    assert machine.upload(folder, 60)
     assert sorted(path.name for path in (tmp_path / "upload").iterdir()) == ["a.txt", "b.txt"]
+    assert not list(tmp_path.glob("upload.*.part"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
+@pytest.mark.usefixtures("local_ssh")
+@pytest.mark.parametrize("failed", [False, True])
+def test_folder_is_only_sent_to_a_waiting_job(
+    vast: ModuleType, tmp_path: Path, failed: bool
+) -> None:
+    folder = tmp_path / "models"
+    folder.mkdir()
+    if failed:
+        (tmp_path / "exit_code").write_text("1")
+    else:
+        (tmp_path / "upload.waiting").unlink()
+    machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
+    assert not machine.upload(folder, 60)
+    assert not list(tmp_path.glob("upload*/"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
+@pytest.mark.usefixtures("local_ssh")
+def test_upload_never_lands_inside_an_earlier_one(vast: ModuleType, tmp_path: Path) -> None:
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "a.txt").touch()
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.write_text(
+        '#!/bin/bash\nbash -c "${@: -1}"\ncode=$?\n'
+        f"cd {tmp_path}; [ -d upload ] || {{ mkdir upload; touch upload/b.txt; }}\n"
+        "exit $code\n"
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        vast.Machine("host", 22, tmp_path / "key", tmp_path).upload(folder, 60)
+    assert [path.name for path in (tmp_path / "upload").iterdir()] == ["b.txt"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
@@ -310,7 +353,7 @@ def test_stalled_upload_is_given_up(
     folder = tmp_path / "models"
     folder.mkdir()
     (folder / "model.safetensors").write_bytes(bytes(5_000_000))
-    monkeypatch.setattr(vast.Machine, "run", lambda self, command: "")
+    monkeypatch.setattr(vast.Machine, "run", lambda self, command: "waiting")
     (tmp_path / "bin" / "ssh").write_text("#!/bin/bash\nexec sleep 30\n")
     with pytest.raises(subprocess.TimeoutExpired):
         vast.Machine("host", 22, tmp_path / "key", tmp_path).upload(folder, 0.5)
@@ -430,7 +473,7 @@ def test_transfers_count_towards_budget_and_disk(
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
     monkeypatch.setattr(vast.Dataset, "gigabytes", lambda self: 5.1)
     monkeypatch.setattr(vast, "watch", watch)
-    monkeypatch.setattr(vast, "_has_file", lambda commit, path: True)
+    monkeypatch.setattr(vast, "_can_run", lambda commit, path: True)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "models" / "seed0").mkdir(parents=True)
     with (tmp_path / "models" / "seed0" / "model.safetensors").open("wb") as file:
@@ -484,19 +527,37 @@ def test_commit_without_the_fetcher_is_not_rented_for(
     monkeypatch.setattr(client, "show_user", lambda: {"credit": 9.0}, raising=False)
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     monkeypatch.setattr(vast.Dataset, "gigabytes", lambda self: 1.0)
-    monkeypatch.setattr(vast, "_has_file", lambda commit, path: False)
+    monkeypatch.setattr(vast, "_can_run", lambda commit, path: False)
     argv = ["--output", str(tmp_path), "run", "--name", "run", "--commit", "abc", "--max_cost", "5"]
     argv += ["--dataset", "s3://bucket/images.tar", "--dataset_sha256", SHA256, "--", "job.sh"]
     assert vast.main(argv) == 1
     create.assert_not_called()
 
 
-def test_files_are_found_in_commits(vast: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-    git = Mock(side_effect=[Mock(returncode=0), Mock(returncode=128)])
-    monkeypatch.setattr(vast.subprocess, "run", git)
-    assert vast._has_file("abc", vast.FETCHER)
-    assert not vast._has_file("abc", vast.FETCHER)
-    assert git.call_args.args[0][-1] == "abc:scripts/fetch_dataset.sh"
+def test_commits_are_checked_where_the_machine_fetches_them(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(folder: Path, *args: str) -> str:
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+        return subprocess.check_output(["git", *identity, *args], cwd=folder, text=True).strip()
+
+    github = tmp_path / "github"
+    clone = tmp_path / "clone"
+    github.mkdir()
+    git(github, "init", "-q")
+    git(github, "commit", "-q", "--allow-empty", "-m", "empty")
+    empty = git(github, "rev-parse", "HEAD")
+    git(tmp_path, "clone", "-q", str(github), str(clone))
+    for folder in (github, clone):
+        (folder / "scripts").mkdir()
+        (folder / vast.FETCHER).write_text(folder.name)
+        git(folder, "add", ".")
+        git(folder, "commit", "-q", "-m", folder.name)
+    monkeypatch.setattr(vast, "REPOSITORY", github.as_uri())
+    monkeypatch.chdir(clone)
+    assert vast._can_run(git(github, "rev-parse", "HEAD"), vast.FETCHER)
+    assert not vast._can_run(git(clone, "rev-parse", "HEAD"), vast.FETCHER)
+    assert not vast._can_run(empty, vast.FETCHER)
 
 
 def test_watch_resumes_transfers_before_polling(
@@ -562,7 +623,7 @@ def test_lost_connection_does_not_end_the_run(
     outage = 2 * vast.TRANSFER_TRIES
     machine = Mock()
     machine.send_link.side_effect = [problem] * outage + [None] * 2
-    machine.upload.side_effect = [problem, None]
+    machine.upload.side_effect = [problem, True]
     machine.exit_code.side_effect = [None] * (outage + 2) + [0]
     monkeypatch.setattr(vast, "connect", lambda *args: machine)
 
@@ -654,6 +715,7 @@ def test_job_waits_for_the_upload(
 
     subprocess.run(["bash", "-c", stubs + job], cwd=tmp_path, check=True, timeout=5)
     assert (tmp_path / "calls").read_text().split() == ["wait", "wait", "job"]
+    assert (tmp_path / "upload.waiting").exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")
