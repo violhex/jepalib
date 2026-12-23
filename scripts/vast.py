@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["vastai==1.15.1"]
+# dependencies = ["boto3==1.45.7", "vastai==1.15.1"]
 # ///
 """Run a script of this repository on a rented Vast.ai GPU, then destroy the machine.
 
@@ -16,7 +16,8 @@ at the time limit, in case this computer is off by then. If `run` is interrupted
 up again. Needs ssh, scp, and ssh-keygen.
 
 With `--dataset` the machine first unpacks a tar archive from an S3 bucket. This computer signs a
-link that expires, so no storage key ever reaches the machine. Needs the AWS command line.
+link that expires, so no storage key ever reaches the machine. The key comes from a profile
+in `~/.aws`.
 """
 
 import hashlib
@@ -107,19 +108,21 @@ class OfferGoneError(RuntimeError):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Limits:
-    """What a rental may cost.
+    """What a rental may cost, and what it needs.
 
     Attributes:
         max_price: Highest hourly price in dollars.
         max_hours: Hours after which the machine is destroyed.
         max_cost: Highest total in dollars, for the full time and the expected downloads.
         download_gb: Expected downloads in GB.
+        min_cores: Lowest number of virtual CPUs.
     """
 
     max_price: float
     max_hours: float
     max_cost: float
     download_gb: float = DOWNLOAD_GB
+    min_cores: int = 12
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -129,7 +132,7 @@ class Dataset:
     Attributes:
         uri: Location, such as s3://bucket/folder/images.tar.
         sha256: Digest of the archive in hexadecimal.
-        profile: Profile of the AWS command line that can read it.
+        profile: Profile in ~/.aws that can read it.
     """
 
     uri: str
@@ -142,11 +145,8 @@ class Dataset:
         Returns:
             The size in GB.
         """
-        bucket, _, key = self.uri.removeprefix("s3://").partition("/")
-        size = self._aws(
-            "s3api", "head-object", "--bucket", bucket, "--key", key, "--query", "ContentLength"
-        )
-        return int(size) / 1e9
+        size: int = self._client().head_object(**self._location())["ContentLength"]
+        return size / 1e9
 
     def link(self) -> str:
         """Sign a link that anyone can download the archive with until it expires.
@@ -154,25 +154,29 @@ class Dataset:
         Returns:
             The link, which must stay out of logs and files on this computer.
         """
-        return self._aws("s3", "presign", self.uri, "--expires-in", str(LINK_SECONDS))
+        link: str = self._client().generate_presigned_url(
+            "get_object", Params=self._location(), ExpiresIn=LINK_SECONDS
+        )
+        return link
 
-    def _aws(self, *args: str) -> str:
-        """Run the AWS command line.
-
-        Args:
-            *args: Command and its arguments.
+    def _location(self) -> dict[str, str]:
+        """Split the location into the names that S3 uses.
 
         Returns:
-            What it printed.
+            The bucket and the key.
         """
-        return subprocess.run(
-            ["aws", *args, "--profile", self.profile, "--output", "text"],
-            check=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            text=True,
-            timeout=60,
-        ).stdout.strip()
+        bucket, _, key = self.uri.removeprefix("s3://").partition("/")
+        return {"Bucket": bucket, "Key": key}
+
+    def _client(self) -> Any:
+        """Connect to the storage with the profile, including its endpoint.
+
+        Returns:
+            The S3 client.
+        """
+        session = import_module("boto3").Session(profile_name=self.profile)
+        config = import_module("botocore.config").Config(signature_version="s3v4")
+        return session.client("s3", config=config)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -427,7 +431,7 @@ def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list
     """
     query = (
         f"gpu_name={gpu} num_gpus=1 cpu_arch=amd64 cuda_vers>=13.0 reliability>0.98 "
-        f"cpu_cores_effective>=12 cpu_ram>=32 inet_down>=300 direct_port_count>=1 "
+        f"cpu_cores_effective>={limits.min_cores} cpu_ram>=32 inet_down>=300 direct_port_count>=1 "
         f"disk_space>={disk} duration>={limits.max_hours / 24 + 0.1:.2f} "
         f"dph_total<={limits.max_price} geolocation notin [CN]"
     )
@@ -731,6 +735,7 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     search = ArgumentParser(add_help=False)
     search.add_argument("--gpu", default="RTX_4090", help="GPU name, with underscores")
     search.add_argument("--disk", type=int, default=40, help="Disk space in GB, without --dataset")
+    search.add_argument("--min_cores", type=int, default=12, help="Fewest virtual CPUs")
     search.add_argument("--max_price", type=float, default=0.7, help="Dollars per hour")
     search.add_argument("--max_hours", type=float, default=1.0, help="Hours until destruction")
     search.add_argument("--max_cost", type=float, default=2.0, help="Dollars for the whole run")
@@ -783,6 +788,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_hours=args.max_hours,
         max_cost=args.max_cost,
         download_gb=DOWNLOAD_GB + dataset_gb,
+        min_cores=args.min_cores,
     )
     disk = args.disk + math.ceil(dataset_gb * 1.1)
     offers = find_offers(client, args.gpu, disk, limits)
