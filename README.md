@@ -446,6 +446,15 @@ uv run pytest
 
 **Reviews.** CodeRabbit only reviews public repositories by itself from 10 stars on. Until then, comment `@coderabbitai review` on the pull request, and again after pushing changes. What it looks for is in `.coderabbit.yaml`.
 
+**Pull requests.** Two workflows hold them to my rules, `scripts/pr_rules.py` has the details:
+
+- No commit credits Claude, as author, committer, co-author or with a session link.
+- If the code in `variants/`, `nn/`, `training/` or `benchmark/protocol.py` changes, the description says what it was compared with: the paper, the official code and another implementation, with numbers, what still differs and what was not checked. Comments and docstrings do not count.
+- If results or default settings change, it shows the `jepalib sweep` behind them: the command on the `dev` split, the same number of trials for every variant, its `sweep.json`, and new seeds for the final runs. Otherwise it says "Not tuned" and why.
+- Generated footers and claude.ai links are removed from descriptions and from my comments.
+
+The template has the two sections. The check sees that a comparison is missing, not that it is wrong. To try it on an open pull request, check out its branch and run `GITHUB_REPOSITORY=violhex/jepalib python scripts/pr_rules.py check <number>`.
+
 **Versions.** Small steps that stay in 0.x: 0.1.0, 0.1.1, 0.1.2. The second number goes up when something breaks for people using the library, like old checkpoints or renamed flags. `uv version --bump patch` changes `pyproject.toml` and `uv.lock`, the number under [Status](#status) is changed by hand.
 
 ## Credit
