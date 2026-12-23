@@ -268,6 +268,8 @@ class Machine:
 def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list[Offer]:
     """Search for machines that fit the job and the limits.
 
+    Machines in China are left out, since GitHub and PyPI are often slow or blocked there.
+
     Args:
         client: Vast.ai client.
         gpu: Name of the GPU, such as RTX_4090.
@@ -281,7 +283,7 @@ def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list
         f"gpu_name={gpu} num_gpus=1 cpu_arch=amd64 cuda_vers>=13.0 reliability>0.98 "
         f"cpu_cores_effective>=12 cpu_ram>=32 inet_down>=300 direct_port_count>=1 "
         f"disk_space>={disk} duration>={limits.max_hours / 24 + 0.1:.2f} "
-        f"dph_total<={limits.max_price}"
+        f"dph_total<={limits.max_price} geolocation notin [CN]"
     )
     offers = [
         Offer(
