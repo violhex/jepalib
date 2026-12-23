@@ -141,6 +141,8 @@ uv run accelerate launch --mixed_precision bf16 -m jepalib train lejepa \
 - `embedding_std` should head toward 1.
 - The learning rate and weight decay defaults are different from I-JEPA's. In Python, pass them along with `TrainingConfig(..., **jepalib.get_recipe("lejepa").training_defaults)`.
 
+- `--checkpoint_activations` recomputes activations instead of keeping them. Slower, but the gradients are the same and it takes far less memory. ViT-S/8 at batch size 256 needs about 34 GB without it.
+
 ### V-JEPA
 
 Needs `uv sync --extra video` and [FFmpeg](https://ffmpeg.org/download.html) 4 to 9. On Windows, get a build with "shared" in its name. `--path_to_data` works the same way, just with videos in the class folders.
@@ -169,6 +171,29 @@ uv run accelerate launch --mixed_precision bf16 -m jepalib train vjepa \
 ```bash
 uv run accelerate launch --mixed_precision bf16 benchmarks/moving_squares.py --time_only
 ```
+
+## Renting a GPU
+
+`scripts/vast.py` rents a machine on [Vast.ai](https://vast.ai), runs a script of this repo on it, copies the results to `vast_runs/<name>` and destroys the machine. Save an API key once:
+
+```bash
+uvx vastai set api-key
+```
+
+If Vast.ai asks for two-factor authentication, run `uvx vastai tfa login` too. Then see what is available, and run something:
+
+```bash
+uv run --no-project scripts/vast.py offers --max_hours 1
+uv run --no-project scripts/vast.py run --name timing --max_hours 1 --max_cost 1 -- scripts/imagenette.sh 3 0
+```
+
+- If a machine does not start, it is destroyed and the next one is tried, three at most.
+- It takes the cheapest machine that fits `--max_price`, `--max_hours` and `--max_cost`, and refuses to start if the credit does not cover the full time.
+- The machine is destroyed when the script ends, fails or runs out of time. It also has its own timer, so it goes away even if this computer is off. Results that were not copied by then are lost.
+- After an interruption, `watch <name>` continues and `destroy <name>` ends it.
+- The commit has to be on GitHub, that is where the machine gets it.
+
+`scripts/imagenette.sh EPOCHS SEED...` trains and scores the LeJEPA from [First results](#first-results), with the current defaults.
 
 ## Evaluating
 
@@ -340,7 +365,7 @@ Last epoch, about the same for every seed:
 With all images instead of 100 and 50 per class, λ = 0.05 gets 82.5% to 82.9%.
 
 - ViT-S/8 at 128x128 with 48 pixel small crops, batch size 256, 100 epochs, bf16, on an RTX 3060 with 12 GB. About 2.8 hours per run.
-- Batch size 256 only fit with activation checkpointing, which was in my test script and is not an option here yet.
+- Batch size 256 only fit with activation checkpointing, which was in my test script. It is `--checkpoint_activations` now.
 - This was the code of commit `4adb4f7`, before the defaults moved to the official recipe: 15 warmup epochs instead of 1, gradient clipping at 1, and no stochastic depth. The new defaults have not been run like this.
 - Imagenette is 10 easy classes. This shows that the training works, not how good LeJEPA is.
 
