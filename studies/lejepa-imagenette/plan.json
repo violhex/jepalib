@@ -135,7 +135,7 @@
     "short": 0.25,
     "sweep": 1.9,
     "confirm": 1.35,
-    "rescore": 0.3
+    "rescore": 0.45
   },
   "max_hours": {
     "short": 0.6,
