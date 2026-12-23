@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Run one training step of a study on Imagenette, with the settings of its plan.
+# Run one step of a study on Imagenette, with the settings of its plan.
 #
 # Usage: scripts/study_imagenette.sh STUDY STEP
 # The short test and the sweep use a dev split taken out of the training images. The confirmation
-# trains on all of them. The evidence appears in $RESULTS_DIR (default: results).
+# trains on all of them. The rescoring loads the models in $UPLOAD_DIR and needs both.
+# The evidence appears in $RESULTS_DIR (default: results).
 set -euo pipefail
 
 study=$1
@@ -18,13 +19,15 @@ uv run --no-sync jepalib study check "$study" "$step"
 if [[ ! -d $source ]]; then
     curl -fsSL --retry 5 https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz | tar -xz -C data
 fi
-data=$source
-if [[ $step != confirm ]]; then
-    data=data/imagenette_dev
-    if [[ ! -d $data ]]; then
-        uv run --no-sync jepalib prepare "$source" --output "$data" --dev_images_per_class 150
-    fi
+tuning=data/imagenette_dev
+if [[ $step != confirm && ! -d $tuning ]]; then
+    uv run --no-sync jepalib prepare "$source" --output "$tuning" --dev_images_per_class 150
 fi
+case $step in
+    confirm) inputs=(--path_to_data "$source") ;;
+    rescore) inputs=(--path_to_data "$source" --tuning_data "$tuning" --models "$UPLOAD_DIR") ;;
+    *) inputs=(--path_to_data "$tuning") ;;
+esac
 
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
@@ -42,5 +45,5 @@ if [[ $step == sweep ]]; then
 fi
 
 ACCELERATE_MIXED_PRECISION=${PRECISION:-bf16} uv run --no-sync jepalib study run "$study" "$step" \
-    --path_to_data "$data" --working_directory work_dir --output "$results" \
+    "${inputs[@]}" --working_directory work_dir --output "$results" \
     --num_workers "$workers" 2>&1 | tr '\r' '\n' | tee "$results/$step.log"

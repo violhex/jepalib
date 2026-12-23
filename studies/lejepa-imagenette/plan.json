@@ -62,18 +62,23 @@
       "name": "old_recipe",
       "variant": "lejepa",
       "untuned_because": "these are the hand-picked settings we used before",
-      "source": "vast_runs, DRAFT: fill in exact log values before locking",
-      "scores": {
-        "knn_top1": {
-          "0": 0.825,
-          "1": 0.826,
-          "2": 0.829
-        },
-        "linear_top1": {
-          "0": 0.856,
-          "1": 0.856,
-          "2": 0.858
-        }
+      "source": "DRAFT: fill in the hashes of the saved models before locking",
+      "flags": [
+        "--img_size",
+        "128",
+        "--patch_size",
+        "8",
+        "--small_crop_size",
+        "48",
+        "--encoder_embed_dim",
+        "384",
+        "--encoder_num_heads",
+        "6"
+      ],
+      "models": {
+        "0": "0000000000000000000000000000000000000000000000000000000000000000",
+        "1": "0000000000000000000000000000000000000000000000000000000000000000",
+        "2": "0000000000000000000000000000000000000000000000000000000000000000"
       }
     }
   ],
@@ -113,18 +118,21 @@
     "dev": 150,
     "val": 1000
   },
+  "max_rescore_gap": 0.003,
   "min_embedding_std": 0.05,
   "min_effective_rank": 5,
   "script": "scripts/study_imagenette.sh",
   "max_cost": {
     "short": 0.3,
     "sweep": 2.3,
-    "confirm": 1.2
+    "confirm": 1.2,
+    "rescore": 0.5
   },
   "max_hours": {
     "short": 0.6,
     "sweep": 6,
-    "confirm": 3.2
+    "confirm": 3.2,
+    "rescore": 1
   },
   "data_licence": "Imagenette is a subset of ImageNet, which is for non-commercial research. No images or trained weights are published",
   "data_bias": "Ten easy classes of web photos, mostly from North America and Europe. A gain here says little about other images",

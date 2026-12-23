@@ -280,10 +280,14 @@ def test_interrupted_upload_is_not_published(
     folder = tmp_path / "models"
     folder.mkdir()
     (folder / "a.txt").write_text("a")
+    (folder / "b.txt").write_text("b")
+    add = tarfile.TarFile.addfile
     machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
 
     def stop(self: tarfile.TarFile, member: tarfile.TarInfo, file: Any = None) -> None:
-        raise OSError("cannot read the next file")
+        if member.name.endswith("b.txt"):
+            raise OSError("cannot read the next file")
+        add(self, member, file)
 
     with monkeypatch.context() as patch:
         patch.setattr(tarfile.TarFile, "addfile", stop)
@@ -291,7 +295,7 @@ def test_interrupted_upload_is_not_published(
             machine.upload(folder)
     assert not (tmp_path / "upload").exists()
     machine.upload(folder)
-    assert [path.name for path in (tmp_path / "upload").iterdir()] == ["a.txt"]
+    assert {path.name for path in (tmp_path / "upload").iterdir()} == {"a.txt", "b.txt"}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")

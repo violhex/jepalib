@@ -4,14 +4,18 @@ import hashlib
 import json
 import logging
 import math
+import shutil
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
+from statistics import fmean
 from typing import Any
 
 import torch
 from accelerate.utils import set_seed
+from safetensors.torch import load_file
 
 from jepalib.base import JEPAModel, Recipe
 from jepalib.evaluation import (
@@ -21,12 +25,15 @@ from jepalib.evaluation import (
     score_knn,
     score_linear,
 )
-from jepalib.study.gate import Arm, Step, Study, StudyError
+from jepalib.study.gate import REVIEW_CRITERIA, Arm, Step, Study, StudyError
 from jepalib.training import EpochResult, TrainingConfig, train
+from jepalib.training.checkpoints import WEIGHTS_NAME, checkpoint_name
 from jepalib.tuning import SweepConfig, sweep
 from jepalib.tuning.sweep import replace_fields
 
 logger = logging.getLogger(__name__)
+
+MODELS_FOLDER = "models"
 
 type Configure = Callable[[Arm, list[str]], tuple[Recipe[Any], Any, TrainingConfig]]
 
@@ -39,8 +46,10 @@ def run_step(
     working_directory: Path,
     output: Path,
     num_workers: int,
+    tuning_data: Path | None = None,
+    models: Path | None = None,
 ) -> Path:
-    """Run the short test, the sweep, or the confirmation of a study.
+    """Run the short test, the sweep, the confirmation, or the rescoring of a study.
 
     Epochs, seeds, trials, splits, and settings come from the plan and the sweep. The evidence is
     written after every run, so an interrupted step leaves what it finished.
@@ -51,8 +60,10 @@ def run_step(
         configure: Function that turns the flags of an arm into its configurations.
         path_to_data: Data root with the splits that the step needs.
         working_directory: Folder that holds all runs.
-        output: Folder that receives the evidence.
+        output: Folder that receives the evidence, and the models of the sweep and confirmation.
         num_workers: Number of data loading processes.
+        tuning_data: Data root of the sweep, which only the rescoring needs.
+        models: Folder with the models to score again, under any name, for the rescoring.
 
     Returns:
         The evidence file.
@@ -60,20 +71,13 @@ def run_step(
     Raises:
         StudyError: If the step may not start, does not train, or has other images than planned.
     """
-    runners = {Step.SHORT: _run_short, Step.SWEEP: _run_sweep, Step.CONFIRM: _run_confirm}
-    if step not in runners:
-        raise StudyError(f"{step} is not a training step")
+    if step in REVIEW_CRITERIA or step is Step.MATCH:
+        raise StudyError(f"{step} is not a step that runs here")
     study.require_ready(step)
 
     plan = study.plan
-    data = describe_data(path_to_data)
-    expected = plan.confirm_images if step is Step.CONFIRM else plan.tuning_images
-    for split, count in expected.items():
-        if data["images"].get(split) != count:
-            raise StudyError(
-                f"{path_to_data} has {data['images'].get(split)} {split} images, "
-                f"the plan says {count}"
-            )
+    tuning = step in (Step.SHORT, Step.SWEEP)
+    data = _planned_data(path_to_data, plan.tuning_images if tuning else plan.confirm_images)
 
     output.mkdir(parents=True, exist_ok=True)
     path = output / f"{step}.json"
@@ -90,8 +94,72 @@ def run_step(
         folders += ["--experiment_name", f"{study.root.name}/{step}/{arm.name}"]
         return configure(arm, [*arm.flags, *folders, "--num_workers", str(num_workers)])
 
-    runners[step](study, configure_arm, evidence, save)
+    keep = partial(_keep_model, output / MODELS_FOLDER)
+    match step:
+        case Step.SHORT:
+            _run_short(study, configure_arm, evidence, save)
+        case Step.SWEEP:
+            _run_sweep(study, configure_arm, evidence, save, keep)
+        case Step.CONFIRM:
+            _run_confirm(study, configure_arm, evidence, save, keep)
+        case _:
+            if tuning_data is None or models is None:
+                raise StudyError("rescore needs the data of the sweep and the saved models")
+            evidence["tuning_data"] = _planned_data(tuning_data, plan.tuning_images)
+            _run_rescore(study, configure_arm, evidence, save, tuning_data, models)
     return path
+
+
+def hash_file(path: Path) -> str:
+    """Hash the content of a file.
+
+    Args:
+        path: File to read.
+
+    Returns:
+        The SHA-256 in hexadecimal.
+    """
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _planned_data(root: Path, expected: Mapping[str, int]) -> dict[str, Any]:
+    """Identify the images of a data folder, and check that they are the planned ones.
+
+    Args:
+        root: Data root.
+        expected: Number of images by split.
+
+    Returns:
+        The identity of the images.
+
+    Raises:
+        StudyError: If a split has another number of images.
+    """
+    data = describe_data(root)
+    for split, count in expected.items():
+        if data["images"].get(split) != count:
+            raise StudyError(
+                f"{root} has {data['images'].get(split)} {split} images, the plan says {count}"
+            )
+    return data
+
+
+def _keep_model(folder: Path, config: TrainingConfig) -> str:
+    """Copy the last weights of a run next to the evidence.
+
+    Args:
+        folder: Folder that receives the weights, named after their hash.
+        config: Configuration of the finished run.
+
+    Returns:
+        The SHA-256 of the weights.
+    """
+    source = config.run_dir / checkpoint_name(config.epochs - 1) / WEIGHTS_NAME
+    digest = hash_file(source)
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, folder / f"{digest}.safetensors")
+    return digest
 
 
 def describe_data(root: Path) -> dict[str, Any]:
@@ -202,6 +270,7 @@ def _run_sweep(
     configure: Callable[[Arm], tuple[Recipe[Any], Any, TrainingConfig]],
     evidence: dict[str, Any],
     save: Callable[[], None],
+    keep: Callable[[TrainingConfig], str],
 ) -> None:
     """Search for the best settings of every tuned arm.
 
@@ -210,6 +279,7 @@ def _run_sweep(
         configure: Function that builds the configurations of an arm.
         evidence: Evidence to extend in place.
         save: Function that writes the evidence.
+        keep: Function that saves the model of a run and returns its hash.
     """
     plan = study.plan
     evidence |= {"split": "dev", "epochs": plan.sweep_epochs, "seeds": list(plan.sweep_seeds)}
@@ -217,6 +287,12 @@ def _run_sweep(
         recipe, model_config, config = configure(arm)
         config = replace(config, epochs=plan.sweep_epochs, seed=plan.sweep_seeds[0])
         trials, space = _sweep_arm(study, recipe, model_config, config, plan.trials)
+        for trial in trials:
+            finished = math.isfinite(trial["metrics"]["train_loss"])
+            trial["models"] = [
+                keep(replace(config, experiment_name=f"{trial['experiment_name']}/seed_{seed}"))
+                for seed in (plan.sweep_seeds if finished else ())
+            ]
         evidence["arms"][arm.name] = {"flags": list(arm.flags), "space": space, "trials": trials}
         save()
 
@@ -226,6 +302,7 @@ def _run_confirm(
     configure: Callable[[Arm], tuple[Recipe[Any], Any, TrainingConfig]],
     evidence: dict[str, Any],
     save: Callable[[], None],
+    keep: Callable[[TrainingConfig], str],
 ) -> None:
     """Train every arm with the confirmation seeds and score it on the val split.
 
@@ -234,6 +311,7 @@ def _run_confirm(
         configure: Function that builds the configurations of an arm.
         evidence: Evidence to extend in place.
         save: Function that writes the evidence.
+        keep: Function that saves the model of a run and returns its hash.
     """
     plan = study.plan
     evidence |= {"split": "val", "epochs": plan.confirm_epochs}
@@ -251,7 +329,70 @@ def _run_confirm(
             )
             model_config = replace_fields(model_config, params.get("model", {}))
             knn_config = _knn_config(study, "val")
-            result["runs"].append(train_and_score(recipe, model_config, config, knn_config))
+            run = train_and_score(recipe, model_config, config, knn_config)
+            result["runs"].append({**run, "model": keep(config)})
+            save()
+
+
+def _run_rescore(
+    study: Study,
+    configure: Callable[[Arm], tuple[Recipe[Any], Any, TrainingConfig]],
+    evidence: dict[str, Any],
+    save: Callable[[], None],
+    tuning_data: Path,
+    folder: Path,
+) -> None:
+    """Load the saved models and score them again, without looking at the claimed scores.
+
+    The settings come from the plan and the sweep, not from a file next to the weights.
+
+    Args:
+        study: The study.
+        configure: Function that builds the configurations of an arm.
+        evidence: Evidence to extend in place.
+        save: Function that writes the evidence.
+        tuning_data: Data root of the sweep.
+        folder: Folder with the weights.
+
+    Raises:
+        StudyError: If a model is missing.
+    """
+    files = {hash_file(path): path for path in sorted(folder.rglob("*.safetensors"))}
+    arms = study.plan.arms
+    needed = [digest for arm in arms for digest in study.models(arm).values()]
+    needed += [digest for arm in arms for models in study.trial_models(arm) for digest in models]
+    if missing := [digest for digest in needed if digest not in files]:
+        raise StudyError(f"{folder} lacks {len(missing)} models: {', '.join(missing)}")
+
+    def score(
+        arm: Arm, digest: str, params: Mapping[str, Mapping[str, float]], split: str
+    ) -> dict[str, float]:
+        """Score one saved model with the settings of its run."""
+        recipe, model_config, config = configure(arm)
+        model_config = replace_fields(model_config, params.get("model", {}))
+        if split == "dev":
+            config = replace(config, path_to_data=tuning_data)
+        model = recipe.build_model(model_config)
+        model.load_state_dict(load_file(files[digest]))
+        model.to("cuda" if torch.cuda.is_available() else "cpu")
+        return _score(model, recipe, model_config, config, _knn_config(study, split))
+
+    for arm in arms:
+        best = study.best_params(arm) if arm.tuned else {}
+        result: dict[str, Any] = {"val": [], "dev": []}
+        evidence["arms"][arm.name] = result
+        for seed, digest in study.models(arm).items():
+            scores = score(arm, digest, best, "val")
+            result["val"].append({"seed": seed, "model": digest, "scores": scores})
+            save()
+        if not arm.tuned:
+            continue
+        trials = study.read(Step.SWEEP)["arms"][arm.name]["trials"]
+        for trial in trials:
+            digests: Sequence[str] = trial["models"]
+            accuracies = [score(arm, item, trial["params"], "dev")["knn_top1"] for item in digests]
+            again = fmean(accuracies) if accuracies else None
+            result["dev"].append({"models": list(digests), "knn_top1": again})
             save()
 
 

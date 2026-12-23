@@ -160,12 +160,13 @@ def sweep[ConfigT](
         working_directory=training_config.working_directory.resolve(),
     )
 
-    def trainable(params: dict[str, dict[str, float]]) -> dict[str, float]:
+    def trainable(params: dict[str, dict[str, float]]) -> dict[str, float | str]:
         """Run one trial inside a Ray worker."""
         preload_workers()
         trial_name = tune.get_context().get_trial_name()
         trial_config = replace(base, experiment_name=f"{base.experiment_name}/{trial_name}")
-        return run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
+        scores = run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
+        return {**scores, "experiment_name": trial_config.experiment_name}
 
     def to_domain(search_range: SearchRange) -> Any:
         """Convert a range to its Ray Tune equivalent."""
@@ -209,7 +210,11 @@ def sweep[ConfigT](
     )
     names = (METRIC, f"{METRIC}_std", "train_loss")
     trials = [
-        {"params": trial.config, "metrics": {name: trial.metrics[name] for name in names}}
+        {
+            "params": trial.config,
+            "metrics": {name: trial.metrics[name] for name in names},
+            "experiment_name": trial.metrics["experiment_name"],
+        }
         for trial in (results[index] for index in range(len(results)))
         if trial.metrics is not None and METRIC in trial.metrics
     ]

@@ -10,6 +10,8 @@ also run `uvx vastai tfa login`. Then:
     uv run scripts/vast.py offers
     uv run scripts/vast.py run --name timing --exploratory -- scripts/imagenette.sh 3 0
     uv run scripts/vast.py run --name tune --study studies/lejepa-imagenette --step sweep
+    uv run scripts/vast.py run --name again --study studies/lejepa-imagenette --step rescore \
+        --upload vast_runs/models
     uv run scripts/vast.py watch timing
 
 The machine is destroyed when the script ends, fails, or runs out of time. It also destroys itself
@@ -910,7 +912,7 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
     purpose.add_argument(
         "--exploratory", action="store_true", help="Not a step of a study, so not a result either"
     )
-    run.add_argument("--step", choices=("short", "sweep", "confirm"), help="Step of the study")
+    run.add_argument("--step", choices=("short", "sweep", "confirm", "rescore"), help="Study step")
     run.add_argument("command", nargs="*", help="Script and its arguments, after --")
 
     for name, text in (("watch", "Pick up a run again"), ("destroy", "End a run now")):
@@ -924,6 +926,8 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
         args.dataset_sha256 = args.dataset_sha256.lower()
     if args.action == "run" and args.study and (args.command or not args.step):
         parser.error("--study needs --step, and takes the command from the plan")
+    if args.action == "run" and args.step == "rescore" and not args.upload:
+        parser.error("rescore needs --upload with the models of the sweep and the confirmation")
     if args.action == "run" and args.exploratory and (args.step or not args.command):
         parser.error("--exploratory needs a command and no --step")
     if getattr(args, "upload", None) and not args.upload.is_dir():

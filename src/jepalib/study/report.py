@@ -61,12 +61,15 @@ def write_match(
     return path
 
 
-def review_form(study: Study, step: Step) -> dict[str, Any]:
+def review_form(
+    study: Study, step: Step, rerun: Sequence[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """Build an empty review, tied to the study as it is now.
 
     Args:
         study: The study.
         step: One of the review steps.
+        rerun: Rows of the comparison that the reviewer ran, which match_review needs.
 
     Returns:
         The form, in which every criterion counts as failed until it is filled in.
@@ -80,6 +83,7 @@ def review_form(study: Study, step: Step) -> dict[str, Any]:
     return {
         **study.stamp(step),
         "reviewer": "",
+        **({"rerun": list(rerun or [])} if step is Step.MATCH_REVIEW else {}),
         "criteria": {
             name: {"question": question, "passed": False, "evidence": ""}
             for name, question in REVIEW_CRITERIA[step].items()
@@ -167,11 +171,11 @@ def format_report(study: Study) -> str:
         The report. It says at the top if a step is still open.
 
     Raises:
-        StudyError: If the confirmation has not passed.
+        StudyError: If the saved models have not been scored again.
     """
     statuses = study.status()
-    if not next(status.passed for status in statuses if status.step is Step.CONFIRM):
-        raise StudyError("there is no result to report before confirm has passed")
+    if not next(status.passed for status in statuses if status.step is Step.RESCORE):
+        raise StudyError("there is no result to report before rescore has passed")
     plan = study.plan
     lines = [f"# {plan.question}", ""]
     if missing := [status.step for status in statuses if not status.passed]:
@@ -187,6 +191,8 @@ def format_report(study: Study) -> str:
         lines.append(f"| {arm.name} | {tuned} | {len(scores[METRICS[0]])} | {' | '.join(cells)} |")
 
     lines += [
+        "",
+        "Every score comes from a saved model, loaded and scored again in a separate process.",
         "",
         f"Decided by {plan.metric}, with a smallest gain of {100 * plan.min_gain:g} points:",
     ]

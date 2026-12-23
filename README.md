@@ -418,15 +418,16 @@ The ranking uses the validation labels, so report final numbers on images the sw
 
 ## Studies
 
-A study answers one question, like "does tuning beat the published settings?", in six steps. Each one stays locked until the one before it has passed.
+A study answers one question, like "does tuning beat the published settings?", in seven steps. Each one stays locked until the one before it has passed.
 
 | Step | What has to be there |
 | --- | --- |
 | `match` | loss, gradients, inputs and schedule side by side with the official code, within tolerances fixed beforehand, and a list of every difference that remains |
-| `match_review` | somebody else read the sources and ran the comparison again |
+| `match_review` | somebody else read the sources and ran the comparison again, and got the same numbers |
 | `short` | a few epochs: the loss falls, nothing collapses, the sweep starts, and the rest fits the planned hours |
 | `sweep` | the same number of trials for every tuned arm, ranked on the `dev` split |
 | `confirm` | the best setting trained again with seeds that were never used, scored on `val` |
+| `rescore` | another process loads every saved model of the sweep and the confirmation and gets the same scores |
 | `final_review` | somebody else recomputed the numbers from the raw files |
 
 Everything is decided in `studies/<name>/plan.json` before the first run: the question, the result I expect and what would prove me wrong, the arms, the metric, the smallest gain that matters, trials, seeds, and what each step may cost.
@@ -435,6 +436,7 @@ Everything is decided in `studies/<name>/plan.json` before the first run: the qu
 uv run jepalib study status studies/my-study
 uv run --no-project scripts/vast.py run --name my_sweep --study studies/my-study --step sweep
 uv run jepalib study add studies/my-study sweep vast_runs/my_sweep/results/sweep.json
+uv run --no-project scripts/vast.py run --name again --study studies/my-study --step rescore --upload my_models
 uv run jepalib study report studies/my-study
 ```
 
@@ -445,7 +447,9 @@ uv run jepalib study report studies/my-study
 - An arm that was not tuned is allowed, the report says so next to its score.
 - The report also lists the trials that failed, the licence and bias of the data, and how the result could be misused.
 
-The evidence is plain JSON. This catches skipped steps and honest mistakes. It does not catch somebody who invents a file, that is what the final review is for.
+A score I type in does not count. The plan has no field for one, not even for older runs, only for the SHA-256 of their weights. `sweep` and `confirm` save every model in `results/models`, and `rescore` finds each one by its hash, builds it with the settings of the plan, and scores it on images with the same fingerprint. If a score is off by more than `max_rescore_gap`, the step fails. The report only uses the scores from `rescore`.
+
+What still gets through: a file of `rescore` that somebody writes by hand to match the other invented files, and a model that was trained in another way than the study says, for example longer or on `val`. Whoever has the saved models can run `rescore` again, which exposes the first one. Only training again exposes the second.
 
 The steps come from Google's [tuning playbook](https://github.com/google-research/tuning_playbook), [autoresearch](https://github.com/karpathy/autoresearch), and GraphCast, which [froze every choice before testing](https://arxiv.org/abs/2212.12794). Comparing with the official code number by number and confirming on new seeds are my own additions.
 

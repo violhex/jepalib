@@ -5,6 +5,9 @@ made with and a digest of everything before it, so changing the plan, the code, 
 makes the later steps count as not done. Nothing is marked as done by hand: the status is worked out
 from the files each time.
 
+A plan has no field for a score, and no score of a run is reported as the run wrote it. Every score
+has to come out again when a separate process loads the saved model, found by the hash of its file.
+
 This module only needs the standard library, because scripts/vast.py loads it without PyTorch.
 """
 
@@ -12,7 +15,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import combinations
@@ -35,8 +38,10 @@ WRITTEN_FIELDS = (
     "data_bias",
     "misuse",
 )
+RERUN_KEYS = ("arm", "part", "against", "name")
 PLANNED_FLAGS = ("--epochs", "--seed", "--path_to_data", "--working_directory", "--experiment_name")
 DIGEST = re.compile(r"[0-9a-f]{16}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class StudyError(RuntimeError):
@@ -51,11 +56,12 @@ class Step(StrEnum):
     SHORT = "short"
     SWEEP = "sweep"
     CONFIRM = "confirm"
+    RESCORE = "rescore"
     FINAL_REVIEW = "final_review"
 
 
 STEPS = tuple(Step)
-RENTED_STEPS = (Step.SHORT, Step.SWEEP, Step.CONFIRM)
+RENTED_STEPS = (Step.SHORT, Step.SWEEP, Step.CONFIRM, Step.RESCORE)
 REVIEW_CRITERIA: Mapping[Step, Mapping[str, str]] = {
     Step.MATCH_REVIEW: {
         "sources_read": "The paper and the official code were read, not only the notes about them",
@@ -82,7 +88,7 @@ class Arm:
         variant: Registered name of the variant.
         flags: Command-line flags of the settings that the arm starts from.
         untuned_because: Why the arm is not tuned, or None if it is.
-        scores: Scores of earlier runs by metric and seed. Only an untuned arm may have them.
+        models: SHA-256 of the weights of earlier runs by seed. Only an untuned arm may have them.
         source: Where those earlier runs are recorded.
     """
 
@@ -90,7 +96,7 @@ class Arm:
     variant: str
     flags: tuple[str, ...] = ()
     untuned_because: str | None = None
-    scores: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    models: Mapping[str, str] = field(default_factory=dict)
     source: str | None = None
 
     @property
@@ -123,6 +129,7 @@ class Plan:
         tuning_images: Number of images by split that the short test and the sweep use.
         confirm_images: Number of images by split that the confirmation uses.
         scored_per_class: Labelled images per class that the scores use, by split.
+        max_rescore_gap: Largest difference between a score and the one from the saved model.
         min_embedding_std: Lowest spread of the features that does not count as collapse.
         min_effective_rank: Lowest effective rank that does not count as collapse.
         script: Script of the repository that runs a training step on a rented machine.
@@ -152,6 +159,7 @@ class Plan:
     tuning_images: Mapping[str, int]
     confirm_images: Mapping[str, int]
     scored_per_class: Mapping[str, int]
+    max_rescore_gap: float
     min_embedding_std: float
     min_effective_rank: float
     script: str
@@ -170,8 +178,8 @@ class Plan:
 
     @property
     def arms_to_run(self) -> tuple[Arm, ...]:
-        """Arms that the confirmation trains, which leaves out those with earlier scores."""
-        return tuple(arm for arm in self.arms if not arm.scores)
+        """Arms that the confirmation trains, which leaves out those with earlier models."""
+        return tuple(arm for arm in self.arms if not arm.models)
 
     def problems(self) -> list[str]:
         """List what is missing from the plan.
@@ -187,6 +195,8 @@ class Plan:
             found.append(f"metric must be one of {', '.join(METRICS)}")
         if self.min_gain <= 0:
             found.append("min_gain must be positive")
+        if not 0 < self.max_rescore_gap <= self.min_gain / 2:
+            found.append("max_rescore_gap must be positive and at most half of min_gain")
         names = [arm.name for arm in self.arms]
         if len(names) < 2 or len(set(names)) != len(names):
             found.append("the plan needs at least two arms with different names")
@@ -197,14 +207,14 @@ class Plan:
                 found.append(f"arm {arm.name} must leave {', '.join(taken)} to the plan")
             if arm.untuned_because is not None and not arm.untuned_because.strip():
                 found.append(f"arm {arm.name} needs a reason for not being tuned")
-            if arm.scores and arm.tuned:
-                found.append(f"arm {arm.name} is tuned, so it cannot bring earlier scores")
-            if arm.scores and not arm.source:
-                found.append(f"arm {arm.name} needs the source of its earlier scores")
-            if arm.scores and any(
-                len(arm.scores.get(name, {})) < MIN_CONFIRM_SEEDS for name in METRICS
-            ):
-                found.append(f"arm {arm.name} needs {MIN_CONFIRM_SEEDS} earlier seeds per metric")
+            if arm.models and arm.tuned:
+                found.append(f"arm {arm.name} is tuned, so it cannot bring earlier models")
+            if arm.models and not arm.source:
+                found.append(f"arm {arm.name} needs the source of its earlier models")
+            if arm.models and len(arm.models) < MIN_CONFIRM_SEEDS:
+                found.append(f"arm {arm.name} needs {MIN_CONFIRM_SEEDS} earlier models")
+            if not all(SHA256.fullmatch(digest) for digest in arm.models.values()):
+                found.append(f"arm {arm.name} needs the SHA-256 of every earlier model")
         for name in SOURCES:
             excused = name == "independent_code" and self.no_independent_code_because
             if not self.sources.get(name, "").strip() and not excused:
@@ -218,9 +228,7 @@ class Plan:
             found.append("every step needs at least one epoch")
         if not self.sweep_seeds or len(set(self.confirm_seeds)) < MIN_CONFIRM_SEEDS:
             found.append(f"the plan needs sweep seeds and {MIN_CONFIRM_SEEDS} confirmation seeds")
-        used = set(self.sweep_seeds) | {
-            int(seed) for arm in self.arms for scores in arm.scores.values() for seed in scores
-        }
+        used = set(self.sweep_seeds) | {int(seed) for arm in self.arms for seed in arm.models}
         if used & set(self.confirm_seeds):
             found.append("confirmation seeds must not appear in the sweep or in earlier runs")
         for name, images, splits in (
@@ -377,7 +385,7 @@ class Study:
         return params
 
     def scores(self, arm: Arm) -> dict[str, list[float]]:
-        """Collect the scores of an arm on the val split.
+        """Collect the scores of the saved models of an arm on the val split.
 
         Args:
             arm: The arm.
@@ -385,10 +393,36 @@ class Study:
         Returns:
             One score per seed for every metric.
         """
-        if arm.scores:
-            return {name: list(arm.scores[name].values()) for name in METRICS}
+        runs = self.read(Step.RESCORE)["arms"][arm.name]["val"]
+        return {name: [run["scores"][name] for run in runs] for name in METRICS}
+
+    def models(self, arm: Arm) -> dict[str, str]:
+        """List the models whose scores decide the study.
+
+        Args:
+            arm: The arm.
+
+        Returns:
+            The SHA-256 of the weights by seed.
+        """
+        if arm.models:
+            return dict(arm.models)
         runs = self.read(Step.CONFIRM)["arms"][arm.name]["runs"]
-        return {name: [run["trained"][name] for run in runs] for name in METRICS}
+        return {str(run["seed"]): run["model"] for run in runs}
+
+    def trial_models(self, arm: Arm) -> list[list[str]]:
+        """List the models that a sweep trained.
+
+        Args:
+            arm: The arm.
+
+        Returns:
+            The SHA-256 of the weights of every seed, for every trial. A trial whose loss stopped
+            being finite has none.
+        """
+        if not arm.tuned:
+            return []
+        return [trial["models"] for trial in self.read(Step.SWEEP)["arms"][arm.name]["trials"]]
 
     def _stamp_problems(self, step: Step, evidence: Mapping[str, Any]) -> list[str]:
         """Check that evidence belongs to the study as it is now.
@@ -560,13 +594,38 @@ def _check_review(study: Study, evidence: Mapping[str, Any]) -> list[str]:
     reviewer = str(evidence["reviewer"]).strip()
     if not reviewer or reviewer.casefold() == study.plan.author.strip().casefold():
         found.append("the reviewer must be named and must not be the author of the plan")
-    for name in REVIEW_CRITERIA[Step(evidence["step"])]:
+    step = Step(evidence["step"])
+    if step is Step.MATCH_REVIEW:
+        found += _rerun_problems(study, evidence["rerun"])
+    for name in REVIEW_CRITERIA[step]:
         answer = evidence["criteria"].get(name, {})
         if answer.get("passed") is not True:
             found.append(f"{name} did not pass: {answer.get('evidence') or 'no answer'}")
         elif not str(answer.get("evidence", "")).strip():
             found.append(f"{name} passed without evidence")
     return found
+
+
+def _rerun_problems(study: Study, rerun: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Check that the comparison gave the reviewer the same numbers.
+
+    Args:
+        study: The study.
+        rerun: Rows of the comparison that the reviewer ran.
+
+    Returns:
+        One sentence per problem.
+    """
+    first = {tuple(row[key] for key in RERUN_KEYS): row for row in study.read(Step.MATCH)["rows"]}
+    second = {tuple(row[key] for key in RERUN_KEYS): row for row in rerun}
+    if first.keys() != second.keys():
+        return ["the reviewer did not run the same comparison again"]
+    return [
+        f"{row['name']} was {first[key][side]:g}, the reviewer got {row[side]:g}"
+        for key, row in second.items()
+        for side in ("ours", "reference")
+        if relative_gap(row[side], first[key][side]) > study.plan.tolerances[row["part"]]
+    ]
 
 
 def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
@@ -604,6 +663,16 @@ def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
             _run_hours(runs[arm.name], plan.confirm_epochs) * len(plan.confirm_seeds)
             for arm in plan.arms_to_run
         ),
+        Step.RESCORE: sum(
+            (
+                plan.trials * len(plan.sweep_seeds) + len(plan.confirm_seeds)
+                if arm.tuned
+                else len(arm.models or plan.confirm_seeds)
+            )
+            for arm in plan.arms
+        )
+        * max(run["scoring_seconds"] for run in runs.values())
+        / 3600,
     }
     for step, needed in hours.items():
         if needed > plan.max_hours[step]:
@@ -654,7 +723,13 @@ def _check_sweep(study: Study, evidence: Mapping[str, Any]) -> list[str]:
                 f"{arm.name}: {len(settings)} different settings finished, "
                 f"the plan asks for {plan.trials}"
             )
-    return found
+        for trial in finished:
+            failed = trial["metrics"].get("train_loss") == math.inf
+            if len(trial["models"]) != (0 if failed else len(plan.sweep_seeds)):
+                found.append(f"{arm.name}: a trial has {len(trial['models'])} saved models")
+    return found + _model_problems(
+        digest for arm in plan.tuned_arms for models in study.trial_models(arm) for digest in models
+    )
 
 
 def _check_confirm(study: Study, evidence: Mapping[str, Any]) -> list[str]:
@@ -682,6 +757,88 @@ def _check_confirm(study: Study, evidence: Mapping[str, Any]) -> list[str]:
         for run in result["runs"]:
             if not all(math.isfinite(run["trained"][name]) for name in METRICS):
                 found.append(f"{arm.name}: seed {run['seed']} has no finite score")
+    return found + _model_problems(
+        digest for arm in plan.arms for digest in study.models(arm).values()
+    )
+
+
+def _check_rescore(study: Study, evidence: Mapping[str, Any]) -> list[str]:
+    """Check that the saved models give the scores that the runs claimed.
+
+    Args:
+        study: The study.
+        evidence: Content of rescore.json.
+
+    Returns:
+        One sentence per problem.
+    """
+    plan = study.plan
+    found = []
+    for name, step in (("data", Step.CONFIRM), ("tuning_data", Step.SWEEP)):
+        if evidence[name]["fingerprint"] != study.read(step)["data"]["fingerprint"]:
+            found.append(f"the images are not those of the {step} step")
+    for arm in plan.arms:
+        result = evidence["arms"][arm.name]
+        if {run["seed"]: run["model"] for run in result["val"]} != study.models(arm):
+            found.append(f"{arm.name}: these are not the models of the confirmation")
+            continue
+        if [trial["models"] for trial in result["dev"]] != study.trial_models(arm):
+            found.append(f"{arm.name}: these are not the models of the sweep")
+            continue
+        for run in result["val"]:
+            if not all(math.isfinite(run["scores"][name]) for name in METRICS):
+                found.append(f"{arm.name}: seed {run['seed']} has no finite score")
+        for name, claimed, scored in _claims(study, arm, result):
+            if not abs(claimed - scored) <= plan.max_rescore_gap:
+                found.append(
+                    f"{arm.name}: {name} was given as {claimed:.4f}, "
+                    f"the saved model scores {scored:.4f}"
+                )
+    return found
+
+
+def _claims(
+    study: Study, arm: Arm, rescored: Mapping[str, Any]
+) -> Iterator[tuple[str, float, float]]:
+    """Pair every score that a run wrote with the one of its saved model.
+
+    Args:
+        study: The study.
+        arm: The arm.
+        rescored: Scores of the saved models of the arm.
+
+    Yields:
+        A description, the score from the run, and the score of the saved model.
+    """
+    if not arm.models:
+        runs = study.read(Step.CONFIRM)["arms"][arm.name]["runs"]
+        for run, again in zip(runs, rescored["val"], strict=True):
+            for name in METRICS:
+                label = f"{name} of seed {run['seed']}"
+                yield label, run["trained"][name], again["scores"][name]
+    if arm.tuned:
+        trials = study.read(Step.SWEEP)["arms"][arm.name]["trials"]
+        for index, (trial, again) in enumerate(zip(trials, rescored["dev"], strict=True)):
+            if trial["models"]:
+                claimed = trial["metrics"]["knn_top1"]
+                yield f"knn_top1 of trial {index}", claimed, again["knn_top1"]
+
+
+def _model_problems(models: Iterable[str]) -> list[str]:
+    """Check that every run has a model of its own.
+
+    Args:
+        models: SHA-256 of the weights of all runs.
+
+    Returns:
+        One sentence per problem.
+    """
+    digests = list(models)
+    found = []
+    if not all(SHA256.fullmatch(digest) for digest in digests):
+        found.append("a run has no SHA-256 of its saved model")
+    if len(set(digests)) != len(digests):
+        found.append("two runs have the same model")
     return found
 
 
@@ -735,5 +892,6 @@ _CHECKS: Mapping[Step, Callable[[Study, Mapping[str, Any]], list[str]]] = {
     Step.SHORT: _check_short,
     Step.SWEEP: _check_sweep,
     Step.CONFIRM: _check_confirm,
+    Step.RESCORE: _check_rescore,
     Step.FINAL_REVIEW: _check_review,
 }

@@ -179,7 +179,12 @@ def _add_study_commands(commands: Any, logging_options: ArgumentParser) -> None:
     actions.add_parser("status", parents=[folder], help="Show the steps and what comes next")
     actions.add_parser("report", parents=[folder], help="Print the result as Markdown")
     actions.add_parser("check", parents=[folder, step], help="Fail if a step may not start yet")
-    actions.add_parser("form", parents=[folder, step], help="Print an empty review to fill in")
+    form = actions.add_parser(
+        "form", parents=[folder, step], help="Print an empty review to fill in"
+    )
+    form.add_argument(
+        "--rerun", type=Path, help="Rows of the comparison that the reviewer ran, for match_review"
+    )
     add = actions.add_parser("add", parents=[folder, step], help="Add the evidence of a step")
     add.add_argument("evidence", type=Path, help="JSON file written by the step")
     again = actions.add_parser(
@@ -187,12 +192,14 @@ def _add_study_commands(commands: Any, logging_options: ArgumentParser) -> None:
     )
     again.add_argument("--reason", required=True, help="Why, which the report shows")
     run = actions.add_parser(
-        "run", parents=[folder, step, logging_options], help="Run a training step as planned"
+        "run", parents=[folder, step, logging_options], help="Run a step on images as planned"
     )
     run.add_argument("--path_to_data", required=True, type=Path, help="Data root")
     run.add_argument("--working_directory", required=True, type=Path, help="Folder of all runs")
     run.add_argument("--output", required=True, type=Path, help="Folder that gets the evidence")
     run.add_argument("--num_workers", default=16, type=int, help="Data loading processes")
+    run.add_argument("--tuning_data", type=Path, help="Data root of the sweep, for rescore")
+    run.add_argument("--models", type=Path, help="Folder with all saved models, for rescore")
 
 
 def _add_benchmark_commands(commands: Any, logging_options: ArgumentParser) -> None:
@@ -326,7 +333,8 @@ def _study(args: Namespace) -> None:
                 study.require_ready(args.step)
                 print(f"{args.step} may start")
             case "form":
-                print(json.dumps(review_form(study, args.step), indent=2))
+                rerun = json.loads(args.rerun.read_text("utf-8")) if args.rerun else None
+                print(json.dumps(review_form(study, args.step, rerun), indent=2))
             case "add":
                 if problems := add_evidence(study, args.step, args.evidence):
                     raise StudyError(f"{args.step} failed: {'; '.join(problems)}")
@@ -344,6 +352,8 @@ def _study(args: Namespace) -> None:
                     args.working_directory,
                     args.output,
                     args.num_workers,
+                    args.tuning_data,
+                    args.models,
                 )
                 print(f"wrote {evidence}")
     except StudyError as error:

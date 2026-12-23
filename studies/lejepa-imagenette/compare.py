@@ -15,9 +15,11 @@ Clone both repositories at the commits below and download the 160 px Imagenette.
 Both models start from the same weights and see the same batches and SIGReg directions. They run in
 double precision: some gradients are zero in exact arithmetic, such as those of biases before a
 BatchNorm, and AdamW turns their rounding errors into full steps. The authors'
-code is run from their repository, none of it is copied here. Add --save to write match.json.
+code is run from their repository, none of it is copied here. Add --save to write match.json, or
+--rows FILE to write the numbers for `jepalib study form ... match_review --rerun FILE`.
 """
 
+import json
 import re
 import subprocess
 import sys
@@ -404,6 +406,7 @@ def main() -> None:
     parser.add_argument("--stable_pretraining", required=True, type=Path)
     parser.add_argument("--images", required=True, type=Path)
     parser.add_argument("--save", action="store_true", help="Write match.json")
+    parser.add_argument("--rows", type=Path, help="Write the numbers to this file")
     args = parser.parse_args()
     _check_commit(args.lejepa, LEJEPA_COMMIT)
     _check_commit(args.stable_pretraining, STABLE_PRETRAINING_COMMIT)
@@ -425,6 +428,8 @@ def main() -> None:
             f"{mark:<4}{row['part']:<10}{row['name']:<48}{row['ours']:<14.7g}"
             f"{row['reference']:<14.7g}{gap:.1e}"
         )
+    if args.rows:
+        args.rows.write_text(json.dumps(rows, indent=2), encoding="utf-8")
     if args.save:
         write_match(
             study,

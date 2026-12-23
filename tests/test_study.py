@@ -1,7 +1,11 @@
+import hashlib
 import json
 import math
+import shutil
 import subprocess
 from argparse import Namespace
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -23,6 +27,8 @@ from jepalib.study import (
 )
 from jepalib.study import runner as study_runner
 from jepalib.study.gate import MATCH_PARTS, permutation_p_value, verdict
+from jepalib.study.runner import hash_file
+from jepalib.tuning.sweep import run_trial
 
 FLAGS = [
     *("--img_size", "32", "--patch_size", "4", "--small_crop_size", "16"),
@@ -32,8 +38,11 @@ FLAGS = [
 TRIALS = 10
 
 
+def digest(name: str) -> str:
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
 def make_plan() -> dict[str, Any]:
-    earlier = {"0": 0.50, "1": 0.51, "2": 0.52}
     return {
         "question": "Does tuning help?",
         "expected": "a gain of 2 points",
@@ -50,7 +59,8 @@ def make_plan() -> dict[str, Any]:
                 "name": "old",
                 "variant": "lejepa",
                 "untuned_because": "it is the current default",
-                "scores": {"knn_top1": earlier, "linear_top1": earlier},
+                "flags": FLAGS,
+                "models": {str(seed): digest(f"old {seed}") for seed in range(3)},
                 "source": "README.md",
             },
         ],
@@ -66,11 +76,12 @@ def make_plan() -> dict[str, Any]:
         "tuning_images": {"train": 16, "dev": 8},
         "confirm_images": {"train": 16, "val": 8},
         "scored_per_class": {"train": 8, "dev": 4, "val": 4},
+        "max_rescore_gap": 0.002,
         "min_embedding_std": 1e-9,
         "min_effective_rank": 1.0,
         "script": "scripts/study_imagenette.sh",
-        "max_cost": {"short": 1, "sweep": 1, "confirm": 1},
-        "max_hours": {"short": 1, "sweep": 1, "confirm": 1},
+        "max_cost": {"short": 1, "sweep": 1, "confirm": 1, "rescore": 1},
+        "max_hours": {"short": 1, "sweep": 1, "confirm": 1, "rescore": 1},
     }
 
 
@@ -124,7 +135,8 @@ def add_match(root: Path, error: float = 0.0, parts: tuple[str, ...] = MATCH_PAR
 
 def add_review(root: Path, step: Step, reviewer: str = "grace", passed: bool = True) -> list[str]:
     study = Study(root)
-    form = review_form(study, step)
+    rows = study.read(Step.MATCH)["rows"] if step is Step.MATCH_REVIEW else None
+    form = review_form(study, step, rows)
     form["reviewer"] = reviewer
     for answer in form["criteria"].values():
         answer |= {"passed": passed, "evidence": "log.txt"}
@@ -139,6 +151,7 @@ def add_sweep(root: Path, count: int = TRIALS, **changes: Any) -> list[str]:
         {
             "params": {"training": {"learning_rate": 1e-3 * (index + 1)}},
             "metrics": {"knn_top1": 0.1 * index, "train_loss": math.inf if index == 0 else 1.0},
+            "models": [digest(f"trial {index}")] if index else [],
         }
         for index in range(count)
     ]
@@ -181,7 +194,11 @@ def add_confirm(root: Path, **changes: Any) -> list[str]:
     result = {
         "params": study.best_params(study.plan.tuned_arms[0]),
         "runs": [
-            {"seed": seed, "trained": {"knn_top1": score, "linear_top1": score}}
+            {
+                "seed": seed,
+                "trained": {"knn_top1": score, "linear_top1": score},
+                "model": digest(f"new {seed}"),
+            }
             for seed, score in zip((10, 11, 12), (0.6, 0.61, 0.62), strict=True)
         ],
         **changes,
@@ -198,6 +215,48 @@ def add_confirm(root: Path, **changes: Any) -> list[str]:
     return add_evidence(study, Step.CONFIRM, path)
 
 
+def add_rescore(root: Path, change: Callable[[dict[str, Any]], None] | None = None) -> list[str]:
+    study = Study(root)
+    confirm, sweep = study.read(Step.CONFIRM), study.read(Step.SWEEP)
+    earlier = dict(zip(study.plan.arms[1].models.items(), (0.50, 0.51, 0.52), strict=True))
+    evidence = {
+        **study.stamp(Step.RESCORE),
+        "data": confirm["data"],
+        "tuning_data": sweep["data"],
+        "arms": {
+            "tuned": {
+                "val": [
+                    {"seed": str(run["seed"]), "model": run["model"], "scores": run["trained"]}
+                    for run in confirm["arms"]["tuned"]["runs"]
+                ],
+                "dev": [
+                    {
+                        "models": trial["models"],
+                        "knn_top1": trial["metrics"]["knn_top1"] if trial["models"] else None,
+                    }
+                    for trial in sweep["arms"]["tuned"]["trials"]
+                ],
+            },
+            "old": {
+                "val": [
+                    {
+                        "seed": seed,
+                        "model": model,
+                        "scores": {"knn_top1": score, "linear_top1": score},
+                    }
+                    for (seed, model), score in earlier.items()
+                ],
+                "dev": [],
+            },
+        },
+    }
+    if change:
+        change(evidence)
+    path = root.parent / "rescore.json"
+    path.write_text(json.dumps(evidence))
+    return add_evidence(study, Step.RESCORE, path)
+
+
 def advance(root: Path, last: Step) -> None:
     for step in Step:
         match step:
@@ -211,6 +270,8 @@ def advance(root: Path, last: Step) -> None:
                 assert add_sweep(root) == []
             case Step.CONFIRM:
                 assert add_confirm(root) == []
+            case Step.RESCORE:
+                assert add_rescore(root) == []
         if step is last:
             return
 
@@ -246,12 +307,44 @@ def test_complete_study_reports_a_verdict(root: Path) -> None:
         ({"no_independent_code_because": None}, "independent_code"),
         ({"tolerances": {}}, "tolerance for loss"),
         ({"max_cost": {}}, "max_cost"),
+        ({"max_rescore_gap": 0.01}, "max_rescore_gap"),
     ],
 )
 def test_incomplete_plan_is_refused(root: Path, change: dict[str, Any], problem: str) -> None:
     write_plan(root, make_plan() | change)
     with pytest.raises(StudyError, match=problem):
         Study(root)
+
+
+def test_plan_cannot_bring_scores(root: Path) -> None:
+    plan = make_plan()
+    plan["arms"][1]["scores"] = {"knn_top1": {"0": 0.9}}
+    write_plan(root, plan)
+    with pytest.raises(StudyError, match="scores"):
+        Study(root)
+    plan = make_plan()
+    plan["arms"][1]["models"]["0"] = "0.9"
+    write_plan(root, plan)
+    with pytest.raises(StudyError, match="SHA-256"):
+        Study(root)
+
+
+def test_reviewer_has_to_get_the_same_numbers(root: Path) -> None:
+    add_match(root)
+    study = Study(root)
+    path = root.parent / "review.json"
+    rows = study.read(Step.MATCH)["rows"]
+    for rerun, problem in (
+        ([], "did not run the same comparison"),
+        ([{**row, "ours": 1.1} for row in rows], "the reviewer got 1.1"),
+    ):
+        form = review_form(study, Step.MATCH_REVIEW, rerun)
+        form["reviewer"] = "grace"
+        for answer in form["criteria"].values():
+            answer |= {"passed": True, "evidence": "log.txt"}
+        path.write_text(json.dumps(form))
+        assert problem in add_evidence(study, Step.MATCH_REVIEW, path)[0]
+        redo(study, Step.MATCH_REVIEW, "next case")
 
 
 def test_match_needs_every_part_within_tolerance(root: Path) -> None:
@@ -287,6 +380,57 @@ def test_broken_or_slow_short_run_blocks_the_sweep(root: Path, changes: dict[str
         Study(root).require_ready(Step.SWEEP)
 
 
+def claim_confirmed_score(evidence: dict[str, Any]) -> None:
+    evidence["arms"]["tuned"]["val"][0]["scores"] = {"knn_top1": 0.6, "linear_top1": 0.5}
+
+
+def claim_trial_score(evidence: dict[str, Any]) -> None:
+    evidence["arms"]["tuned"]["dev"][3]["knn_top1"] -= 0.1
+
+
+def score_another_model(evidence: dict[str, Any]) -> None:
+    evidence["arms"]["old"]["val"][0]["model"] = digest("another")
+
+
+def skip_a_trial(evidence: dict[str, Any]) -> None:
+    evidence["arms"]["tuned"]["dev"].pop()
+
+
+def use_other_images(evidence: dict[str, Any]) -> None:
+    evidence["data"] = {**evidence["data"], "fingerprint": "1" * 16}
+
+
+def leave_out_a_number(evidence: dict[str, Any]) -> None:
+    evidence["arms"]["old"]["val"][0]["scores"]["linear_top1"] = math.nan
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (claim_confirmed_score, "linear_top1 of seed 10 was given as 0.6000"),
+        (claim_trial_score, "knn_top1 of trial 3 was given as 0.3000"),
+        (score_another_model, "not the models of the confirmation"),
+        (skip_a_trial, "not the models of the sweep"),
+        (use_other_images, "not those of the confirm step"),
+        (leave_out_a_number, "no finite score"),
+    ],
+)
+def test_scores_need_a_model_that_gives_them(
+    root: Path, change: Callable[[dict[str, Any]], None], problem: str
+) -> None:
+    advance(root, Step.CONFIRM)
+    assert problem in " ".join(add_rescore(root, change))
+    with pytest.raises(StudyError):
+        format_report(Study(root))
+
+
+def test_every_run_needs_a_model_of_its_own(root: Path) -> None:
+    advance(root, Step.SWEEP)
+    score = {"knn_top1": 0.6, "linear_top1": 0.6}
+    runs = [{"seed": seed, "trained": score, "model": digest("same")} for seed in (10, 11, 12)]
+    assert add_confirm(root, runs=runs) == ["two runs have the same model"]
+
+
 @pytest.mark.parametrize("changes", [{"count": 9}, {"split": "val"}, {"seeds": [5]}])
 def test_unequal_sweep_blocks_the_confirmation(root: Path, changes: dict[str, Any]) -> None:
     advance(root, Step.SHORT)
@@ -316,7 +460,7 @@ def test_later_changes_undo_the_steps(root: Path) -> None:
 
 
 def test_redo_keeps_the_old_evidence_and_its_reason(root: Path) -> None:
-    advance(root, Step.CONFIRM)
+    advance(root, Step.RESCORE)
     with pytest.raises(StudyError, match="already has evidence"):
         Study(root).require_ready(Step.SWEEP)
     folder = redo(Study(root), Step.SWEEP, "a wider range")
@@ -324,10 +468,12 @@ def test_redo_keeps_the_old_evidence_and_its_reason(root: Path) -> None:
         "plan.json",
         "sweep.json",
         "confirm.json",
+        "rescore.json",
         "reason.txt",
     }
     add_sweep(root)
     add_confirm(root)
+    add_rescore(root)
     assert "01-sweep: a wider range" in format_report(Study(root))
 
 
@@ -339,31 +485,40 @@ def test_verdict_needs_a_gain_beyond_chance() -> None:
     assert verdict([0.803, 0.804, 0.805], [0.80, 0.801, 0.802], 0.01) == "no clear difference"
 
 
-def test_training_steps_run_as_planned(
+def test_invented_scores_do_not_survive_real_models(
     root: Path, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def fake_sweep(*args: Any) -> None:
-        config, sweep_config = args[2], args[3]
-        trials = [
-            {
-                "params": {"training": {"learning_rate": 1e-4 * (index + 1)}},
-                "metrics": {"knn_top1": 0.5},
-            }
-            for index in range(sweep_config.num_trials)
-        ]
-        config.run_dir.mkdir(parents=True, exist_ok=True)
+        recipe, model_config, config, sweep_config, knn_config, _ = args
+        trials = []
+        for index in range(sweep_config.num_trials):
+            params = {"training": {"learning_rate": 1.1e-4 * (index + 1)}}
+            name = f"{config.experiment_name}/trial_{index}"
+            trial = replace(config, experiment_name=name)
+            metrics = run_trial(params, recipe, model_config, trial, knn_config, sweep_config.seeds)
+            trials.append({"params": params, "metrics": metrics, "experiment_name": name})
         (config.run_dir / "sweep_trials.json").write_text(json.dumps(trials))
 
     monkeypatch.setattr(study_runner, "sweep", fake_sweep)
-    folders = ["--path_to_data", str(data), "--working_directory", str(tmp_path / "work")]
-    folders += ["--output", str(tmp_path / "out"), "--num_workers", "0"]
+    work, out, models = tmp_path / "work", tmp_path / "out", tmp_path / "models"
+    folders = ["--path_to_data", str(data), "--working_directory", str(work), "--num_workers", "0"]
+    models.mkdir()
+    plan = make_plan()
+    for seed in range(3):
+        run = ["--experiment_name", f"old_{seed}", "--seed", str(seed), "--epochs", "1"]
+        main(["train", "lejepa", *FLAGS, *folders, *run])
+        weights = work / f"old_{seed}" / "checkpoint_0" / "model.safetensors"
+        shutil.copy(weights, models / f"old_{seed}.safetensors")
+        plan["arms"][1]["models"][str(seed)] = hash_file(weights)
+    write_plan(root, plan)
+
+    folders += ["--output", str(out)]
     with pytest.raises(SystemExit, match="may not start"):
         main(["study", "run", str(root), "short", *folders])
-
     advance(root, Step.MATCH_REVIEW)
     for step in ("short", "sweep", "confirm"):
         main(["study", "run", str(root), step, *folders])
-        source = tmp_path / "out" / f"{step}.json"
+        source = out / f"{step}.json"
         if step == "short":
             record = json.loads(source.read_text())
             record["arms"]["tuned"]["run"]["losses"] = [1.0, 0.5]
@@ -372,6 +527,32 @@ def test_training_steps_run_as_planned(
     runs = json.loads((root / "confirm.json").read_text())["arms"]["tuned"]["runs"]
     assert [run["seed"] for run in runs] == [10, 11, 12]
     assert len({run["losses"][0] for run in runs}) == 3
+
+    rescore = ["study", "run", str(root), "rescore", *folders]
+    rescore += ["--tuning_data", str(data), "--models", str(models)]
+    with pytest.raises(SystemExit, match="lacks 13 models"):
+        main(rescore)
+    shutil.copytree(out / "models", models, dirs_exist_ok=True)
+    main(rescore)
+    honest = out / "rescore.json"
+    main(["study", "add", str(root), "rescore", str(honest)])
+    assert "tuned against old" in format_report(Study(root))
+
+    record = json.loads((root / "confirm.json").read_text())
+    for run in record["arms"]["tuned"]["runs"]:
+        run["trained"] = {"knn_top1": 0.99, "linear_top1": 0.99}
+    redo(Study(root), Step.CONFIRM, "plant invented scores")
+    (tmp_path / "confirm.json").write_text(json.dumps(record))
+    main(["study", "add", str(root), "confirm", str(tmp_path / "confirm.json")])
+    main(rescore)
+    with pytest.raises(SystemExit, match="was given as 0.9900, the saved model scores"):
+        main(["study", "add", str(root), "rescore", str(honest)])
+
+    weights = next(models.glob(f"{runs[0]['model']}*"))
+    weights.write_bytes(weights.read_bytes()[:-1] + b"x")
+    redo(Study(root), Step.RESCORE, "plant a changed model")
+    with pytest.raises(SystemExit, match="lacks 1 models"):
+        main(rescore)
 
 
 def test_nothing_is_rented_for_a_step_that_may_not_start(
