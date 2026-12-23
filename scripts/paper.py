@@ -57,6 +57,8 @@ def main() -> None:
     parser.add_argument("--template", help="built-in template to use instead of the paper's own")
     parser.add_argument("--fonts", type=Path, help="folder with extra fonts")
     args = parser.parse_args()
+    if not (args.folder / "main.typ").is_file():
+        parser.error(f"there is no main.typ in {args.folder}")
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:

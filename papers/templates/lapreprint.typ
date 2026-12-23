@@ -114,7 +114,10 @@
   show figure.caption: it => block(width: 100%, {
     set align(left)
     set text(8.5pt)
-    text(fill: theme, weight: "bold", context [#it.supplement #it.counter.display(it.numbering)#it.separator])
+    if it.numbering != none {
+      let label = context [#it.supplement #it.counter.display(it.numbering)#it.separator]
+      text(fill: theme, weight: "bold", label)
+    }
     it.body
   })
   show heading: set text(10pt, weight: "regular", style: "italic")
