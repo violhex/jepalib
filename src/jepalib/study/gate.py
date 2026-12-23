@@ -709,7 +709,8 @@ def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
         if not all(0 < run[name] < math.inf for name in ("seconds_per_epoch", "scoring_seconds")):
             found.append(f"{arm.name}: the run was not timed")
     runs = {name: result["run"] for name, result in evidence["arms"].items()}
-    growth = sum(plan.confirm_images[split] for split in ("train", "val")) / sum(
+    longer_epoch = plan.confirm_images["train"] / plan.tuning_images["train"]
+    longer_scoring = sum(plan.confirm_images[split] for split in ("train", "val")) / sum(
         plan.tuning_images[split] for split in ("train", "dev")
     )
     hours = {
@@ -718,7 +719,8 @@ def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
             for arm in plan.tuned_arms
         ),
         Step.CONFIRM: sum(
-            growth * _run_hours(runs[arm.name], plan.confirm_epochs) * len(plan.confirm_seeds)
+            _run_hours(runs[arm.name], plan.confirm_epochs, longer_epoch, longer_scoring)
+            * len(plan.confirm_seeds)
             for arm in plan.arms_to_run
         ),
         Step.RESCORE: sum(
@@ -729,7 +731,7 @@ def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
             )
             for arm in plan.arms
         )
-        * growth
+        * longer_scoring
         * max(run["scoring_seconds"] for run in runs.values())
         / 3600,
     }
@@ -742,17 +744,24 @@ def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
     return found
 
 
-def _run_hours(run: Mapping[str, Any], epochs: int) -> float:
+def _run_hours(
+    run: Mapping[str, Any], epochs: int, longer_epoch: float = 1.0, longer_scoring: float = 1.0
+) -> float:
     """Predict how long a longer run takes, scored before and after training.
 
     Args:
         run: A short run.
         epochs: Number of epochs of the longer run.
+        longer_epoch: How many times as long an epoch takes there.
+        longer_scoring: How many times as long the scoring takes there.
 
     Returns:
         The time in hours.
     """
-    seconds: float = epochs * run["seconds_per_epoch"] + 2 * run["scoring_seconds"]
+    seconds: float = (
+        epochs * run["seconds_per_epoch"] * longer_epoch
+        + 2 * run["scoring_seconds"] * longer_scoring
+    )
     return seconds / 3600
 
 

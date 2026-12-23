@@ -458,6 +458,14 @@ def test_time_of_the_rescoring_counts_earlier_models(root: Path) -> None:
     assert any(problem.startswith("rescore would take 3.2 h") for problem in problems)
 
 
+def test_time_of_the_confirmation_grows_with_its_images(root: Path) -> None:
+    images = {"confirm_images": {"train": 32, "val": 16}}
+    write_plan(root, make_plan() | images | {"confirm_epochs": 10})
+    advance(root, Step.MATCH_REVIEW)
+    problems = add_short(root, seconds_per_epoch=60.0, scoring_seconds=90.0)
+    assert "confirm would take 1.7 h, the plan allows 1" in problems
+
+
 def test_plan_cannot_bring_scores(root: Path) -> None:
     plan = make_plan()
     plan["arms"][1]["scores"] = {"knn_top1": {"0": 0.9}}
