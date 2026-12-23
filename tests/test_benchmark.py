@@ -1,0 +1,320 @@
+import json
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+from PIL import Image
+from torch import Tensor
+
+import jepalib
+from jepalib.benchmark import (
+    PROTOCOLS,
+    PreflightError,
+    Protocol,
+    Scores,
+    SeedResult,
+    compare,
+    find_results,
+    run_benchmark,
+    run_preflight,
+)
+from jepalib.cli import build_parser, main
+from jepalib.data.prepare import identify_images, prepare_images
+from jepalib.evaluation import AttentiveProbeConfig, KNNConfig, LinearProbeConfig, score_attentive
+from jepalib.nn import EMATarget, TransformerConfig
+from jepalib.training import TrainingConfig
+from jepalib.variants.ijepa import IJEPA, IJEPABatch, IJEPAConfig
+from jepalib.variants.vjepa import VJEPAConfig
+
+
+def make_batches(config: IJEPAConfig, count: int = 2) -> list[IJEPABatch]:
+    recipe = jepalib.get_recipe("ijepa")
+    torch.manual_seed(0)
+    collate = recipe.build_collate(config)
+    return [
+        collate([(torch.randn(3, 32, 32), 0) for _ in range(4)])  # type: ignore[misc]
+        for _ in range(count)
+    ]
+
+
+def discard_block_outputs(model: IJEPA) -> None:
+    for encoder in (model.context_encoder, model.target_encoder):
+        for block in encoder.blocks:
+            block.register_forward_hook(lambda module, args, output: args[0])
+
+
+def forget_target_update(model: IJEPA) -> None:
+    model.config = replace(model.config, target=EMATarget(start=1.0, end=1.0))
+
+
+def detach_predictions(model: IJEPA) -> None:
+    model.context_encoder.register_forward_hook(lambda module, args, output: output.detach())
+
+
+def divide_by_zero(model: IJEPA) -> None:
+    model.distance = lambda predictions, targets: predictions.sum() / 0
+
+
+def test_preflight_passes_and_measures_cost(tiny_config: IJEPAConfig) -> None:
+    torch.manual_seed(0)
+    model = IJEPA(tiny_config)
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+    flops = run_preflight(model, make_batches(tiny_config), batch_size=4, image_size=32)
+    assert flops > 0
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("plant", "message"),
+    [
+        (discard_block_outputs, "attention blocks have no effect"),
+        (forget_target_update, "does not change the encoder"),
+        (detach_predictions, "get no gradient"),
+        (divide_by_zero, "loss is"),
+    ],
+)
+def test_preflight_catches_planted_bugs(
+    tiny_config: IJEPAConfig, plant: Callable[[IJEPA], None], message: str
+) -> None:
+    torch.manual_seed(0)
+    model = IJEPA(tiny_config)
+    plant(model)
+    with pytest.raises(PreflightError, match=message):
+        run_preflight(model, make_batches(tiny_config), batch_size=4, image_size=32)
+
+
+def make_tokens(count: int, seed: int) -> tuple[Tensor, Tensor]:
+    """The class is the sign of one marked token, and its opposite sits in another token."""
+    generator = torch.Generator().manual_seed(seed)
+    labels = torch.randint(2, (count,), generator=generator)
+    tokens = 0.1 * torch.randn(count, 8, 16, generator=generator)
+    position = torch.randint(4, (count,), generator=generator)
+    rows = torch.arange(count)
+    sign = 2.0 * labels - 1
+    tokens[rows, position, 0] += 3
+    tokens[rows, position, 1] += sign
+    tokens[rows, position + 4, 1] -= sign
+    return tokens, labels
+
+
+def test_attentive_probe_reads_what_the_mean_hides() -> None:
+    train, train_labels = make_tokens(2000, seed=0)
+    val, val_labels = make_tokens(200, seed=1)
+    state = torch.get_rng_state()
+    result = score_attentive(train.half(), train_labels, val.half(), val_labels)
+
+    assert torch.equal(torch.get_rng_state(), state)
+    assert result.top1 > 0.95
+    linear = jepalib.evaluation.score_linear(train.mean(1), train_labels, val.mean(1), val_labels)
+    assert linear.top1 < 0.65
+    assert score_attentive(train.half(), train_labels, val.half(), val_labels) == result
+
+
+def test_attentive_probe_learns_nothing_from_random_labels() -> None:
+    train, labels = make_tokens(2000, seed=0)
+    val, val_labels = make_tokens(400, seed=1)
+    shuffled = labels[torch.randperm(2000, generator=torch.Generator().manual_seed(3))]
+    assert 0.35 < score_attentive(train, shuffled, val, val_labels).top1 < 0.65
+
+
+@pytest.fixture
+def source(tmp_path: Path) -> Path:
+    generator = torch.Generator().manual_seed(0)
+    root = tmp_path / "source"
+    for split, count in (("train", 12), ("val", 4)):
+        for label in range(2):
+            folder = root / split / f"class_{label}"
+            folder.mkdir(parents=True)
+            for index in range(count):
+                pixels = torch.randint(0, 100, (40, 40, 3), generator=generator, dtype=torch.uint8)
+                pixels[..., label] += 150
+                Image.fromarray(pixels.numpy()).save(folder / f"{index}.png")
+    return root
+
+
+def names(root: Path, split: str) -> set[str]:
+    return {path.name for path in (root / split).rglob("*.png")}
+
+
+def test_prepare_makes_disjoint_reproducible_splits(source: Path, tmp_path: Path) -> None:
+    leaked = (source / "val" / "class_0" / "0.png").read_bytes()
+    (source / "train" / "class_1" / "leak.png").write_bytes(leaked)
+    repeated = (source / "train" / "class_0" / "0.png").read_bytes()
+    (source / "train" / "class_0" / "again.png").write_bytes(repeated)
+
+    dataset = prepare_images(source, tmp_path / "a", dev_images_per_class=3)
+    assert dataset.num_images == {"train": 18, "dev": 6, "val": 8}
+    splits = [names(tmp_path / "a", split) for split in ("train", "dev", "val")]
+    assert not (splits[0] & splits[1] or splits[0] & splits[2] or splits[1] & splits[2])
+
+    assert prepare_images(source, tmp_path / "b", dev_images_per_class=3) == dataset
+    next((tmp_path / "b" / "train" / "class_0").iterdir()).unlink()
+    assert identify_images(tmp_path / "b").fingerprint != dataset.fingerprint
+    with pytest.raises(FileExistsError):
+        prepare_images(source, tmp_path / "a")
+
+
+def test_prepare_reads_parquet_like_folders(source: Path, tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    data = tmp_path / "hub" / "data"
+    data.mkdir(parents=True)
+    for split, name in (("train", "train"), ("val", "validation")):
+        rows = [
+            {"image": {"bytes": path.read_bytes(), "path": None}, "label": label}
+            for label in range(2)
+            for path in sorted((source / split / f"class_{label}").iterdir())
+        ]
+        pq.write_table(pa.Table.from_pylist(rows), data / f"{name}-00000-of-00001.parquet")
+
+    from_parquet = prepare_images(tmp_path / "hub", tmp_path / "a", dev_images_per_class=3)
+    from_folders = prepare_images(source, tmp_path / "b", dev_images_per_class=3)
+    assert from_parquet.num_images == from_folders.num_images
+    for split in ("train", "dev", "val"):
+        assert names(tmp_path / "a", split) == names(tmp_path / "b", split)
+
+
+TINY = Protocol(
+    name="tiny",
+    summary="",
+    num_classes=2,
+    image_size=32,
+    patch_size=4,
+    encoder=TransformerConfig(embed_dim=16, depth=1, num_heads=2),
+    training_flops=3e8,
+    seeds=(0, 1),
+    knn=KNNConfig(train_images_per_class=9, val_images_per_class=4, k=3),
+    linear=LinearProbeConfig(penalty=0.01),
+    attentive=AttentiveProbeConfig(probe_lr=1e-3, probe_epochs=2),
+)
+
+
+@pytest.fixture
+def benchmark_config(source: Path, tmp_path: Path) -> TrainingConfig:
+    prepare_images(source, tmp_path / "data", dev_images_per_class=3)
+    return TrainingConfig(
+        experiment_name="ijepa",
+        path_to_data=tmp_path / "data",
+        working_directory=tmp_path / "work",
+        per_gpu_batch_size=4,
+        num_workers=0,
+    )
+
+
+def test_benchmark_spends_the_budget_and_continues(
+    tiny_config: IJEPAConfig, benchmark_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recipe = jepalib.get_recipe("ijepa")
+    results = run_benchmark(recipe, tiny_config, benchmark_config, TINY)
+
+    plan = json.loads((benchmark_config.run_dir / "plan.json").read_text())
+    per_epoch = plan["flops_per_image"] * 18
+    assert [result.seed for result in results] == [0, 1]
+    for result in results:
+        assert result.epochs * per_epoch == result.training_flops <= TINY.training_flops
+        assert (result.epochs + 1) * per_epoch > TINY.training_flops
+        assert result.trained != result.untrained
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a finished seed was trained again")
+
+    monkeypatch.setattr("jepalib.benchmark.runner.train", fail)
+    assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
+    assert find_results([benchmark_config.working_directory]) == results
+
+    path = benchmark_config.run_dir / "seed_1" / "result.json"
+    path.unlink()
+    monkeypatch.undo()
+    repeated = run_benchmark(recipe, tiny_config, benchmark_config, TINY)
+    assert repeated[1].trained == results[1].trained
+    assert repeated[1].training_seconds is None
+
+    with pytest.raises(ValueError, match="other settings"):
+        run_benchmark(recipe, tiny_config, replace(benchmark_config, learning_rate=1.0), TINY)
+
+
+def test_benchmark_rejects_what_does_not_fit(
+    tiny_config: IJEPAConfig, tiny_vjepa_config: VJEPAConfig, benchmark_config: TrainingConfig
+) -> None:
+    recipe = jepalib.get_recipe("ijepa")
+    wider = replace(tiny_config, encoder=TransformerConfig(embed_dim=32, depth=1, num_heads=2))
+    with pytest.raises(ValueError, match="fixes embed_dim"):
+        run_benchmark(recipe, wider, benchmark_config, TINY)
+    with pytest.raises(ValueError, match="video"):
+        run_benchmark(jepalib.get_recipe("vjepa"), tiny_vjepa_config, benchmark_config, TINY)
+    with pytest.raises(ValueError, match="needs 100 classes"):
+        run_benchmark(recipe, tiny_config, benchmark_config, replace(TINY, num_classes=100))
+    with pytest.raises(ValueError, match="less than one epoch"):
+        run_benchmark(recipe, tiny_config, benchmark_config, replace(TINY, training_flops=1.0))
+
+    next((benchmark_config.path_to_data / "val" / "class_0").iterdir()).unlink()
+    with pytest.raises(ValueError, match="changed"):
+        run_benchmark(recipe, tiny_config, benchmark_config, TINY)
+
+
+def make_result(seed: int, trained: float, **changes: Any) -> SeedResult:
+    def scores(value: float) -> Scores:
+        return Scores(
+            knn_top1=value,
+            linear_top1=value,
+            attentive_top1=value,
+            embedding_std=1.0,
+            effective_rank=9.0,
+        )
+
+    result = SeedResult(
+        variant="ijepa",
+        run_name="a",
+        seed=seed,
+        protocol="tiny",
+        protocol_digest="p",
+        dataset_fingerprint="d",
+        epochs=3,
+        training_flops=1.0,
+        training_seconds=1.0,
+        final_loss=0.1,
+        untrained=scores(0.2),
+        trained=scores(trained),
+        code_digest="c",
+        versions={},
+    )
+    return replace(result, **changes)
+
+
+def test_compare_marks_runs_that_did_not_learn() -> None:
+    table = compare([make_result(0, 0.3), make_result(1, 0.5)])
+    assert "| 40.0 ± 14.1% |" in table
+    assert table.endswith("| yes |")
+    assert "code of jepalib changed" in compare(
+        [make_result(0, 0.3), make_result(1, 0.5, code_digest="other")]
+    )
+    assert "no (k-NN, linear, attentive)" in compare([make_result(0, 0.9), make_result(1, 0.2)])
+
+
+@pytest.mark.parametrize("changes", [{"protocol_digest": "q"}, {"dataset_fingerprint": "e"}])
+def test_compare_refuses_different_conditions(changes: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match="cannot be compared"):
+        compare([make_result(0, 0.3), make_result(1, 0.3, **changes)])
+
+
+@pytest.mark.parametrize("protocol", list(PROTOCOLS))
+@pytest.mark.parametrize("variant", ["ijepa", "lejepa"])
+def test_command_line_defaults_fit_every_protocol(protocol: str, variant: str) -> None:
+    command = ["benchmark", protocol, variant, "--experiment_name", "a", "--path_to_data", "b"]
+    args = build_parser().parse_args([*command, "--working_directory", "c"])
+    config = jepalib.get_recipe(variant).config_from_args(args)
+    PROTOCOLS[protocol].check_model(config)
+
+
+def test_compare_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from dataclasses import asdict
+
+    folder = tmp_path / "a" / "seed_0"
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text(json.dumps(asdict(make_result(0, 0.3))))
+    main(["compare", str(tmp_path)])
+    assert "a (trained)" in capsys.readouterr().out

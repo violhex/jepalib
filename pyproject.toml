@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mlflow = ["mlflow>=3.0.0"]
+parquet = ["pyarrow>=22.0.0"]
 tune = [
     "optuna>=4.0.0",
     "ray[tune]>=2.61.0",
@@ -81,6 +82,7 @@ untyped_calls_exclude = ["torch"]
 [[tool.mypy.overrides]]
 module = [
     "accelerate.*",
+    "pyarrow.*",
     "ray.*",
     "torchcodec.*",
     "torchvision.*",

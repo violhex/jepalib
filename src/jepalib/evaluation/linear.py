@@ -5,7 +5,6 @@ L-BFGS. That needs no learning rate and gives the same result every time. Papers
 probe on augmented images instead, which costs an encoder pass per epoch and usually scores higher.
 """
 
-from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,10 +13,9 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from jepalib.base import JEPAModel, Recipe
-from jepalib.evaluation.features import FeatureConfig, collect_features
+from jepalib.evaluation.features import FeatureConfig, collect_features, hold_out
 
 PENALTIES = (1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6)
-HOLDOUT_STRIDE = 5
 CHUNK_SIZE = 16384
 
 
@@ -263,17 +261,7 @@ def _choose_penalty(
     Raises:
         ValueError: If no class has enough training samples to hold any out.
     """
-    seen: Counter[int] = Counter()
-    held_out = torch.zeros(len(labels), dtype=torch.bool)
-    for index, label in enumerate(labels.tolist()):
-        seen[label] += 1
-        held_out[index] = seen[label] % HOLDOUT_STRIDE == 0
-    if not held_out.any():
-        raise ValueError(
-            f"choosing a penalty needs a class with at least {HOLDOUT_STRIDE} training samples, "
-            "set penalty instead"
-        )
-
+    held_out = hold_out(labels)
     best_penalty, best_accuracy = PENALTIES[0], -1.0
     probe: LinearProbe | None = None
     for penalty in PENALTIES:
