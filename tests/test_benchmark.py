@@ -1,7 +1,7 @@
 import json
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ from jepalib.benchmark import (
     run_preflight,
 )
 from jepalib.benchmark.preflight import check_attention
-from jepalib.benchmark.runner import _digest_settings, _last_checkpoint, measure_cost
+from jepalib.benchmark.runner import _digest_settings, _last_checkpoint, _settings, measure_cost
 from jepalib.cli import build_parser, main
 from jepalib.data.prepare import identify_images, prepare_images
 from jepalib.evaluation import AttentiveProbeConfig, KNNConfig, LinearProbeConfig, score_attentive
@@ -401,6 +401,16 @@ def test_settings_added_later_keep_the_hash_of_older_runs(tmp_path: Path) -> Non
         LeJEPAConfig(views=ViewConfig(solarize_probability=0.1)),
     ):
         assert _digest_settings("lejepa", changed, training) != hash_before_the_class_token
+
+
+def test_settings_in_containers_keep_their_hash() -> None:
+    @dataclass(frozen=True)
+    class Stages:
+        listed: list[KNNConfig]
+        named: dict[str, tuple[KNNConfig, ...]]
+
+    config = Stages(listed=[KNNConfig()], named={"first": (KNNConfig(k=3),)})
+    assert json.dumps(_settings(config)) == json.dumps(asdict(config))
 
 
 def test_benchmark_rejects_what_does_not_fit(

@@ -1,6 +1,7 @@
 import json
 import os
 import pickle
+import shutil
 import socket
 import subprocess
 import sys
@@ -324,6 +325,13 @@ def test_weights_of_an_earlier_interrupted_export_are_set_aside(
     assert (checkpoint / "model.safetensors").read_bytes() != weights
 
     (tmp_path / "config.json").unlink()
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "model.safetensors").touch()
+    with pytest.raises(FileExistsError, match="already holds a run"):
+        save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "official")
+    assert (checkpoint / "model.safetensors").is_file()
+    shutil.rmtree(tmp_path / "other")
+
     (tmp_path / "official" / "optimizer.bin").touch()
     with pytest.raises(FileExistsError, match="already holds a run"):
         save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "official")

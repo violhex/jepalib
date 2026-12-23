@@ -587,6 +587,10 @@ def _settings(config: Any) -> Any:
     Returns:
         The value, with every dataclass replaced by a dictionary.
     """
+    if isinstance(config, (list, tuple)):
+        return [_settings(value) for value in config]
+    if isinstance(config, dict):
+        return {key: _settings(value) for key, value in config.items()}
     if not is_dataclass(config):
         return config
     return {

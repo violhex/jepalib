@@ -136,10 +136,12 @@ def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path,
     checkpoint = run_dir / name
     part = run_dir / f"{name}.{uuid4().hex}{PART_SUFFIX}"
     with claim_folder(run_dir):
-        if not (run_dir / CONFIG_NAME).exists() and _holds_only_weights(checkpoint):
-            checkpoint.replace(run_dir / f"{name}.{uuid4().hex}{PART_SUFFIX}")
-        if any(_holds_weights(path) for path in run_dir.glob("*")):
+        has_config = (run_dir / CONFIG_NAME).exists()
+        leftover = checkpoint if not has_config and _holds_only_weights(checkpoint) else None
+        if any(path != leftover and _holds_weights(path) for path in run_dir.glob("*")):
             raise FileExistsError(f"{run_dir} already holds a run")
+        if leftover:
+            leftover.replace(run_dir / f"{name}.{uuid4().hex}{PART_SUFFIX}")
         part.mkdir()
         save_file(weights, part / WEIGHTS_NAME)
         replace_text(run_dir / CONFIG_NAME, json.dumps(record, indent=2, default=str))
