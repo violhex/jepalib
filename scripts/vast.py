@@ -35,7 +35,8 @@ REPOSITORY = "https://github.com/violhex/jepalib"
 IMAGE = "ghcr.io/astral-sh/uv:python3.14-bookworm"
 WORKSPACE = "/workspace"
 DOWNLOAD_GB = 12.0
-START_TIMEOUT = 20 * 60
+START_TIMEOUT = 12 * 60
+MAX_TRIES = 3
 RECORD_NAME = "rental.json"
 FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
 
@@ -80,14 +81,15 @@ class VastClient(Protocol):
     def attach_ssh(self, instance_id: int, ssh_key: str) -> dict[str, Any]:
         """Let a public key sign in to a machine."""
 
-    def show_instance(self, id: int) -> dict[str, Any] | None:
-        """Return the state of a machine, or None if it does not exist."""
-
     def show_instances(self) -> list[dict[str, Any]]:
         """Return every machine of the account."""
 
     def destroy_instance(self, id: int) -> dict[str, Any]:
         """Delete a machine and its disk, which ends all charges."""
+
+
+class StartError(RuntimeError):
+    """A machine that did not get ready to run the job."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -111,6 +113,7 @@ class Offer:
 
     Attributes:
         id: Identifier of the offer.
+        machine_id: Identifier of the physical machine, which can have several offers.
         gpu: Name of the GPU.
         cores: Number of virtual CPUs.
         country: Location of the machine.
@@ -119,6 +122,7 @@ class Offer:
     """
 
     id: int
+    machine_id: int
     gpu: str
     cores: float
     country: str
@@ -293,7 +297,7 @@ def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list
         limits: What the rental may cost.
 
     Returns:
-        The offers, cheapest first.
+        The best offer of every machine, cheapest first.
     """
     query = (
         f"gpu_name={gpu} num_gpus=1 cpu_arch=amd64 cuda_vers>=13.0 reliability>0.98 "
@@ -304,6 +308,7 @@ def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list
     offers = [
         Offer(
             id=row["id"],
+            machine_id=row["machine_id"],
             gpu=row["gpu_name"],
             cores=row["cpu_cores_effective"],
             country=row.get("geolocation") or "unknown",
@@ -312,8 +317,26 @@ def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list
         )
         for row in client.search_offers(query=query, order="dph_total", storage=float(disk))
     ]
-    affordable = [offer for offer in offers if offer.cost(limits.max_hours) <= limits.max_cost]
-    return sorted(affordable, key=lambda offer: offer.cost(limits.max_hours))
+    best: dict[int, Offer] = {}
+    for offer in sorted(offers, key=lambda offer: offer.cost(limits.max_hours)):
+        if offer.cost(limits.max_hours) <= limits.max_cost:
+            best.setdefault(offer.machine_id, offer)
+    return list(best.values())
+
+
+def find_instance(client: VastClient, instance_id: int) -> dict[str, Any] | None:
+    """Look up a rented machine in the list of all machines.
+
+    Vast.ai does not let every login ask for a single machine.
+
+    Args:
+        client: Vast.ai client.
+        instance_id: Machine to look up.
+
+    Returns:
+        The state of the machine, or None if it is not listed.
+    """
+    return next((row for row in client.show_instances() if row["id"] == instance_id), None)
 
 
 def rent(
@@ -380,7 +403,7 @@ def destroy(client: VastClient, instance_id: int, attempts: int = 10, wait: floa
         except Exception as error:
             logger.warning("could not destroy machine %d yet: %s", instance_id, error)
         try:
-            if all(row["id"] != instance_id for row in client.show_instances()):
+            if find_instance(client, instance_id) is None:
                 logger.info("machine %d is destroyed", instance_id)
                 return
         except Exception as error:
@@ -406,35 +429,38 @@ def connect(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: 
         The connected machine.
 
     Raises:
-        RuntimeError: If the machine fails to start.
-        TimeoutError: If it takes too long.
+        StartError: If the machine fails to start or takes too long.
     """
     give_up_at = min(time.time() + START_TIMEOUT, rental.ends_at)
     status = None
+    problem: object = "it was never listed"
     while time.time() < give_up_at:
         try:
-            row = client.show_instance(rental.instance_id)
+            row = find_instance(client, rental.instance_id)
         except OSError as error:
             logger.warning("could not reach Vast.ai: %s", error)
+            row = None
+        if row is None:
             time.sleep(wait)
             continue
-        if row is None:
-            raise RuntimeError(f"machine {rental.instance_id} no longer exists")
         if row.get("actual_status") != status:
             status = row.get("actual_status")
             logger.info("machine %d is %s", rental.instance_id, status or "being set up")
         if status in FAILED_STATES:
-            raise RuntimeError(f"the machine is {status}: {row.get('status_msg')}")
+            raise StartError(f"the machine is {status}: {row.get('status_msg')}")
+        problem = row.get("status_msg")
         if status == "running":
             machine = Machine(row["ssh_host"], int(row["ssh_port"]), key, run_dir)
             try:
                 machine.run(f"test -f {WORKSPACE}/started")
-            except subprocess.SubprocessError as error:
-                logger.debug("not reachable yet: %s", error)
+            except subprocess.CalledProcessError as error:
+                problem = error.stderr
+            except subprocess.TimeoutExpired as error:
+                problem = error
             else:
                 return machine
         time.sleep(wait)
-    raise TimeoutError(f"machine {rental.instance_id} did not start in time")
+    raise StartError(f"machine {rental.instance_id} did not start in time: {problem}")
 
 
 def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: float = 30.0) -> int:
@@ -455,6 +481,7 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
         The exit code of the job.
 
     Raises:
+        StartError: If the machine does not get ready.
         LookupError: If the machine disappears.
         TimeoutError: If the job runs out of time.
     """
@@ -463,7 +490,7 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
         logger.info("the job is running")
         while time.time() < rental.ends_at:
             try:
-                if client.show_instance(rental.instance_id) is None:
+                if find_instance(client, rental.instance_id) is None:
                     raise LookupError(f"machine {rental.instance_id} no longer exists")
             except OSError as error:
                 logger.warning("could not reach Vast.ai: %s", error)
@@ -622,10 +649,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
     script = startup_script(commit.strip(), args.command, limits.max_hours)
-    rental = rent(client, offers[0], script, public_key, args.disk, args.name, limits.max_hours)
-    (run_dir / RECORD_NAME).write_text(json.dumps(asdict(rental), indent=2), encoding="utf-8")
-    logger.info("rented machine %d", rental.instance_id)
-    return watch(client, rental, args.key, run_dir)
+    for offer in offers[:MAX_TRIES]:
+        rental = rent(client, offer, script, public_key, args.disk, args.name, limits.max_hours)
+        (run_dir / RECORD_NAME).write_text(json.dumps(asdict(rental), indent=2), encoding="utf-8")
+        logger.info("rented machine %d with offer %d", rental.instance_id, offer.id)
+        try:
+            return watch(client, rental, args.key, run_dir)
+        except StartError as error:
+            logger.warning("%s", error)
+    logger.error("no machine started")
+    return 1
 
 
 if __name__ == "__main__":

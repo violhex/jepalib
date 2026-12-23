@@ -26,11 +26,9 @@ class FakeVast:
         self.failed_destroys = failed_destroys
         self.rented = {7}
 
-    def show_instance(self, id: int) -> dict[str, Any]:
-        return {"actual_status": self.status, "ssh_host": "host", "ssh_port": 22}
-
     def show_instances(self) -> list[dict[str, Any]]:
-        return [{"id": id} for id in self.rented]
+        state = {"actual_status": self.status, "ssh_host": "host", "ssh_port": 22}
+        return [state | {"id": id} for id in self.rented]
 
     def destroy_instance(self, id: int) -> dict[str, Any]:
         if self.failed_destroys:
@@ -48,9 +46,10 @@ class FakeVast:
     def search_offers(self, query: str, order: str, storage: float) -> list[dict[str, Any]]:
         offer = {"gpu_name": "RTX 4090", "cpu_cores_effective": 16, "geolocation": None}
         return [
-            offer | {"id": 1, "dph_total": 0.30, "inet_down_cost": 0.05},
-            offer | {"id": 2, "dph_total": 0.40, "inet_down_cost": 0.0},
-            offer | {"id": 3, "dph_total": 0.30, "inet_down_cost": 0.5},
+            offer | {"id": 1, "machine_id": 1, "dph_total": 0.30, "inet_down_cost": 0.05},
+            offer | {"id": 2, "machine_id": 2, "dph_total": 0.40, "inet_down_cost": 0.0},
+            offer | {"id": 3, "machine_id": 3, "dph_total": 0.30, "inet_down_cost": 0.5},
+            offer | {"id": 4, "machine_id": 2, "dph_total": 0.45, "inet_down_cost": 0.0},
         ]
 
 
@@ -73,7 +72,7 @@ def test_failed_start_destroys_the_machine(vast: ModuleType, tmp_path: Path) -> 
 
 def test_timeout_destroys_the_machine(vast: ModuleType, tmp_path: Path) -> None:
     client = FakeVast()
-    with pytest.raises(TimeoutError):
+    with pytest.raises(vast.StartError):
         vast.watch(client, rental(vast, -1), tmp_path / "key", tmp_path)
     assert not client.rented
 
@@ -106,3 +105,28 @@ def test_two_factor_session_is_preferred(
     assert vast.connect_to_vast() is None
     session.write_text("session\n")
     assert vast.connect_to_vast() == "session"
+
+
+def test_next_machine_is_tried_after_a_failed_start(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tried: list[int] = []
+
+    def rent(client: Any, offer: Any, *args: Any) -> Any:
+        tried.append(offer.id)
+        return rental(vast, 60)
+
+    def watch(*args: Any) -> int:
+        if len(tried) == 1:
+            raise vast.StartError("no image")
+        return 0
+
+    client = FakeVast()
+    monkeypatch.setattr(client, "show_user", lambda: {"credit": 5.0}, raising=False)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
+    monkeypatch.setattr(vast, "rent", rent)
+    monkeypatch.setattr(vast, "watch", watch)
+    argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
+    assert vast.main(argv) == 0
+    assert tried == [2, 1]
