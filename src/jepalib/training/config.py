@@ -23,7 +23,7 @@ class TrainingConfig:
     epochs: int = field(default=300, metadata={"help": "Number of epochs"})
     warmup_epochs: int = field(default=15, metadata={"help": "Epochs of linear LR warmup"})
     per_gpu_batch_size: int = field(
-        default=512, metadata={"help": "Images per process and optimizer step"}
+        default=512, metadata={"help": "Samples per process and optimizer step"}
     )
     gradient_accumulation_steps: int = field(
         default=1, metadata={"help": "Batches that each optimizer step is split into"}
@@ -38,6 +38,11 @@ class TrainingConfig:
         default=0.4, metadata={"help": "Weight decay at the end of training"}
     )
     max_grad_norm: float = field(default=1.0, metadata={"help": "Gradient norm limit"})
+
+    schedule_scale: float = field(
+        default=1.0,
+        metadata={"help": "Length of the LR, weight decay, and EMA schedules, relative to the run"},
+    )
 
     save_checkpoint_interval: int = field(
         default=10, metadata={"help": "Epochs between checkpoints"}
@@ -55,12 +60,14 @@ class TrainingConfig:
     )
 
     def __post_init__(self) -> None:
-        """Validate the step counts."""
+        """Validate the step counts and the schedule length."""
         for name in ("epochs", "gradient_accumulation_steps", "save_checkpoint_interval"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
         if self.warmup_epochs < 0:
             raise ValueError(f"warmup_epochs must not be negative, got {self.warmup_epochs}")
+        if self.schedule_scale < 1.0:
+            raise ValueError(f"schedule_scale must be at least 1, got {self.schedule_scale}")
         if self.per_gpu_batch_size < self.gradient_accumulation_steps:
             raise ValueError(
                 f"per_gpu_batch_size ({self.per_gpu_batch_size}) must be at least "

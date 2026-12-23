@@ -17,7 +17,7 @@ def learning_rate_at(
     Args:
         step: Current optimizer step.
         warmup_steps: Number of linear warmup steps.
-        total_steps: Number of optimizer steps in the whole run.
+        total_steps: Number of optimizer steps in the whole schedule.
         start_lr: Learning rate at the start of warmup.
         peak_lr: Learning rate at the end of warmup.
         final_lr: Learning rate at the end of cosine decay.
@@ -38,7 +38,7 @@ def weight_decay_at(step: int, *, total_steps: int, start: float, final: float) 
 
     Args:
         step: Current optimizer step.
-        total_steps: Number of optimizer steps in the whole run.
+        total_steps: Number of optimizer steps in the whole schedule.
         start: Weight decay at the first step.
         final: Weight decay at the last step.
 

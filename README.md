@@ -1,22 +1,24 @@
 # jepalib
 
-JEPA variants in one PyTorch package. Train, run and compare them the same way. I-JEPA and LeJEPA so far, more to come.
+JEPA variants in one PyTorch package. Train, run and compare them the same way. I-JEPA, LeJEPA and V-JEPA so far, more to come.
 
 The idea behind all of them: show the model part of the input, and have it match the *representation* of what it did not see. No pixel reconstruction, no negative pairs, no labels.
 
-The easy way to cheat is to map everything to the same vector (collapse), so every variant needs something that prevents it. That is where these two differ:
+The easy way to cheat is to map everything to the same vector (collapse), so every variant needs something that prevents it. That is where these differ most:
 
 | Variant | What it predicts | What prevents collapse |
 | --- | --- | --- |
 | `ijepa` | hidden blocks of an image, from one visible block | a slow moving average (EMA) target encoder |
+| `vjepa` | regions of a video that are hidden in every frame, from the rest | the same EMA target encoder |
 | `lejepa` | the mean embedding of the large crops, from every crop | SIGReg, a loss that pushes embeddings toward a Gaussian |
 
 ## Status
 
-v0.1.0. Tested on CPU only, no GPU or full ImageNet run yet, so there are no results to report. LeJEPA also got a 12 epoch run on 2,500 Imagenette images, just to see that it does not collapse.
+v0.1.0. Tested on CPU only, no GPU or full ImageNet run yet, so there are no results to report. LeJEPA also got a 12 epoch run on 2,500 Imagenette images, just to see that it does not collapse. V-JEPA has only seen generated clips and a few fake videos, no real ones.
 
 - [x] I-JEPA
 - [x] LeJEPA
+- [x] V-JEPA
 - [x] Pick a variant by name
 - [x] k-NN evaluation
 - [x] Sweeps with Ray Tune + Optuna
@@ -31,7 +33,7 @@ Needs Python 3.14+ and [uv](https://docs.astral.sh/uv/).
 uv sync
 ```
 
-Optional extras: `uv sync --extra tune` for sweeps, `--extra wandb` or `--extra mlflow` for tracking.
+Optional extras: `uv sync --extra tune` for sweeps, `--extra video` for V-JEPA on video files, `--extra wandb` or `--extra mlflow` for tracking.
 
 ## Using a model
 
@@ -90,6 +92,35 @@ uv run accelerate launch -m jepalib train lejepa \
 - Watch `embedding_std` in the progress bar. It should head toward 1. Near 0 means collapse, even if the loss looks great.
 - The learning rate and weight decay defaults are different from I-JEPA's. In Python, pass them along with `TrainingConfig(..., **jepalib.get_recipe("lejepa").training_defaults)`.
 
+### V-JEPA
+
+Needs `uv sync --extra video` and [FFmpeg](https://ffmpeg.org/download.html) 4 to 9. On Windows, get a build with "shared" in its name. `--path_to_data` works the same way, just with videos in the class folders.
+
+```bash
+uv run accelerate launch --mixed_precision bf16 -m jepalib train vjepa \
+    --experiment_name       "vjepa_vits" \
+    --path_to_data          "/path/to/videos" \
+    --working_directory     "work_dir" \
+    --img_size              128 \
+    --encoder_embed_dim     384 \
+    --encoder_num_heads     6 \
+    --per_gpu_batch_size    32
+```
+
+- The defaults are ViT-B/16 on 16 frames at 224x224, which needs about 0.9 GB per clip. The command above should fit on a 12 GB card. Both numbers are estimates, nothing here has run on a GPU yet.
+- A clip is every 4th frame of the video (`--frame_stride`). Videos that are too short repeat their last frame.
+- Shrink the videos to roughly the training size first, or decoding will hold back the GPU.
+- Watch `target_std` in the progress bar. Near 0 means collapse, and the loss will look great when that happens.
+- `short_range_hidden` and `long_range_hidden` are how much of the video each mask hides. The paper says about 90%, but its own settings give about 63% and 81% on a 14x14 grid.
+- `--schedule_scale` is 1.25 here, like in the paper: the schedules are stretched, so training stops before they finish.
+- The 3e-4 learning rate is a guess for small batches. The paper used 6.25e-4 with 3,072 clips per batch.
+
+`benchmarks/moving_squares.py` checks that it learns motion, without any dataset. It trains on clips of one drifting square, with and without the EMA target encoder, then tries to read the direction from the features. Start with `--time_only` to see how long it would take.
+
+```bash
+uv run accelerate launch --mixed_precision bf16 benchmarks/moving_squares.py --time_only
+```
+
 ## Evaluating
 
 k-NN accuracy on frozen features. Needs a validation folder with the same classes, `val/` by default.
@@ -97,6 +128,8 @@ k-NN accuracy on frozen features. Needs a validation folder with the same classe
 ```bash
 uv run jepalib evaluate work_dir/ijepa_vitb/checkpoint_299 --path_to_data "/path/to/ImageNet"
 ```
+
+For V-JEPA add something like `--eval_batch_size 32`, since a clip is 16 images. k-NN averages all tokens, and the paper shows that V-JEPA does a lot better with a small trained probe on top (73.7% against 56.7% on Kinetics-400). That probe is not in here yet, so k-NN will make it look worse than it is.
 
 ## Sweeps
 
@@ -120,20 +153,21 @@ The ranking uses the validation labels, so report final numbers on images the sw
 | --- | --- |
 | `base.py` | `JEPAModel` and `Recipe`, what every variant has to provide |
 | `registry.py` | `create`, `list_variants`, `register` |
-| `nn/` | Vision Transformer and its parts, EMA target, SIGReg |
-| `data/` | image transforms |
+| `nn/` | image and video Transformers and their parts, predictor, EMA target, SIGReg |
+| `data/` | image and video transforms, video reading |
 | `training/` | config, schedules, training loop, checkpoints |
 | `evaluation/` | k-NN |
 | `tuning/` | sweeps |
 | `variants/ijepa/` | config, masking, model, recipe |
 | `variants/lejepa/` | config, crops, model, recipe |
+| `variants/vjepa/` | config, masking, model, recipe |
 
-The training loop knows nothing about the variants. It asks the model for a loss, takes a step, then calls `on_step_end`. That is where I-JEPA updates its EMA target encoder, and LeJEPA moves on to new random directions.
+The training loop knows nothing about the variants. It asks the model for a loss, takes a step, then calls `on_step_end`. That is where I-JEPA and V-JEPA update their EMA target encoder, and LeJEPA moves on to new random directions.
 
 ## Adding a variant
 
 1. Write the model as a `JEPAModel`: `forward` returns the loss, `encode` returns features, `trainable_parameters` lists what the optimizer gets.
-2. Write a `Recipe`: its name, config, dataset, collate function and flags. Set `training_defaults` if the usual learning rate or weight decay does not fit.
+2. Write a `Recipe`: its name, config, training and evaluation datasets, collate function and flags. Set `training_defaults` if the usual learning rate or weight decay does not fit.
 3. Call `jepalib.register(MyRecipe())`.
 
 It then works with `create`, `train`, `evaluate` and `sweep`. `variants/lejepa/` is the simplest one to copy from.
@@ -152,6 +186,8 @@ uv run pytest
 The I-JEPA code closely follows Priyam Mazumdar's [PyTorch-Adventures](https://github.com/priyammaz/PyTorch-Adventures/tree/main/PyTorch%20for%20Computer%20Vision/JEPA). It is MIT licensed, the notice is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 The LeJEPA code is written from the paper, not from the official repository, which is non-commercial (CC BY-NC 4.0). The crop, augmentation and optimizer settings are the ones in its README.
+
+The V-JEPA code is also written from the paper, for the same reason. It reuses the I-JEPA predictor.
 
 ## Sources
 

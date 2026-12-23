@@ -167,7 +167,7 @@ def init_weights(module: nn.Module) -> None:
     Args:
         module: Submodule to initialize in place.
     """
-    if isinstance(module, (nn.Linear, nn.Conv2d)):
+    if isinstance(module, (nn.Linear, nn.Conv2d, nn.Conv3d)):
         nn.init.trunc_normal_(module.weight, std=0.02)
         if module.bias is not None:
             nn.init.zeros_(module.bias)

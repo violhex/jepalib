@@ -1,6 +1,7 @@
 import logging
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -30,11 +31,21 @@ def test_learning_rate_schedule() -> None:
     assert at(110) == pytest.approx(0.01)
 
 
+def test_schedules_can_be_longer_than_the_run() -> None:
+    with pytest.raises(ValueError, match="schedule_scale"):
+        TrainingConfig(
+            experiment_name="a",
+            path_to_data=Path("b"),
+            working_directory=Path("c"),
+            schedule_scale=0.5,
+        )
+
+
 def test_weight_decay_schedule() -> None:
     assert weight_decay_at(5, total_steps=10, start=0.0, final=0.4) == pytest.approx(0.2)
 
 
-@pytest.mark.parametrize("variant", ["ijepa", "lejepa"])
+@pytest.mark.parametrize("variant", ["ijepa", "lejepa", "vjepa"])
 def test_flag_defaults_match_the_config(variant: str) -> None:
     args = build_parser().parse_args(
         [

@@ -150,7 +150,8 @@ def _evaluate(args: Namespace) -> None:
     model.to("cuda" if torch.cuda.is_available() else "cpu")
     result = evaluate_knn(
         model,
-        recipe.build_eval_transform(model_config),
+        recipe,
+        model_config,
         args.path_to_data,
         config_from_args(KNNConfig, args),
         num_workers=args.num_workers,
