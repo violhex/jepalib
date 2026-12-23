@@ -3,6 +3,7 @@
 #
 # Usage: scripts/score.sh
 # Every run folder in $UPLOAD_DIR needs its config.json and checkpoint folders.
+# Logs land in $RESULTS_DIR/runs/<run>/<checkpoint>/.
 set -euo pipefail
 
 results=${RESULTS_DIR:-results}
@@ -19,10 +20,11 @@ if ((workers > 24)); then workers=24; fi
 
 for weights in "$UPLOAD_DIR"/*/*/model.safetensors; do
     checkpoint=$(dirname "$weights")
-    name=$(basename "$(dirname "$checkpoint")")_$(basename "$checkpoint")
+    logs="$results/runs/$(basename "$(dirname "$checkpoint")")/$(basename "$checkpoint")"
+    mkdir -p "$logs"
     uv run --no-sync jepalib evaluate "$checkpoint" --path_to_data "$data" \
-        --num_workers "$workers" 2>&1 | tee "$results/${name}_default.log"
+        --num_workers "$workers" 2>&1 | tee "$logs/default.log"
     uv run --no-sync jepalib evaluate "$checkpoint" --path_to_data "$data" \
         --num_workers "$workers" --train_images_per_class 2000 --val_images_per_class 1000 \
-        2>&1 | tee "$results/${name}_all.log"
+        2>&1 | tee "$logs/all.log"
 done

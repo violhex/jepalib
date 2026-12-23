@@ -43,12 +43,10 @@ esac
     return tmp_path / "reported results"
 
 
-def assert_evaluations(
-    results: Path, label: str, checkpoint: str, default_suffix: str = ""
-) -> None:
+def assert_evaluations(default_log: Path, all_log: Path, checkpoint: str) -> None:
     default = [checkpoint, "--path_to_data", DATA, "--num_workers", "24"]
-    assert (results / f"{label}{default_suffix}.log").read_text().splitlines() == default
-    assert (results / f"{label}_all.log").read_text().splitlines() == [
+    assert default_log.read_text().splitlines() == default
+    assert all_log.read_text().splitlines() == [
         *default,
         "--train_images_per_class",
         "2000",
@@ -70,8 +68,9 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
             archive.addfile(directory)
 
     monkeypatch.setenv("UPLOAD_DIR", "uploaded models")
-    for seed in ("seed0", "seed1"):
-        checkpoint = tmp_path / "uploaded models" / seed / "last"
+    checkpoints = ("run_a/last", "run/a_last")
+    for name in checkpoints:
+        checkpoint = tmp_path / "uploaded models" / name
         checkpoint.mkdir(parents=True)
         (checkpoint / "model.safetensors").touch()
 
@@ -83,8 +82,9 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
     else:
         assert curl_args.read_text().splitlines()[-1].endswith("/imagenette2-320.tgz")
     assert (commands / "dataset.json").read_text().strip() == '{"dataset":"imagenette2-320"}'
-    for seed in ("seed0", "seed1"):
-        assert_evaluations(commands, f"{seed}_last", f"uploaded models/{seed}/last", "_default")
+    for name in checkpoints:
+        logs = commands / "runs" / name
+        assert_evaluations(logs / "default.log", logs / "all.log", f"uploaded models/{name}")
 
 
 def test_imagenette_scores_before_and_after_training(tmp_path: Path, commands: Path) -> None:
@@ -101,6 +101,12 @@ def test_imagenette_scores_before_and_after_training(tmp_path: Path, commands: P
     assert not (tmp_path / "curl.args").exists()
     assert (commands / "dataset.json").read_text().strip() == '{"dataset":"imagenette2-320"}'
     assert_evaluations(
-        commands, "lejepa_seed7_untrained", "work_dir/lejepa_seed7_untrained/initial"
+        commands / "lejepa_seed7_untrained.log",
+        commands / "lejepa_seed7_untrained_all.log",
+        "work_dir/lejepa_seed7_untrained/initial",
     )
-    assert_evaluations(commands, "lejepa_seed7_eval", "work_dir/lejepa_seed7/checkpoint_1")
+    assert_evaluations(
+        commands / "lejepa_seed7_eval.log",
+        commands / "lejepa_seed7_eval_all.log",
+        "work_dir/lejepa_seed7/checkpoint_1",
+    )

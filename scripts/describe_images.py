@@ -29,7 +29,11 @@ def describe(root: Path) -> dict[str, object]:
     """
     summary: dict[str, object] = {"dataset": root.resolve().name}
     for split in sorted(path for path in root.iterdir() if path.is_dir()):
-        files = sorted(path for path in split.glob("*/*") if path.suffix.lower() in IMG_EXTENSIONS)
+        files = sorted(
+            path
+            for path in split.glob("*/*")
+            if path.is_file() and path.suffix.lower() in IMG_EXTENSIONS
+        )
         sides = []
         for path in files[:: max(1, len(files) // SAMPLE)]:
             with Image.open(path) as image:

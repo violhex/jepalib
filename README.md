@@ -432,13 +432,20 @@ A study answers one question, like "does tuning beat the published settings?", i
 
 Everything is decided in `studies/<name>/plan.json` before the first run: the question, the result I expect and what would prove me wrong, the arms, the metric, the smallest gain that matters, trials, seeds, and what each step may cost.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5c6e1790f668c946c7987efc24f7de8456e24f210475102950c9154840500ade -->
+
 ```bash
 uv run jepalib study status studies/my-study
 uv run --no-project scripts/vast.py run --name my_sweep --study studies/my-study --step sweep
 uv run jepalib study add studies/my-study sweep vast_runs/my_sweep/results/sweep.json
 uv run --no-project scripts/vast.py run --name again --study studies/my-study --step rescore --upload my_models
+uv run jepalib study add studies/my-study rescore vast_runs/again/results/rescore.json
 uv run jepalib study report studies/my-study
 ```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 - The status is worked out from the evidence files every time, there is no flag to set by hand. Change the plan, the code or an earlier step, and everything after it is open again.
 - `vast.py` rents nothing for a step that may not start. Command, hours and cost come from the plan.

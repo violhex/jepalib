@@ -11,11 +11,13 @@ from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from statistics import fmean
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import torch
 from accelerate.utils import set_seed
 from safetensors.torch import load_file
+from torchvision.datasets.folder import IMG_EXTENSIONS
 
 from jepalib.base import JEPAModel, Recipe
 from jepalib.evaluation import (
@@ -85,7 +87,17 @@ def run_step(
 
     def save() -> None:
         """Write the evidence collected so far."""
-        path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+        draft = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=output, delete=False
+            ) as temporary:
+                draft = Path(temporary.name)
+                json.dump(evidence, temporary, indent=2)
+            draft.replace(path)
+        finally:
+            if draft is not None:
+                draft.unlink(missing_ok=True)
 
     def configure_arm(arm: Arm) -> tuple[Recipe[Any], Any, TrainingConfig]:
         """Build the configurations of an arm with the folders of this step."""
@@ -174,7 +186,11 @@ def describe_data(root: Path) -> dict[str, Any]:
     digest = hashlib.sha256()
     images: dict[str, int] = {}
     for split in sorted(path for path in root.iterdir() if path.is_dir()):
-        files = sorted(path for path in split.glob("*/*") if path.is_file())
+        files = sorted(
+            path
+            for path in split.glob("*/*")
+            if path.is_file() and path.suffix.lower() in IMG_EXTENSIONS
+        )
         images[split.name] = len(files)
         for path in files:
             name = path.relative_to(root).as_posix()
