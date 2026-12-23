@@ -98,7 +98,7 @@ I checked every variant against its paper, the official settings and, for I-JEPA
 | Warmup | 15 epochs | 40 epochs | 1 epoch |
 | Stochastic depth | none | none | 0.1 |
 | First step of the learning rate and weight decay schedules | one step in | one step in | at the start |
-| Starting weights | 0.02 in every layer | same | same |
+| Spread of the starting weights in the Transformer (linear and convolution layers) | 0.02, the same at every depth | same | same |
 
 The last two rows were wrong for I-JEPA until I trained it next to [Meta's own code](#next-to-metas-code). Meta's model file shrinks the starting weights of deeper layers, but its training script then sets them all again, so the shrinking never happens. I had copied the first part and missed the second. V-JEPA's script does the same, and `timm`, which LeJEPA uses, doesn't shrink them by default.
 

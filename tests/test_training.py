@@ -141,16 +141,23 @@ def test_trainer_gives_all_batches_of_a_step_the_same_mask_size(
     tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seeds: list[int] = []
-    sample = IJEPAMaskSampler.sample
+    sizes: list[tuple[int, int]] = []
+    sample, sample_size = IJEPAMaskSampler.sample, IJEPAMaskSampler._sample_block_size
 
     def watch(
         self: IJEPAMaskSampler, batch_size: int, size_generator: torch.Generator | None = None
     ) -> PatchMasks:
         assert size_generator is not None
         seeds.append(size_generator.initial_seed())
+        torch.manual_seed(len(seeds))
         return sample(self, batch_size, size_generator)
 
+    def watch_size(self: IJEPAMaskSampler, *args: Any) -> tuple[int, int]:
+        sizes.append(sample_size(self, *args))
+        return sizes[-1]
+
     monkeypatch.setattr(IJEPAMaskSampler, "sample", watch)
+    monkeypatch.setattr(IJEPAMaskSampler, "_sample_block_size", watch_size)
     config = replace(training_config, gradient_accumulation_steps=2, num_workers=0)
     trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
     trainer.fit()
@@ -162,6 +169,9 @@ def test_trainer_gives_all_batches_of_a_step_the_same_mask_size(
     ]
     assert batches > 1
     assert seeds == expected
+    pairs = list(zip(sizes[::2], sizes[1::2], strict=True))
+    assert len(set(pairs)) > 1
+    assert all(len({pairs[i] for i, s in enumerate(seeds) if s == seed}) == 1 for seed in seeds)
 
 
 def test_weight_decay_skips_biases_and_norms(

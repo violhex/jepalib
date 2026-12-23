@@ -115,13 +115,14 @@ def link_images(data: Path, folder: Path, count: int) -> None:
         folder: Folder to create, laid out in the same way.
         count: Number of images, spread evenly over the classes.
     """
-    samples = ImageFolder(data / "train").samples
+    train = data / "train"
+    samples = ImageFolder(train).samples
     count = min(count, len(samples))
     for index in range(count):
-        image = Path(samples[index * len(samples) // count][0]).resolve()
-        link = folder / "train" / image.parent.name / image.name
+        image = Path(samples[index * len(samples) // count][0])
+        link = folder / "train" / image.relative_to(train)
         link.parent.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(image)
+        link.symlink_to(image.resolve())
 
 
 def import_official(source: Path, name: str) -> Any:

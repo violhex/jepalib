@@ -123,6 +123,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--val_images", type=int, default=1000, help="Per class, for the probes")
     args = parser.parse_args(argv)
     configure_logging()
+    if len(set(args.seeds)) < len(args.seeds):
+        parser.error("--seeds must all be different")
     if torch.cuda.is_available():
         os.environ["ACCELERATE_MIXED_PRECISION"] = "bf16"
 
@@ -131,50 +133,61 @@ def main(argv: Sequence[str] | None = None) -> None:
         "images": digest_images(args.data),
         "meta_code": digest_code(args.source / "src"),
         "jepalib_code": digest_code(),
+        "scripts": digest_code(Path(__file__).parent),
     }
     samples = {
         "train_images_per_class": args.train_images,
         "val_images_per_class": args.val_images,
     }
+    records = {
+        (code, seed): {**settings, **samples, "code": code, "seed": seed}
+        for seed in args.seeds
+        for code in CODES
+    }
+    finished = {
+        run: json.loads(path.read_text())
+        for run in records
+        if (path := locate_scores(args.output, *run)).exists()
+    }
+    for run, saved in finished.items():
+        if saved["run"] != records[run]:
+            raise ValueError(
+                f"{locate_scores(args.output, *run)} comes from other settings, images or code, "
+                "use a new folder"
+            )
+
     scores: dict[str, list[dict[str, float]]] = {code: [] for code in CODES}
     untrained = score(
         build_untrained(args.source, args.model), args.data, args.num_workers, samples
     )
     logger.info("untrained: %s", untrained)
-    for seed in args.seeds:
-        for code in CODES:
-            config = TrainingConfig(
-                experiment_name=f"{code}_seed{seed}",
-                path_to_data=args.data,
-                working_directory=args.output,
-                epochs=args.epochs,
-                per_gpu_batch_size=args.batch_size,
-                num_workers=args.num_workers,
-                save_checkpoint_interval=args.epochs,
-                seed=seed,
-            )
-            path = args.output / f"{config.experiment_name}.json"
-            record = {**settings, **samples, "code": code, "seed": seed}
-            if path.exists():
-                saved = json.loads(path.read_text())
-                if saved["run"] != record:
-                    raise ValueError(
-                        f"{path} comes from other settings, images or code, use a new folder"
-                    )
-                scores[code].append(saved["scores"])
-                continue
+    for (code, seed), record in records.items():
+        if (code, seed) in finished:
+            scores[code].append(finished[code, seed]["scores"])
+            continue
 
-            if code == "meta":
-                model = train_official(args.source, config, args.model)
-            else:
-                model_config = load_config(args.output / f"meta_seed{seed}")
-                model = cast(IJEPA, train(IJEPARecipe(), model_config, config))
-            result = score(model, args.data, args.num_workers, samples)
-            logger.info("%s, seed %d: %s", code, seed, result)
-            unfinished = path.with_suffix(".part")
-            unfinished.write_text(json.dumps({"run": record, "scores": result}, indent=2))
-            unfinished.replace(path)
-            scores[code].append(result)
+        path = locate_scores(args.output, code, seed)
+        config = TrainingConfig(
+            experiment_name=path.stem,
+            path_to_data=args.data,
+            working_directory=args.output,
+            epochs=args.epochs,
+            per_gpu_batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            save_checkpoint_interval=args.epochs,
+            seed=seed,
+        )
+        if code == "meta":
+            model = train_official(args.source, config, args.model)
+        else:
+            model_config = load_config(args.output / f"meta_seed{seed}")
+            model = cast(IJEPA, train(IJEPARecipe(), model_config, config))
+        result = score(model, args.data, args.num_workers, samples)
+        logger.info("%s, seed %d: %s", code, seed, result)
+        unfinished = path.with_suffix(".part")
+        unfinished.write_text(json.dumps({"run": record, "scores": result}, indent=2))
+        unfinished.replace(path)
+        scores[code].append(result)
 
     for probe in ("knn", "linear"):
         columns = {code: [100 * run[probe] for run in scores[code]] for code in CODES}
@@ -183,6 +196,20 @@ def main(argv: Sequence[str] | None = None) -> None:
             logger.info("%s, %s: %.1f%% (seeds vary by %.1f)", probe, code, fmean(values), spread)
         gap = fmean(columns["jepalib"]) - fmean(columns["meta"])
         logger.info("%s: jepalib is %+.1f points from Meta's code", probe, gap)
+
+
+def locate_scores(folder: Path, code: str, seed: int) -> Path:
+    """Name the file that holds the scores of a finished run.
+
+    Args:
+        folder: Folder of all runs.
+        code: Which code trained the model, one of CODES.
+        seed: Seed of the run.
+
+    Returns:
+        The path of the file.
+    """
+    return folder / f"{code}_seed{seed}.json"
 
 
 def build_untrained(source: Path, model: str) -> IJEPA:
