@@ -5,7 +5,7 @@ checks look for the mistakes that show within a few steps.
 """
 
 import copy
-from collections.abc import Sequence
+from collections.abc import Iterable
 from typing import Any
 
 import torch
@@ -14,7 +14,8 @@ from torch.utils.flop_counter import FlopCounterMode
 
 from jepalib.base import JEPAModel
 
-STEPS = 2
+MIN_STEPS = 2
+COST_IMAGES = 4096
 
 
 class PreflightError(RuntimeError):
@@ -22,7 +23,11 @@ class PreflightError(RuntimeError):
 
 
 def run_preflight(
-    model: JEPAModel, batches: Sequence[Any], batch_size: int, image_size: int
+    model: JEPAModel,
+    batches: Iterable[Any],
+    batch_size: int,
+    image_size: int,
+    steps: int | None = None,
 ) -> float:
     """Train a copy of a model for a few steps and check that every part takes part.
 
@@ -31,6 +36,7 @@ def run_preflight(
         batches: Training batches on the device of the model, one per step.
         batch_size: Number of images in each batch.
         image_size: Height and width of the encoder input in pixels.
+        steps: Number of batches, or None to load them all and count them.
 
     Returns:
         Floating point operations of the forward and backward pass per image.
@@ -39,6 +45,9 @@ def run_preflight(
         PreflightError: If the encoder ignores part of the image, the loss is not finite, a
             parameter gets no gradient, or training does not change the evaluated encoder.
     """
+    if steps is None:
+        batches = list(batches)
+        steps = len(batches)
     model = copy.deepcopy(model)
     device = next(model.parameters()).device
     generator = torch.Generator().manual_seed(0)
@@ -65,7 +74,7 @@ def run_preflight(
             if parameter.grad is not None and parameter.grad.count_nonzero() > 0:
                 reached[index] = True
         optimizer.step()
-        model.on_step_end(step, len(batches))
+        model.on_step_end(step, steps)
 
     idle = [
         names.get(id(parameter), "unnamed")
@@ -80,7 +89,7 @@ def run_preflight(
     if torch.equal(before, _encode(model, images)):
         raise PreflightError("training does not change the encoder that is evaluated")
 
-    return flops / (batch_size * len(batches))
+    return flops / (batch_size * steps)
 
 
 def check_attention(model: JEPAModel, images: Tensor) -> None:

@@ -12,6 +12,7 @@ from typing import Any, get_args, get_type_hints
 import torch
 
 from jepalib.benchmark import PROTOCOLS, Protocol, compare, find_results, run_benchmark
+from jepalib.benchmark.runner import RESULT_NAME, read_result
 from jepalib.data.prepare import prepare_images
 from jepalib.evaluation import (
     AttentiveProbeConfig,
@@ -196,6 +197,14 @@ def _add_benchmark_variant(
     variant = variants.add_parser(name, parents=[logging_options], help=recipe.summary)
     add_config_arguments(variant, TrainingConfig, skip=PROTOCOL_FIELDS)
     recipe.add_arguments(variant)
+    variant.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        choices=protocol.seeds,
+        default=protocol.seeds,
+        help="Seeds to run now, all of the protocol by default",
+    )
     variant.set_defaults(
         **recipe.training_defaults, **protocol.variant_flags, **protocol.adapted_flags(name)
     )
@@ -210,7 +219,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     Args:
         argv: Arguments, or None to read them from the process.
     """
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "benchmark" and len(args.seeds) != len(set(args.seeds)):
+        parser.error("--seeds must be unique")
     if args.command == "list":
         for name in list_variants():
             print(f"{name}: {get_recipe(name).summary}")
@@ -242,8 +254,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "train":
         train(recipe, model_config, training_config)
     elif args.command == "benchmark":
-        results = run_benchmark(recipe, model_config, training_config, PROTOCOLS[args.protocol])
-        print(compare(results))
+        protocol = PROTOCOLS[args.protocol]
+        run_benchmark(recipe, model_config, training_config, protocol, args.seeds)
+        finished = sorted(training_config.run_dir.glob(f"seed_*/{RESULT_NAME}"))
+        print(compare([read_result(path) for path in finished]))
     else:
         sweep(
             recipe,

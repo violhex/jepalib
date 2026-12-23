@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from statistics import fmean, stdev
 
+from jepalib.benchmark.protocol import PROTOCOLS
 from jepalib.benchmark.runner import RESULT_NAME, SeedResult, read_result
 
 ACCURACIES = {"k-NN": "knn_top1", "linear": "linear_top1", "attentive": "attentive_top1"}
@@ -35,18 +36,25 @@ def compare(results: Sequence[SeedResult]) -> str:
     """Put comparable results in one table.
 
     A trained encoder must beat its own untrained start with every scorer and every seed.
-    Otherwise it is marked, because its other numbers say nothing about the method.
+    Otherwise it is marked, because its other numbers say nothing about the method. A run that lacks
+    seeds of its protocol is marked as unfinished, and one from an older file, which does not name
+    them, as unknown.
+
+    The seeds of one run can come from several machines. So results with the same run name and
+    variant count as one run, even from different folders, as long as their seeds differ and their
+    settings and training lengths match.
 
     Args:
         results: Results of one or more runs.
 
     Returns:
-        A Markdown table with the mean and sample standard deviation over seeds, and a note if the
-        results come from different versions of the code.
+        A Markdown table with the mean and sample standard deviation over seeds, in alphabetical
+        order. Notes say what a comparison of variants does not show, and whether the results come
+        from different versions of the code.
 
     Raises:
-        ValueError: If the results come from different protocols or datasets, or if a seed of a run
-            appears twice.
+        ValueError: If the results come from different protocols or datasets, or if a run holds
+            a seed twice or mixes settings or training lengths.
     """
     conditions = {(result.protocol_digest, result.dataset_fingerprint) for result in results}
     if len(conditions) != 1:
@@ -66,6 +74,10 @@ def compare(results: Sequence[SeedResult]) -> str:
     for (run_name, variant), seeds in sorted(runs.items()):
         if len({result.seed for result in seeds}) != len(seeds):
             raise ValueError(f"run {run_name} holds the same seed twice")
+        if len({result.settings_digest for result in seeds}) != 1:
+            raise ValueError(f"run {run_name} mixes results of different settings")
+        if len({result.epochs for result in seeds}) != 1:
+            raise ValueError(f"run {run_name} mixes results of different training lengths")
         for stage in ("untrained", "trained"):
             scores = [getattr(result, stage) for result in seeds]
             cells = [
@@ -80,6 +92,12 @@ def compare(results: Sequence[SeedResult]) -> str:
                 f"| {run_name} ({stage}) | {variant} | {len(seeds)} | {epochs} | "
                 f"{' | '.join(cells)} | {verdict} |"
             )
+    if len({result.variant for result in results}) > 1:
+        lines += [
+            "",
+            "Note: these scores hold for this encoder size, compute budget, and dataset. "
+            "They do not rank the methods.",
+        ]
     if len({result.code_digest for result in results}) > 1:
         lines += ["", "Note: the code of jepalib changed between these runs."]
     return "\n".join(lines)
@@ -88,11 +106,15 @@ def compare(results: Sequence[SeedResult]) -> str:
 def _verdict(results: Sequence[SeedResult]) -> str:
     """Say whether training helped with every scorer and every seed.
 
+    A protocol can get more seeds after a run, so its own list counts too, not only the ones in the
+    results.
+
     Args:
         results: Results of one run.
 
     Returns:
-        Either "yes", or "no" with the scorers that disagree.
+        "no" with the scorers that disagree, or else "yes", unless seeds of the protocol are missing
+        or not known.
     """
     failed = [
         label
@@ -101,7 +123,15 @@ def _verdict(results: Sequence[SeedResult]) -> str:
             getattr(result.trained, name) <= getattr(result.untrained, name) for result in results
         )
     ]
-    return f"no ({', '.join(failed)})" if failed else "yes"
+    if failed:
+        return f"no ({', '.join(failed)})"
+    protocol = PROTOCOLS.get(results[0].protocol)
+    planned = {seed for result in results for seed in result.planned_seeds or ()}
+    if protocol is not None and protocol.digest == results[0].protocol_digest:
+        planned |= set(protocol.seeds)
+    elif any(result.planned_seeds is None for result in results):
+        return "seeds unknown"
+    return "yes" if planned <= {result.seed for result in results} else "not all seeds yet"
 
 
 def _summarize(values: Sequence[float], unit: str = "") -> str:
