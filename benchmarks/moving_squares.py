@@ -6,7 +6,8 @@ with the untrained encoder.
 
 Results and the latest checkpoint go to the working directory, so the same command continues after
 an interruption. The checkpoint is one of two archives that are overwritten in turn, which keeps an
-intact one if a write is cut off.
+intact one if a write is cut off. The weights of every finished V-JEPA stay, for
+inspect_vjepa.py.
 
     uv run accelerate launch --mixed_precision bf16 benchmarks/moving_squares.py --time_only
     uv run accelerate launch --mixed_precision bf16 benchmarks/moving_squares.py
@@ -34,7 +35,12 @@ from jepalib.evaluation import score_knn
 from jepalib.logs import configure_logging
 from jepalib.nn import EMATarget, TransformerConfig
 from jepalib.training import EpochResult, TrainingConfig, train
-from jepalib.training.checkpoints import CONFIG_NAME, checkpoint_epoch, checkpoint_name
+from jepalib.training.checkpoints import (
+    CONFIG_NAME,
+    checkpoint_epoch,
+    checkpoint_name,
+    save_model,
+)
 from jepalib.variants.vjepa import VJEPA, VJEPAConfig, VJEPARecipe
 
 logger = logging.getLogger("jepalib.moving_squares")
@@ -195,16 +201,17 @@ class UnguardedVJEPA(VJEPA):
         return self.context_encoder(clips)
 
     @override
-    def encode(self, images: Tensor) -> Tensor:
+    def encode(self, images: Tensor, num_layers: int = 1) -> Tensor:
         """Encode complete clips with the encoder that is being trained.
 
         Args:
             images: Clips with shape (B, C, T, H, W).
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
 
         Returns:
-            Token representations with shape (B, N, D).
+            Token representations with shape (B, N, num_layers * D).
         """
-        return self.context_encoder(images)
+        return self.context_encoder(images, num_layers=num_layers)
 
 
 class MovingSquaresRecipe(VJEPARecipe):
@@ -543,6 +550,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             per_gpu_batch_size=args.batch_size,
             learning_rate=preset.learning_rate,
             final_weight_decay=preset.final_weight_decay,
+            max_grad_norm=10.0,
             schedule_scale=1.25,
             save_checkpoint_interval=1,
             num_workers=args.num_workers,
@@ -569,6 +577,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 run_config = replace(config, experiment_name=f"{name}_{seed}", seed=seed)
                 recipe = MovingSquaresRecipe(clips_per_epoch, guarded)
                 model = train_resumable(folder, recipe, preset.model, run_config)
+                weights_dir = folder / f"{name}_{seed}"
+                if guarded and not (weights_dir / CONFIG_NAME).exists():
+                    checkpoint = checkpoint_name(NUM_EPOCHS - 1)
+                    save_model(model, recipe.name, preset.model, weights_dir, checkpoint)
                 models[name] = probe(model, args.num_workers)
                 save_results(path, results)
 

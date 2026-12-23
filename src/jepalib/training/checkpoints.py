@@ -7,7 +7,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, get_type_hints
 
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 from jepalib.base import JEPAModel, Recipe
 from jepalib.registry import get_recipe
@@ -64,6 +64,39 @@ def save_run_config(variant: str, model_config: Any, training_config: TrainingCo
     training_config.run_dir.mkdir(parents=True, exist_ok=True)
     path = training_config.run_dir / CONFIG_NAME
     path.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+
+
+def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path, name: str) -> Path:
+    """Write a model that load_model and the evaluate command can read.
+
+    Args:
+        model: Model to write.
+        variant: Name of the variant.
+        model_config: Configuration of the variant.
+        run_dir: Folder that receives the configuration, which must not hold a run yet.
+        name: Name of the checkpoint folder inside run_dir.
+
+    Returns:
+        The checkpoint folder.
+
+    Raises:
+        FileExistsError: If run_dir already holds a run.
+    """
+    config_path = run_dir / CONFIG_NAME
+    if config_path.exists():
+        raise FileExistsError(f"{run_dir} already holds a run")
+
+    checkpoint = run_dir / name
+    checkpoint.mkdir(parents=True, exist_ok=True)
+    weights = {key: value.contiguous() for key, value in model.state_dict().items()}
+    save_file(weights, checkpoint / WEIGHTS_NAME)
+    record = {
+        "variant": variant,
+        "model": asdict(model_config),
+        "versions": {package: version(package) for package in ("jepalib", "torch")},
+    }
+    config_path.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+    return checkpoint
 
 
 def load_recipe(checkpoint: str | Path) -> tuple[Recipe[Any], Any]:

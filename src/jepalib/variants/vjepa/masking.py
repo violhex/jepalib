@@ -59,8 +59,9 @@ class TubeMaskSampler:
     def sample(self, batch_size: int) -> TubeMasks:
         """Sample one mask per clip.
 
-        Clips keep a random subset of their patches, so that all have as many visible and as many
-        hidden ones as the clip with the fewest. A patch is kept in all time steps or in none.
+        All rectangles in the batch have the same size and differ in position. The clips are cut to
+        as many visible and as many hidden tokens as the clip with the fewest. The cut removes the
+        last tokens, so it falls on the last time steps.
 
         Args:
             batch_size: Number of clips to sample masks for, at least one.
@@ -68,15 +69,19 @@ class TubeMaskSampler:
         Returns:
             The token indices, in ascending order.
         """
-        masks = [self.sample_frame_mask().flatten() for _ in range(batch_size)]
+        block_size = self.sample_block_size()
+        masks = [self.sample_frame_mask(block_size).flatten() for _ in range(batch_size)]
         return TubeMasks(
             visible_ids=self._to_token_ids([~mask for mask in masks]),
             hidden_ids=self._to_token_ids(masks),
             hidden_share=torch.stack(masks).float().mean(1),
         )
 
-    def sample_frame_mask(self) -> Tensor:
+    def sample_frame_mask(self, block_size: tuple[int, int]) -> Tensor:
         """Sample the patches to hide in every frame of one clip.
+
+        Args:
+            block_size: Height and width of the rectangles in patches.
 
         Returns:
             A (grid_size, grid_size) mask that is True where a patch is hidden.
@@ -84,8 +89,8 @@ class TubeMaskSampler:
         Raises:
             ValueError: If the masks never leave enough patches visible.
         """
+        height, width = block_size
         for _ in range(MAX_ATTEMPTS):
-            height, width = self._sample_block_size()
             mask = torch.zeros(self.grid_size, self.grid_size, dtype=torch.bool)
             for _ in range(self.config.num_blocks):
                 top = int(torch.randint(self.grid_size - height + 1, (1,)))
@@ -97,20 +102,20 @@ class TubeMaskSampler:
                 return mask
 
         raise ValueError(
-            f"{self.config.num_blocks} blocks of scale {self.config.scale} on a grid of "
+            f"{self.config.num_blocks} blocks of {height}x{width} patches on a grid of "
             f"{self.grid_size} patches per side never leave more than {self.config.min_visible} "
             f"visible; use more patches, or fewer or smaller blocks"
         )
 
-    def _sample_block_size(self) -> tuple[int, int]:
-        """Sample the height and width shared by the rectangles of one mask.
+    def sample_block_size(self) -> tuple[int, int]:
+        """Sample the height and width shared by the rectangles of a batch.
 
         Returns:
             The height and width in patches.
         """
         low, high = self.config.aspect_ratio
         ratio = low + (high - low) * torch.rand(1).item()
-        area = self.config.scale * self.grid_size**2
+        area = int(self.config.scale * self.grid_size**2)
 
         height = min(max(round(math.sqrt(area * ratio)), 1), self.grid_size)
         width = min(max(round(math.sqrt(area / ratio)), 1), self.grid_size)
@@ -125,14 +130,13 @@ class TubeMaskSampler:
         Returns:
             Token indices with shape (B, num_steps * smallest number of selected patches).
         """
-        patch_ids = [torch.nonzero(selection).squeeze(1) for selection in selections]
-        count = min(len(ids) for ids in patch_ids)
-        kept = torch.stack(
-            [ids[torch.randperm(len(ids))[:count]].sort().values for ids in patch_ids]
+        count = self.num_steps * min(int(selection.sum()) for selection in selections)
+        return torch.stack(
+            [
+                torch.nonzero(selection.repeat(self.num_steps)).squeeze(1)[:count]
+                for selection in selections
+            ]
         )
-
-        step_offsets = self.grid_size**2 * torch.arange(self.num_steps)
-        return (step_offsets[None, :, None] + kept[:, None, :]).flatten(1)
 
 
 class VJEPACollator:

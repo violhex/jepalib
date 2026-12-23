@@ -11,7 +11,8 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from jepalib.base import JEPAModel
-from jepalib.nn import Predictor, VisionTransformer, gather_tokens, sincos_2d
+from jepalib.evaluation import collapse_metrics
+from jepalib.nn import Predictor, VisionTransformer, gather_tokens, normalize_targets, sincos_2d
 from jepalib.variants.ijepa.config import IJEPAConfig
 from jepalib.variants.ijepa.masking import IJEPABatch
 
@@ -55,6 +56,7 @@ class IJEPA(JEPAModel):
             encoder_dim=self.config.encoder.embed_dim,
             positions=sincos_2d(self.config.predictor.embed_dim, self.config.grid_size),
         )
+        self._metrics: dict[str, Tensor] = {}
 
     @override
     def train(self, mode: bool = True) -> Self:
@@ -74,6 +76,9 @@ class IJEPA(JEPAModel):
     def forward(self, batch: IJEPABatch) -> Tensor:
         """Compute the distance between predicted and target representations.
 
+        The targets are normalized once more, without learned weights. Every target block is
+        predicted on its own, so the predictor never sees the mask tokens of the other blocks.
+
         Args:
             batch: Images with their context and target patch indices.
 
@@ -83,23 +88,31 @@ class IJEPA(JEPAModel):
         images, context_ids, target_ids = batch
 
         with torch.no_grad():
-            targets = gather_tokens(self.target_encoder(images), target_ids)
+            representations = self.target_encoder(images)
+            targets = gather_tokens(normalize_targets(representations), target_ids.flatten(1))
+        self._metrics = collapse_metrics(representations)
 
         context_tokens = self.context_encoder(images, context_ids)
-        predictions = self.predictor(context_tokens, context_ids, target_ids)
-        return self.distance(predictions, targets)
+        num_blocks = target_ids.shape[1]
+        predictions = self.predictor(
+            context_tokens.repeat_interleave(num_blocks, dim=0),
+            context_ids.repeat_interleave(num_blocks, dim=0),
+            target_ids.flatten(0, 1),
+        )
+        return self.distance(predictions.float(), targets.reshape_as(predictions))
 
     @override
-    def encode(self, images: Tensor) -> Tensor:
+    def encode(self, images: Tensor, num_layers: int = 1) -> Tensor:
         """Encode complete images with the target encoder.
 
         Args:
             images: Images with shape (B, C, H, W).
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
 
         Returns:
-            Patch representations with shape (B, N, D).
+            Patch representations with shape (B, N, num_layers * D).
         """
-        return self.target_encoder(images)
+        return self.target_encoder(images, num_layers=num_layers)
 
     @override
     def trainable_parameters(self) -> list[nn.Parameter]:
@@ -119,8 +132,9 @@ class IJEPA(JEPAModel):
             total_steps: Number of optimizer steps that the schedules are stretched over.
 
         Returns:
-            The momentum that was used.
+            The momentum that was used, and the collapse metrics of the target representations.
         """
         momentum = self.config.target.momentum(step, total_steps)
         self.config.target.update(self.target_encoder, self.context_encoder, momentum)
-        return {"ema_momentum": momentum}
+        metrics = {name: value.item() for name, value in self._metrics.items()}
+        return {"ema_momentum": momentum, **metrics}

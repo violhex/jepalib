@@ -9,6 +9,7 @@ import torch
 from torch import Tensor, nn
 
 from jepalib.base import JEPAModel
+from jepalib.evaluation import collapse_metrics
 from jepalib.nn import VisionTransformer
 from jepalib.variants.lejepa.config import LeJEPAConfig, ProjectorConfig
 from jepalib.variants.lejepa.views import LeJEPABatch
@@ -88,7 +89,7 @@ class LeJEPA(JEPAModel):
         self._metrics = {
             "prediction_loss": prediction_loss.detach(),
             "sigreg": sigreg.detach(),
-            "embedding_std": embeddings.detach().std(1).mean(),
+            **collapse_metrics(embeddings.transpose(0, 1)),
         }
         weight = self.config.sigreg_weight
         return (1.0 - weight) * prediction_loss + weight * sigreg
@@ -108,16 +109,17 @@ class LeJEPA(JEPAModel):
         return self.projector(torch.cat(features)).unflatten(0, (-1, batch_size))
 
     @override
-    def encode(self, images: Tensor) -> Tensor:
+    def encode(self, images: Tensor, num_layers: int = 1) -> Tensor:
         """Encode complete images.
 
         Args:
             images: Images with shape (B, C, H, W).
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
 
         Returns:
-            Patch representations with shape (B, N, D), before the projector.
+            Patch representations with shape (B, N, num_layers * D), before the projector.
         """
-        return self.encoder(images)
+        return self.encoder(images, num_layers=num_layers)
 
     @override
     def trainable_parameters(self) -> list[nn.Parameter]:
@@ -137,8 +139,8 @@ class LeJEPA(JEPAModel):
             total_steps: Number of optimizer steps that the schedules are stretched over.
 
         Returns:
-            Both loss terms, and the standard deviation of the embeddings over the batch. SIGReg
-            pushes that toward one, and a collapsed model has one near zero.
+            Both loss terms, and the collapse metrics of the embeddings. SIGReg pushes their
+            standard deviation toward one.
         """
         self.direction_seed += 1
         return {name: value.item() for name, value in self._metrics.items()}

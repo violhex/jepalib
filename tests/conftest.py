@@ -5,7 +5,7 @@ import torch
 from PIL import Image
 
 from jepalib.nn import SIGReg, TransformerConfig
-from jepalib.variants.ijepa import IJEPAConfig
+from jepalib.variants.ijepa import IJEPAConfig, MaskConfig
 from jepalib.variants.lejepa import LeJEPAConfig, ProjectorConfig, ViewConfig
 from jepalib.variants.vjepa import VJEPAConfig
 
@@ -17,6 +17,7 @@ def tiny_config() -> IJEPAConfig:
         patch_size=4,
         encoder=TransformerConfig(embed_dim=16, depth=1, num_heads=2),
         predictor=TransformerConfig(embed_dim=8, depth=1, num_heads=2),
+        mask=MaskConfig(min_keep=4),
     )
 
 

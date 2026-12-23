@@ -14,15 +14,21 @@ The easy way to cheat is to map everything to the same vector (collapse), so eve
 
 ## Status
 
-v0.1.0. Tested on CPU only, no GPU or full ImageNet run yet, so there are no results to report. LeJEPA also got a 12 epoch run on 2,500 Imagenette images, just to see that it does not collapse. V-JEPA has only seen generated clips and a few fake videos, no real ones.
+v0.1.0. LeJEPA has been trained on a GPU, on Imagenette, see [First results](#first-results). No full ImageNet run yet. V-JEPA has only seen generated clips and a few fake videos, no real ones.
 
 - [x] I-JEPA
 - [x] LeJEPA
 - [x] V-JEPA
 - [x] Pick a variant by name
-- [x] k-NN evaluation
+- [x] k-NN, linear and attentive probe evaluation
+- [x] One benchmark for all image variants
+- [ ] The same for video
+- [x] Collapse metrics for every variant
+- [x] Loading the official I-JEPA weights
 - [x] Sweeps with Ray Tune + Optuna
-- [ ] First full training run
+- [x] Checking the official I-JEPA weights against published values
+- [x] First GPU training run (LeJEPA on Imagenette)
+- [ ] First full ImageNet run
 - [ ] More variants
 
 ## Setup
@@ -32,6 +38,8 @@ Needs Python 3.14+ and [uv](https://docs.astral.sh/uv/).
 ```bash
 uv sync
 ```
+
+On Windows this installs a CPU-only PyTorch. To train on a GPU, get the CUDA build from [pytorch.org](https://pytorch.org/get-started/locally/).
 
 Optional extras: `uv sync --extra tune` for sweeps, `--extra video` for V-JEPA on video files, `--extra wandb` or `--extra mlflow` for tracking.
 
@@ -59,7 +67,7 @@ model = jepalib.load_model("work_dir/ijepa_vitb/checkpoint_299")
 `--path_to_data` is the ImageNet root, with a `train/` folder holding one subfolder per class.
 
 ```bash
-uv run accelerate launch -m jepalib train ijepa \
+uv run accelerate launch --mixed_precision bf16 -m jepalib train ijepa \
     --experiment_name       "ijepa_vitb" \
     --path_to_data          "/path/to/ImageNet" \
     --working_directory     "work_dir" \
@@ -73,12 +81,53 @@ Defaults are ViT-B/16 at 224x224. Everything goes to `<working_directory>/<exper
 
 `uv run jepalib train ijepa --help` lists every flag.
 
+The learning rate is not scaled to the batch size. Meta used 2,048 images per step in total, so with one GPU expect to lower it.
+
+The defaults are the paper's ViT-B/16. For Meta's ViT-H/14 add `--patch_size 14 --encoder_embed_dim 1280 --encoder_depth 32 --encoder_num_heads 16 --predictor_depth 12 --warmup_epochs 40 --start_lr 2e-4`.
+
+### How close is it to the official training?
+
+I checked every variant against its paper, the official settings and, for I-JEPA and V-JEPA, the optimizer state inside Meta's released checkpoints. These are the defaults now:
+
+| | I-JEPA | V-JEPA | LeJEPA |
+| --- | --- | --- | --- |
+| Extra LayerNorm on the targets | yes | yes | no target encoder |
+| Predictor | one target block at a time | one learned mask token per kind of mask | none |
+| Weight decay | 0.04 to 0.4 on a cosine, not on biases and norms | same | 0.05 on everything |
+| Gradient clipping | none | 10 | none |
+| Warmup | 15 epochs | 40 epochs | 1 epoch |
+| Stochastic depth | none | none | 0.1 |
+
+Both Meta papers say the weight decay grows linearly. The values stored in their checkpoints only fit a cosine, so that is what this uses.
+
+Still different:
+
+- **V-JEPA learning rate and batch size.** See below, the official ones need 3,072 clips per step.
+- **LeJEPA extras.** The authors' ablation scripts also average the weights of the encoder that makes the targets (SWA), hide 30% of the patches and put a 512-dimensional layer before the projector. The paper calls the first one optional, with a small gain for ViTs. The README of the official code lists none of them.
+- **LeJEPA on several GPUs.** The projector's BatchNorm uses the statistics of each GPU on its own.
+- **Probes.** Papers train them on random crops, and V-JEPA uses an attentive one (`--attentive`). See [Evaluating](#evaluating).
+
+The official I-JEPA, V-JEPA and LeJEPA code is non-commercial, so none of it is copied here. For V-JEPA's masks I read [V-JEPA 2](https://github.com/facebookresearch/vjepa2), which is MIT.
+
+Runs from before this change still load. To resume one, add `--decay_bias_and_norm`. The rest of the run then follows the new recipe, so finishing it with the old version is cleaner.
+
+### Is it collapsing?
+
+The loss will not tell you, a collapsed model can have a great one. Every variant logs two numbers for that, in the progress bar and in the trackers:
+
+- `embedding_std`: how much the embeddings differ between the images of a batch. Near 0 means everything maps to the same point.
+- `effective_rank`: how many directions they spread over. Near 1 means everything sits on a line. It can never be higher than the batch size minus 1, so only compare runs with the same batch size.
+
+You need both. The rank ignores scale, so it can look fine while everything shrinks to a point.
+
+They are computed on the target encoder's output for I-JEPA and V-JEPA, before the extra LayerNorm, which would hide a shrinking scale. For LeJEPA it is the projector's output. They are only logged, training is bit-identical without them.
+
 ### LeJEPA
 
 Same command with `lejepa`:
 
 ```bash
-uv run accelerate launch -m jepalib train lejepa \
+uv run accelerate launch --mixed_precision bf16 -m jepalib train lejepa \
     --experiment_name       "lejepa_vitb" \
     --path_to_data          "/path/to/ImageNet" \
     --working_directory     "work_dir" \
@@ -89,7 +138,7 @@ uv run accelerate launch -m jepalib train lejepa \
 - Each image becomes 2 large and 8 small crops, so a batch costs a lot more memory than with I-JEPA.
 - SIGReg needs at least 128 images per forward pass, summed over GPUs. Gradient accumulation does not help here.
 - `--sigreg_weight` is the λ of the paper, 0.05 by default. With fewer crops go lower, the paper's best was 0.01 for 2 and 0.02 for 4.
-- Watch `embedding_std` in the progress bar. It should head toward 1. Near 0 means collapse, even if the loss looks great.
+- `embedding_std` should head toward 1.
 - The learning rate and weight decay defaults are different from I-JEPA's. In Python, pass them along with `TrainingConfig(..., **jepalib.get_recipe("lejepa").training_defaults)`.
 
 ### V-JEPA
@@ -110,7 +159,7 @@ uv run accelerate launch --mixed_precision bf16 -m jepalib train vjepa \
 - The defaults are ViT-B/16 on 16 frames at 224x224, which needs about 0.9 GB per clip. The command above should fit on a 12 GB card. Both numbers are estimates, nothing here has run on a GPU yet.
 - A clip is every 4th frame of the video (`--frame_stride`). Videos that are too short repeat their last frame.
 - Shrink the videos to roughly the training size first, or decoding will hold back the GPU.
-- Watch `target_std` in the progress bar. Near 0 means collapse, and the loss will look great when that happens.
+- The learning rate warms up for 40 epochs out of 300, like in the paper. Lower `--warmup_epochs` for shorter runs.
 - `short_range_hidden` and `long_range_hidden` are how much of the video each mask hides. The paper says about 90%, but its own settings give about 63% and 81% on a 14x14 grid.
 - `--schedule_scale` is 1.25 here, like in the paper: the schedules are stretched, so training stops before they finish.
 - The 3e-4 learning rate is a guess for small batches. The paper used 6.25e-4 with 3,072 clips per batch.
@@ -123,13 +172,177 @@ uv run accelerate launch --mixed_precision bf16 benchmarks/moving_squares.py --t
 
 ## Evaluating
 
-k-NN accuracy on frozen features. Needs a validation folder with the same classes, `val/` by default.
+k-NN and a linear probe on frozen, mean pooled features, plus the two collapse metrics. Needs a validation folder with the same classes, `val/` by default.
 
 ```bash
 uv run jepalib evaluate work_dir/ijepa_vitb/checkpoint_299 --path_to_data "/path/to/ImageNet"
 ```
 
-For V-JEPA add something like `--eval_batch_size 32`, since a clip is 16 images. k-NN averages all tokens, and the paper shows that V-JEPA does a lot better with a small trained probe on top (73.7% against 56.7% on Kinetics-400). That probe is not in here yet, so k-NN will make it look worse than it is.
+- `--feature_layers` concatenates the last few encoder layers. The LeJEPA README probes the last 2, the I-JEPA paper reports the better of the last 1 and the last 4.
+- It uses 100 training images per class. Papers use all of them, that is `--train_images_per_class 1300` on ImageNet.
+- The probe is a logistic regression. It holds out a fifth of the training images to pick the L2 penalty, so the validation labels only see the final probe. `--penalty` sets it by hand.
+- No augmentation: every image is encoded once. Papers usually train the probe on random crops, so expect to land a bit below them.
+
+For V-JEPA add something like `--eval_batch_size 32`, since a clip is 16 images. k-NN averages all tokens, and the paper shows that V-JEPA does a lot better with a small trained attention probe on top (73.7% against 56.7% on Kinetics-400). Add `--attentive` to train one. It keeps every token in memory (2 bytes per number, so about 2.4 MB for a ViT-B clip at 224x224).
+
+## Benchmark
+
+`train` and `evaluate` let you change everything, so two numbers from them rarely mean the same thing. The benchmark fixes what has to be equal and leaves the rest to the variant:
+
+| Same for everyone | Up to the variant |
+| --- | --- |
+| images and splits | crops or masks |
+| encoder size, input and patch size | predictor, projector, target encoder |
+| compute: floating point operations of training | how many epochs that buys |
+| seeds, probes, collapse metrics | loss, optimizer settings |
+
+**Data.** `prepare` copies a labelled dataset into three splits. `val` is only for the final numbers. `dev` is taken out of the training images, 50 per class, for choosing hyperparameters. Files are named after their content, so the splits are the same everywhere, duplicates are dropped, and one fingerprint in `dataset.json` says whether two results used the same images.
+
+For [ImageNet-100](https://huggingface.co/datasets/clane9/imagenet-100) read the ImageNet terms on that page first, then:
+
+```bash
+uv sync --extra parquet
+uvx --from huggingface_hub hf download clane9/imagenet-100 --repo-type dataset --local-dir data/imagenet100-hub
+uv run jepalib prepare data/imagenet100-hub --output data/imagenet100
+```
+
+It also takes a folder with `train/` and `val/`, like Imagenette.
+
+**Run.** One command per variant, three seeds each:
+
+```bash
+uv run accelerate launch --mixed_precision bf16 -m jepalib benchmark imagenet100 ijepa \
+    --experiment_name       "ijepa" \
+    --path_to_data          "data/imagenet100" \
+    --working_directory     "work_dir"
+
+uv run jepalib compare work_dir
+```
+
+- The encoder is a ViT-S/14 at 140x140. The images are 160 pixels on the short side, so nothing gets upsampled.
+- The budget is 1e17 operations per seed, counted on real batches before training. That is about 80 epochs of I-JEPA and 18 of LeJEPA, because LeJEPA encodes 10 crops of every image. Equal epochs would hand it more than four times the compute.
+- Stopping is fine. The same command continues from the last checkpoint and skips finished seeds.
+- `compare` refuses to mix results from different protocols or images.
+- Lower `--per_gpu_batch_size` if it does not fit. The learning rate is not adjusted for you.
+- One GPU only, and image variants only. V-JEPA needs a video version of this.
+
+**Tuning.** Give every variant the same number of trials and rank them on `dev`: `jepalib sweep ... --val_split dev`, with `--img_size 140 --patch_size 14 --encoder_embed_dim 384 --encoder_num_heads 6`. Then run the benchmark once with the winner.
+
+**Read the gain, not the accuracy.** An untrained encoder with a good probe already scores far above chance, so every table has its row too. A run only counts as learned if it beats its own untrained start with every probe and every seed.
+
+**Checks before training.** Most mistakes in a JEPA do not crash. Before spending hours, the benchmark trains a copy for two steps and stops if attention has no effect, a parameter gets no gradient, the loss is not finite, or training never reaches the encoder that gets evaluated.
+
+**Does it work?** So far only on a small scale: the `smoke` protocol, a tiny ViT on Imagenette, on a CPU. ImageNet-100 has not been run.
+
+| Top-1, mean of 2 seeds | Epochs | k-NN | Linear | Attentive | Learned |
+| --- | --- | --- | --- | --- | --- |
+| untrained | 0 | 27.4% | 36.6% | 54.6% | |
+| I-JEPA | 17 | 28.1% | 44.9% | 52.4% | no (k-NN, attentive) |
+| LeJEPA | 6 | 44.9% | 55.4% | 59.8% | yes |
+
+This does not say that LeJEPA is the better method. It says that I-JEPA needs more than 17 short epochs on 9,000 images.
+
+I also planted five bugs that do not crash (`benchmarks/planted_bugs.py`, one seed each):
+
+| Bug | Final loss | What the benchmark says |
+| --- | --- | --- |
+| block outputs thrown away, `token = block(tokens)` | not trained | stopped before training |
+| target encoder never updated | not trained | stopped before training |
+| LeJEPA without SIGReg | 0.0001 | worse than untrained with every probe |
+| EMA momentum the wrong way around | 0.1235 | worse than untrained with every probe |
+| I-JEPA context block sees the targets | 0.0071 | worse than untrained with every probe |
+
+The healthy runs ended at a loss of 0.05 to 0.08 for I-JEPA and 0.70 for LeJEPA. Two of the last three bugs are far below that, so the loss alone would have picked the broken models. The two I-JEPA ones are weaker evidence, because the healthy run did not pass either at this size. What separates them is the linear probe: 8 points up when healthy, 1 to 2 points down with a bug.
+
+## What did it learn?
+
+These models output vectors, so you cannot ask them. You can test them though. `benchmarks/inspect_vjepa.py` asks a V-JEPA trained by `moving_squares.py` three questions where the right answer is known, because the clips are generated:
+
+| Question | How | What it does not prove |
+| --- | --- | --- |
+| What can be read from the features? | a linear probe for position, direction, size and brightness, after every block (`score_states`) | that the model uses any of it |
+| Can it tell two clips of the same kind apart? | find the same scene again under different noise, scored in bits (`score_retrieval`) | that it knows what makes them different |
+| Does it notice when something impossible happens? | the square jumps or turns around halfway (`score_surprise`) | that it understands physics |
+
+```bash
+uv run python benchmarks/inspect_vjepa.py work_dir/moving_squares_*/vjepa_*/checkpoint_19 --output work_dir/inspection.json
+```
+
+Things that would fool you, and what is done about them:
+
+- An untrained encoder already knows a lot, so every checkpoint is shown next to one.
+- Impossible clips can just be harder to predict. Here two normal clips swap their endings, so every beginning and ending shows up once on each side.
+- Being surprised by a change is not the same as being surprised by something impossible. `recolor` changes the brightness and breaks no law of motion, and `copying` is what you get by predicting that nothing changes.
+- Predicting the future is not what V-JEPA trains on. It fills in patches that are hidden in every frame.
+- A class probe can look great on features that only keep the class. [This paper](https://arxiv.org/abs/2608.20516) has one at 87% with 0 bits.
+
+What came out for three tiny V-JEPAs (3 blocks, 64 dimensions, 4,000 steps on a CPU), last block, untrained copy in brackets:
+
+| | Seed 0 | Seed 1 | Seed 2 |
+| --- | --- | --- | --- |
+| Direction, R² | 0.48 (0.15) | 0.55 (0.23) | 0.75 (0.17) |
+| Position, R² | 0.85 (0.80) | 0.90 (0.81) | 0.89 (0.82) |
+| Same scene, of 8.5 bits | 7.4 (8.2) | 7.3 (8.1) | 8.2 (8.3) |
+| Surprised by a jump, chance is 50% | 85% (59%) | 64% (59%) | 80% (50%) |
+| Surprised by a turn | 49% (48%) | 57% (45%) | 60% (49%) |
+| Surprised by a new brightness | 61% (54%) | 95% (66%) | 93% (59%) |
+
+So training taught it motion, which is the point of V-JEPA. The surprise says much less: two of the three seeds react more to a new brightness than to a jump, so mostly it notices that something changed. The models are tiny, so this tests the tests more than it tests V-JEPA.
+
+The three scores only need tensors, so they work for the other variants too. For your own video model you need something like `VJEPA.surprise`.
+
+## Official I-JEPA weights
+
+Meta released [four I-JEPA checkpoints](https://github.com/facebookresearch/ijepa#pretrained-models). Download one, then turn it into a checkpoint that everything here can read:
+
+```bash
+uv run jepalib convert ijepa IN1K-vit.h.14-300e.pth.tar --output work_dir/ijepa_vith14
+uv run python benchmarks/cifar100.py work_dir/ijepa_vith14/official --published 0.875
+```
+
+The second command compares it with the paper on CIFAR-100. What I got with ViT-H/14 (ImageNet-1K, 300 epochs):
+
+| Check | Published | jepalib |
+| --- | --- | --- |
+| Encoder output on one photo, from Hugging Face's converter | 9 values | same, within 0.00005 |
+| Training loss, last epoch of Meta's log | 0.1823 | 0.181 ± 0.003 (256 Imagenette images) |
+| Training loss, first step of Meta's log | 0.471 | 0.476 (64 Imagenette images, random weights) |
+| CIFAR-100, linear probe (Table 3) | 87.5% | 84.5% |
+| CIFAR-100, k-NN | not reported | 72.2% |
+
+So the encoder is right, and the probe lands 3 points below the paper. Theirs trains on random crops and flips and takes the best of several heads, including one on the last 4 layers. Mine sees every image once and only uses the last layer. That is probably the gap, but I have not tested it.
+
+ImageNet is the bigger test, 79.3% (Table 1), with `jepalib evaluate`. Not run yet.
+
+The weights are non-commercial (CC BY-NC 4.0). They are not in this repo, and neither is anything converted from them.
+
+The two losses come from the same code that `train` runs, so the loss, the masks and the starting point agree with theirs. That is not a full training run, which is still to do.
+
+## First results
+
+Does LeJEPA learn something, and is SIGReg what prevents collapse? I trained it on Imagenette with SIGReg (λ = 0.05) and without (λ = 0), three seeds each. The pass marks were fixed before the first run.
+
+k-NN accuracy on frozen features, 100 training and 50 validation images per class:
+
+| Seed | Untrained | λ = 0.05 | λ = 0 |
+| --- | --- | --- | --- |
+| 0 | 26.6% | **80.0%** | 30.8% |
+| 1 | 27.4% | **81.0%** | 28.6% |
+| 2 | 24.8% | **80.8%** | 20.6% |
+
+Last epoch, about the same for every seed:
+
+| | Expected | λ = 0.05 | λ = 0 |
+| --- | --- | --- | --- |
+| `embedding_std` | 0.8 to 1.2 with SIGReg, below 0.05 without | 0.95 to 0.96 | 0.0008 |
+| SIGReg loss | below 10 with SIGReg, about 105 without | 2.5 | 104.7 |
+
+With all images instead of 100 and 50 per class, λ = 0.05 gets 82.5% to 82.9%.
+
+- ViT-S/8 at 128x128 with 48 pixel small crops, batch size 256, 100 epochs, bf16, on an RTX 3060 with 12 GB. About 2.8 hours per run.
+- Batch size 256 only fit with activation checkpointing, which was in my test script and is not an option here yet.
+- This was the code of commit `9be92e9`, before the defaults moved to the official recipe: 15 warmup epochs instead of 1, gradient clipping at 1, and no stochastic depth. The new defaults have not been run like this.
+- Imagenette is 10 easy classes. This shows that the training works, not how good LeJEPA is.
 
 ## Sweeps
 
@@ -156,9 +369,10 @@ The ranking uses the validation labels, so report final numbers on images the sw
 | `nn/` | image and video Transformers and their parts, predictor, EMA target, SIGReg |
 | `data/` | image and video transforms, video reading |
 | `training/` | config, schedules, training loop, checkpoints |
-| `evaluation/` | k-NN |
+| `evaluation/` | k-NN, linear and attentive probe, collapse metrics, state probe, retrieval, surprise |
 | `tuning/` | sweeps |
-| `variants/ijepa/` | config, masking, model, recipe |
+| `benchmark/` | protocols, checks before training, runner, comparison |
+| `variants/ijepa/` | config, masking, model, recipe, reader for the official weights |
 | `variants/lejepa/` | config, crops, model, recipe |
 | `variants/vjepa/` | config, masking, model, recipe |
 
@@ -196,6 +410,8 @@ The V-JEPA code is also written from the paper, for the same reason. It reuses t
 - [LeJEPA] https://arxiv.org/abs/2511.08544
 - [V-JEPA] https://arxiv.org/abs/2404.08471
 - [V-JEPA 2] https://arxiv.org/abs/2506.09985
+- [Intuitive physics in V-JEPA] https://arxiv.org/abs/2502.11831
+- [Retrieval in bits] https://arxiv.org/abs/2608.20516
 
 ## License
 
