@@ -34,6 +34,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from importlib import import_module
 from pathlib import Path, PurePosixPath
+from posixpath import normpath
 from tempfile import TemporaryDirectory
 from threading import Timer
 from typing import Any, Protocol, Self
@@ -53,6 +54,7 @@ UPLOAD_DIR = f"{WORKSPACE}/upload"
 WAITING_SUFFIX = ".waiting"
 MAX_TRIES = 3
 TRANSFER_TRIES = 5
+GIT_TIMEOUT = 300
 SSH_FAILED = 255
 RECORD_NAME = "rental.json"
 FETCHER = "scripts/fetch_dataset.sh"
@@ -237,6 +239,7 @@ class Rental:
         hourly: Price per hour in dollars.
         dataset: Archive that the job waits for, if any.
         upload: Local folder that the job waits for, if any.
+        upload_state: State of that folder when the machine was rented, from folder_state.
     """
 
     instance_id: int
@@ -244,6 +247,7 @@ class Rental:
     hourly: float
     dataset: Dataset | None = None
     upload: str | None = None
+    upload_state: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> Self:
@@ -341,29 +345,34 @@ class Machine:
         ).stdout
 
     def download(self, source: str, target: Path) -> None:
-        """Copy one file to this computer.
+        """Copy one file to this computer, where it only gets its name once it is complete.
 
         Args:
             source: Path on the machine.
             target: Path inside the run folder.
         """
         target.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [
-                "scp",
-                "-q",
-                *self.options,
-                "-P",
-                str(self.port),
-                f"root@{self.host}:{source}",
-                f"./{target.relative_to(self.run_dir).as_posix()}",
-            ],
-            check=True,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=1800,
-            cwd=self.run_dir,
-        )
+        part = target.with_name(f"{target.name}.part")
+        try:
+            subprocess.run(
+                [
+                    "scp",
+                    "-q",
+                    *self.options,
+                    "-P",
+                    str(self.port),
+                    f"root@{self.host}:{source}",
+                    f"./{part.relative_to(self.run_dir).as_posix()}",
+                ],
+                check=True,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=1800,
+                cwd=self.run_dir,
+            )
+            part.replace(target)
+        finally:
+            part.unlink(missing_ok=True)
 
     def send_link(self, dataset: Dataset) -> None:
         """Give the job a link to its dataset once, unless it has unpacked it already.
@@ -380,7 +389,7 @@ class Machine:
         self.linked = True
         logger.info("sent the link to %s", dataset.uri)
 
-    def upload(self, folder: Path, seconds: float) -> bool:
+    def upload(self, folder: Path, seconds: float, state: str | None = None) -> bool:
         """Send a folder to the machine once the job waits for it, unless it is there already.
 
         A job that failed earlier never waits, so its machine never gets the folder. The archive
@@ -391,6 +400,7 @@ class Machine:
         Args:
             folder: Folder whose content the job finds in UPLOAD_DIR.
             seconds: Time after which the transfer is given up.
+            state: What folder_state must return for the folder, or None to accept any.
 
         Returns:
             Whether the folder is on the machine. If not, the job does not wait for it yet.
@@ -398,23 +408,26 @@ class Machine:
         Raises:
             CalledProcessError: If the folder does not arrive completely.
             TimeoutExpired: If the transfer takes too long.
-            OSError: If a file cannot be read, or if the folder changes in the meantime.
+            OSError: If a file cannot be read, or if the folder is not in the expected state or
+                changes in the meantime.
         """
-        state = self.run(
+        answer = self.run(
             f"if [ -d {UPLOAD_DIR} ]; then echo ready; "
             f"elif [ -f {UPLOAD_DIR}{WAITING_SUFFIX} ] && [ ! -f {WORKSPACE}/exit_code ]; "
             "then echo waiting; fi"
         ).strip()
-        if state != "waiting":
-            return state == "ready"
+        if answer != "waiting":
+            return answer == "ready"
+        before = folder_state(folder)
+        if state is not None and before != state:
+            raise OSError(f"{folder} changed since the machine was rented")
         token = uuid4().hex
         part = f"{UPLOAD_DIR}.{token}.part"
         last = f".complete-{token}"
         command = (
-            f"rm -rf {UPLOAD_DIR}.*.part && mkdir {part} && tar -x -C {part} && "
-            f"rm {part}/{last} && mv -T {part} {UPLOAD_DIR}"
+            f"mkdir {part} && tar -x -C {part} && rm {part}/{last} && mv -T {part} {UPLOAD_DIR} || "
+            f"{{ code=$?; rm -rf {part}; exit $code; }}"
         )
-        before = _file_states(folder)
         process = subprocess.Popen(
             ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
             stdin=subprocess.PIPE,
@@ -427,7 +440,7 @@ class Machine:
         try:
             with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
                 archive.add(folder, ".")
-                if _file_states(folder) != before:
+                if folder_state(folder) != before:
                     raise OSError(f"{folder} changed while it was sent")
                 archive.addfile(tarfile.TarInfo(last))
         except BrokenPipeError:
@@ -582,6 +595,7 @@ def rent(
     Raises:
         OfferGoneError: If Vast.ai refuses, for example because the machine is already taken.
     """
+    upload_state = folder_state(upload) if upload else None
     try:
         created = client.create_instance(
             offer.id,
@@ -604,6 +618,7 @@ def rent(
         hourly=offer.hourly,
         dataset=dataset,
         upload=str(upload.resolve()) if upload else None,
+        upload_state=upload_state,
     )
     try:
         client.attach_ssh(rental.instance_id, public_key)
@@ -710,7 +725,8 @@ def send_inputs(machine: Machine, rental: Rental) -> bool:
         if rental.dataset:
             machine.send_link(rental.dataset)
         if rental.upload:
-            return machine.upload(Path(rental.upload), rental.ends_at - time.time())
+            seconds = rental.ends_at - time.time()
+            return machine.upload(Path(rental.upload), seconds, rental.upload_state)
     except subprocess.TimeoutExpired as error:
         logger.warning("could not send the inputs, trying again: %s", error)
         return False
@@ -854,41 +870,65 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def _file_states(folder: Path) -> dict[Path, tuple[int, int]]:
-    """List what changes when a file in a folder is written.
+def folder_state(folder: Path) -> str:
+    """Summarize what changes when a file in a folder is written or replaced.
 
     Args:
         folder: Folder to look at.
 
     Returns:
-        The size and the time of the last change for every path.
+        A digest of the size and the time of the last change of every path.
     """
-    states = ((path, path.lstat()) for path in folder.rglob("*"))
-    return {path: (state.st_size, state.st_mtime_ns) for path, state in states}
+    states = sorted(
+        (path.relative_to(folder).as_posix(), path.lstat()) for path in folder.rglob("*")
+    )
+    lines = [[name, state.st_size, state.st_mtime_ns] for name, state in states]
+    return hashlib.sha256(json.dumps(lines).encode()).hexdigest()
 
 
-def _can_run(commit: str, path: str) -> bool:
-    """Check that a rented machine can fetch a commit and finds a file in it.
+def find_commit(ref: str, path: str) -> str:
+    """Find the commit that a rented machine should run.
 
     Fetches into an empty repository, as the machine does, so a commit that only exists here fails
     and one that only exists on GitHub does not.
 
     Args:
-        commit: Full hash or branch to fetch from REPOSITORY.
-        path: Path of the file from the root of the repository.
+        ref: Full hash, branch, or tag to fetch from REPOSITORY.
+        path: Path of a file that the commit must have, from the root of the repository.
 
     Returns:
-        Whether the commit can be fetched and has the file.
+        The full hash, which keeps naming the same code when a branch moves on.
+
+    Raises:
+        LookupError: If the commit cannot be fetched or does not have the file.
     """
     with TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-        for command in (
-            ["git", "init", "-q"],
-            ["git", "fetch", "-q", "--depth", "1", REPOSITORY, commit],
-            ["git", "cat-file", "-e", f"FETCH_HEAD:{path}"],
-        ):
-            if subprocess.run(command, cwd=folder, stdin=subprocess.DEVNULL).returncode:
-                return False
-    return True
+
+        def git(*args: str) -> str:
+            """Run Git in the empty repository and return what it prints."""
+            return subprocess.run(
+                ["git", *args],
+                cwd=folder,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                text=True,
+                timeout=GIT_TIMEOUT,
+            ).stdout.strip()
+
+        try:
+            git("init", "-q")
+            git("fetch", "-q", "--depth", "1", REPOSITORY, ref)
+            commit = git("rev-parse", "FETCH_HEAD^{commit}")
+        except subprocess.CalledProcessError as error:
+            raise LookupError(f"could not fetch {ref}: {error.stderr.strip()}") from error
+        except subprocess.TimeoutExpired as error:
+            raise LookupError(f"{REPOSITORY} did not answer in time") from error
+        try:
+            git("cat-file", "-e", f"{commit}:{normpath(path)}")
+        except subprocess.CalledProcessError as error:
+            raise LookupError(f"{ref} has no {path}") from error
+    return commit
 
 
 def _folder_gigabytes(folder: Path) -> float:
@@ -1015,18 +1055,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("not enough credit for the full time")
         return 1
 
-    commit = args.commit or subprocess.check_output(
+    ref = args.commit or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).parent
     )
-    needed = FETCHER if dataset else args.command[0]
-    if not _can_run(commit.strip(), needed):
-        logger.error("%s is not on GitHub or has no %s", commit.strip(), needed)
+    try:
+        commit = find_commit(ref.strip(), FETCHER if dataset else args.command[0])
+    except LookupError as error:
+        logger.error("%s", error)
         return 1
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
     script = startup_script(
-        commit.strip(), args.command, limits.max_hours, dataset, args.upload is not None
+        commit, args.command, limits.max_hours, dataset, args.upload is not None
     )
     tries = 0
     for offer in offers:

@@ -122,6 +122,23 @@ def test_score_needs_a_checkpoint(
     assert [path.name for path in commands.iterdir()] == ["dataset.json"]
 
 
+def test_score_refuses_names_that_cannot_be_copied_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: Path
+) -> None:
+    (tmp_path / DATA).mkdir(parents=True)
+    monkeypatch.setenv("UPLOAD_DIR", "models")
+    for name in ("lambda0.05_seed0", "odd\\name"):
+        checkpoint = tmp_path / "models" / name / "last"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "model.safetensors").touch()
+    result = subprocess.run(
+        ["bash", SCRIPTS / "score.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 1
+    assert "rename odd\\name/last/model.safetensors" in result.stderr
+    assert not (tmp_path / "calls").exists()
+
+
 def test_imagenette_scores_before_and_after_training(tmp_path: Path, commands: Path) -> None:
     (tmp_path / DATA).mkdir(parents=True)
     checkpoint = tmp_path / "work_dir" / "lejepa_seed7" / "checkpoint_1"
