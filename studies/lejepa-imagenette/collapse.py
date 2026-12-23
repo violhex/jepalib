@@ -10,7 +10,7 @@ not get above that, the rank cannot tell a collapse after three epochs. It then 
 switches it off, and the plan says so. The other two limits do not depend on this run:
 
 - min_batch_std is 0.25, from the training logs of older runs. In the first epoch, embedding_std was
-  0.08 at most in the three without SIGReg, and 0.78 at least in the ten with it.
+  0.081 at most in the three without SIGReg, and 0.78 at least in the ten with it.
 - min_embedding_std stays at 0.05, which only catches features that are nearly constant.
 """
 
