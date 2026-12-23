@@ -450,6 +450,10 @@ def test_benchmark_seed_selection(
     command += ["--path_to_data", str(tmp_path), "--working_directory", str(tmp_path)]
     main([*command, "--seeds", "1"])
     assert "| a (trained) | ijepa | 1 |" in capsys.readouterr().out
+    nested = tmp_path / "run" / "other" / "seed_0"
+    nested.mkdir(parents=True)
+    other = make_result(0, 0.3, protocol_digest="other")
+    (nested / "result.json").write_text(json.dumps(asdict(other)))
     main([*command, "--seeds", "2", "0"])
     assert "| a (trained) | ijepa | 3 |" in capsys.readouterr().out
     main(command)

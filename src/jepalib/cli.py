@@ -255,7 +255,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     elif args.command == "benchmark":
         protocol = PROTOCOLS[args.protocol]
         run_benchmark(recipe, model_config, training_config, protocol, args.seeds)
-        print(compare(find_results([training_config.run_dir])))
+        print(compare(find_results(sorted(training_config.run_dir.glob("seed_*")))))
     else:
         sweep(
             recipe,
