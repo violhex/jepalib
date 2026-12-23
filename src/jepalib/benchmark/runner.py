@@ -140,7 +140,7 @@ def run_benchmark[ConfigT](
 
     Finished seeds are read back instead of repeated, and an interrupted seed continues from its
     last checkpoint. An older result that lacks its settings gets those of the plan, which were
-    checked against the current ones.
+    checked against the current ones. A result from a renamed run gets the new name.
 
     Args:
         recipe: Recipe of the variant.
@@ -183,11 +183,13 @@ def run_benchmark[ConfigT](
             for needed in (weights, seed_config.run_dir / CONFIG_NAME):
                 if not needed.exists():
                     logger.warning("its result is kept, but to load its model %s is needed", needed)
-            result = read_result(path)
+            recorded = read_result(path)
+            result = replace(recorded, run_name=training_config.run_dir.name)
             if result.settings_digest is None:
                 result = replace(
                     result, settings_digest=plan.settings_digest, planned_seeds=protocol.seeds
                 )
+            if result != recorded:
                 _write_record(path, result)
             results.append(result)
             continue

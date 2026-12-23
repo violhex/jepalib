@@ -240,6 +240,18 @@ def test_a_gradient_scaler_does_not_hide_a_gradient_that_stays_broken(
         trainer.fit()
 
 
+def test_measuring_the_gradient_norm_leaves_huge_gradients_alone(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig
+) -> None:
+    config = replace(training_config, max_grad_norm=None)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
+    for param in trainer.trainable_params:
+        param.grad = torch.full_like(param, 1e20)
+    assert trainer._clip_gradients() == torch.inf
+    for param in trainer.trainable_params:
+        assert param.grad is not None and (param.grad == 1e20).all()
+
+
 def test_a_failed_diagnosis_does_not_hide_the_failed_step(
     tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -286,6 +286,7 @@ def test_benchmark_spends_the_budget_and_continues(
     path = benchmark_config.run_dir / "seed_1" / "result.json"
     record = json.loads(path.read_text())
     del record["settings_digest"], record["planned_seeds"]
+    record["run_name"] = "earlier"
     path.write_text(json.dumps(record))
     assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
     assert find_results([benchmark_config.working_directory]) == results
