@@ -89,12 +89,15 @@ class IJEPARecipe(Recipe[IJEPAConfig]):
         group.add_argument("--encoder_num_heads", default=12, type=int)
         group.add_argument("--predictor_embed_dim", default=384, type=int)
         group.add_argument("--predictor_depth", default=6, type=int)
-        group.add_argument("--predictor_num_heads", default=12, type=int)
+        group.add_argument("--predictor_num_heads", type=int, help="Same as the encoder by default")
         group.add_argument("--num_target_blocks", default=4, type=int)
         group.add_argument("--min_target_scale", default=0.15, type=float)
         group.add_argument("--max_target_scale", default=0.2, type=float)
         group.add_argument("--min_aspect_ratio", default=0.75, type=float)
         group.add_argument("--max_aspect_ratio", default=1.5, type=float)
+        group.add_argument(
+            "--min_keep", default=10, type=int, help="Patches that every block must exceed"
+        )
         group.add_argument("--ema_momentum_start", default=0.996, type=float)
         group.add_argument("--ema_momentum_end", default=1.0, type=float)
 
@@ -119,13 +122,14 @@ class IJEPARecipe(Recipe[IJEPAConfig]):
             predictor=TransformerConfig(
                 embed_dim=args.predictor_embed_dim,
                 depth=args.predictor_depth,
-                num_heads=args.predictor_num_heads,
+                num_heads=args.predictor_num_heads or args.encoder_num_heads,
             ),
             target=EMATarget(start=args.ema_momentum_start, end=args.ema_momentum_end),
             mask=MaskConfig(
                 target_scale=(args.min_target_scale, args.max_target_scale),
                 aspect_ratio=(args.min_aspect_ratio, args.max_aspect_ratio),
                 num_targets=args.num_target_blocks,
+                min_keep=args.min_keep,
             ),
         )
 

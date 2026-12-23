@@ -23,10 +23,13 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
     summary = "Match the embeddings of many crops, kept from collapsing by a Gaussian penalty."
     config_type = LeJEPAConfig
     training_defaults = {
+        "warmup_epochs": 1,
+        "start_lr": 5e-6,
         "learning_rate": 5e-4,
         "final_lr": 5e-7,
         "start_weight_decay": 0.05,
         "final_weight_decay": 0.05,
+        "decay_bias_and_norm": True,
     }
 
     @override
@@ -93,6 +96,9 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
         group.add_argument("--encoder_embed_dim", default=768, type=int)
         group.add_argument("--encoder_depth", default=12, type=int)
         group.add_argument("--encoder_num_heads", default=12, type=int)
+        group.add_argument(
+            "--drop_path", default=0.1, type=float, help="Stochastic depth of the last block"
+        )
         group.add_argument("--projector_hidden_dim", default=2048, type=int)
         group.add_argument("--projector_output_dim", default=64, type=int)
         group.add_argument("--projector_num_layers", default=3, type=int)
@@ -125,6 +131,7 @@ class LeJEPARecipe(Recipe[LeJEPAConfig]):
                 embed_dim=args.encoder_embed_dim,
                 depth=args.encoder_depth,
                 num_heads=args.encoder_num_heads,
+                drop_path=args.drop_path,
             ),
             projector=ProjectorConfig(
                 hidden_dim=args.projector_hidden_dim,

@@ -7,7 +7,14 @@ from accelerate.state import AcceleratorState, GradientState
 
 import jepalib
 from jepalib.evaluation import KNNConfig, evaluate_knn, score_knn
-from jepalib.training import EpochResult, Trainer, TrainingConfig, learning_rate_at, load_model
+from jepalib.training import (
+    EpochResult,
+    Trainer,
+    TrainingConfig,
+    learning_rate_at,
+    load_model,
+    weight_decay_at,
+)
 from jepalib.tuning.sweep import run_trial
 from jepalib.variants.ijepa import IJEPAConfig
 
@@ -54,7 +61,63 @@ def test_schedule_scale_stretches_the_schedules(
         3, warmup_steps=0, total_steps=5, start_lr=1e-4, peak_lr=1e-3, final_lr=1e-6
     )
     assert group["lr"] == pytest.approx(expected)
-    assert group["weight_decay"] == pytest.approx(0.04 + 0.36 * 3 / 5)
+    assert group["weight_decay"] == pytest.approx(
+        weight_decay_at(3, total_steps=5, start=0.04, final=0.4)
+    )
+
+
+def test_weight_decay_skips_biases_and_norms(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig
+) -> None:
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
+    trainer.fit()
+    decayed, others = trainer.optimizer.param_groups
+    assert decayed["weight_decay"] > 0.04
+    assert others["weight_decay"] == 0
+    assert decayed["lr"] == others["lr"]
+
+    names = {id(parameter): name for name, parameter in trainer.model.named_parameters()}
+    decayed_names = {names[id(parameter)] for parameter in decayed["params"]}
+    other_names = {names[id(parameter)] for parameter in others["params"]}
+    assert "predictor.mask_token" in decayed_names
+    assert not any("norm" in name or name.endswith("bias") for name in decayed_names)
+    assert all("norm" in name or name.endswith("bias") for name in other_names)
+    assert len(decayed_names | other_names) == len(trainer.trainable_params)
+
+
+def test_older_runs_resume_with_decay_on_everything(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig
+) -> None:
+    recipe = jepalib.get_recipe("ijepa")
+    older = replace(training_config, decay_bias_and_norm=True, adam_beta2=0.95, epochs=1)
+    jepalib.train(recipe, tiny_config, older)
+
+    resumed = replace(training_config, resume_from_checkpoint="checkpoint_0")
+    with pytest.raises(ValueError, match="decay_bias_and_norm=True"):
+        jepalib.train(recipe, tiny_config, resumed)
+
+    trainer = Trainer(recipe, tiny_config, replace(resumed, decay_bias_and_norm=True))
+    trainer.fit()
+    assert trainer.optimizer.param_groups[0]["betas"] == (0.9, 0.95)
+
+
+@pytest.mark.parametrize("limit", [None, 1e-6])
+def test_gradients_are_clipped_only_on_request(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, limit: float | None
+) -> None:
+    config = replace(training_config, max_grad_norm=limit)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
+    norms: list[float] = []
+    trainer.optimizer.optimizer.register_step_pre_hook(
+        lambda optimizer, args, kwargs: norms.append(
+            sum(
+                p.grad.square().sum().item() for p in trainer.trainable_params if p.grad is not None
+            )
+            ** 0.5
+        )
+    )
+    trainer.fit()
+    assert all(norm > 1e-4 if limit is None else norm < 1.01e-6 for norm in norms)
 
 
 def test_train_rejects_datasets_below_one_batch(

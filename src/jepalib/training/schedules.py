@@ -34,7 +34,10 @@ def learning_rate_at(
 
 
 def weight_decay_at(step: int, *, total_steps: int, start: float, final: float) -> float:
-    """Compute the weight decay of a linear schedule.
+    """Compute the weight decay of a half-cosine schedule.
+
+    The I-JEPA and V-JEPA papers call this schedule linear, but the weight decay stored in the
+    optimizer state of Meta's released checkpoints lies on a cosine.
 
     Args:
         step: Current optimizer step.
@@ -45,4 +48,4 @@ def weight_decay_at(step: int, *, total_steps: int, start: float, final: float) 
     Returns:
         The weight decay at the current step.
     """
-    return start + (final - start) * step / total_steps
+    return final + (start - final) * 0.5 * (1.0 + math.cos(math.pi * step / total_steps))

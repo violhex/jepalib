@@ -14,13 +14,13 @@ class MaskConfig:
         scale: Fraction of the frame covered by each rectangle.
         aspect_ratio: Range of rectangle aspect ratios (height / width).
         min_visible: Visible fraction of the frame that a mask must exceed. Masks that do not are
-            drawn again.
+            drawn again. By default a mask only has to leave something visible.
     """
 
     num_blocks: int
     scale: float
     aspect_ratio: tuple[float, float] = (0.75, 1.5)
-    min_visible: float = 0.1
+    min_visible: float = 0.0
 
     def __post_init__(self) -> None:
         """Validate the counts and ranges."""

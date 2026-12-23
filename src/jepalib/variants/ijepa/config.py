@@ -22,7 +22,7 @@ class MaskConfig:
     target_scale: tuple[float, float] = (0.15, 0.2)
     aspect_ratio: tuple[float, float] = (0.75, 1.5)
     num_targets: int = 4
-    min_keep: int = 4
+    min_keep: int = 10
     allow_overlap: bool = False
 
     def __post_init__(self) -> None:

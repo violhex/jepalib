@@ -7,6 +7,7 @@ from accelerate.state import AcceleratorState, GradientState
 from PIL import Image
 
 import jepalib
+from jepalib.nn import DropPath, TransformerConfig, build_blocks
 from jepalib.training import TrainingConfig, load_model
 from jepalib.variants.lejepa import (
     LeJEPA,
@@ -141,3 +142,19 @@ def test_views_need_a_target_and_something_to_compare() -> None:
         ViewConfig(num_large=0)
     with pytest.raises(ValueError, match="two crops"):
         ViewConfig(num_large=1, num_small=0)
+
+
+def test_stochastic_depth_only_acts_in_training() -> None:
+    torch.manual_seed(0)
+    layer = DropPath(0.25)
+    residual = torch.ones(4000, 2, 3)
+    assert torch.equal(layer.eval()(residual), residual)
+
+    dropped = layer.train()(residual)
+    assert dropped.unique().tolist() == pytest.approx([0.0, 1 / 0.75])
+    assert torch.equal(dropped, dropped[:, :1, :1].expand_as(dropped))
+    assert dropped.mean().item() == pytest.approx(1.0, abs=0.03)
+
+    blocks = build_blocks(TransformerConfig(embed_dim=8, depth=3, num_heads=2, drop_path=0.1))
+    rates = [layer.p for layer in blocks.modules() if isinstance(layer, DropPath)]
+    assert rates == pytest.approx([0.0, 0.05, 0.1])

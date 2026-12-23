@@ -1,5 +1,7 @@
 """Patch and position embeddings."""
 
+import math
+
 import torch
 from torch import Tensor, nn
 
@@ -110,24 +112,19 @@ def sincos_2d(embed_dim: int, grid_size: int) -> Tensor:
 def sincos_3d(embed_dim: int, num_steps: int, grid_size: int) -> Tensor:
     """Compute 3D sine-cosine position embeddings for a sequence of square patch grids.
 
-    Half of the dimensions encode time, and a quarter each encode height and width.
+    Time, height, and width get a third of the dimensions each. If that is not a whole number of
+    sine-cosine pairs, the thirds are rounded up and the end of the last one is cut off.
 
     Args:
-        embed_dim: Embedding dimension, which must be divisible by eight.
+        embed_dim: Embedding dimension.
         num_steps: Number of time steps.
         grid_size: Number of patches along each side of the grid.
 
     Returns:
         Position embeddings with shape (1, num_steps * grid_size**2, embed_dim).
-
-    Raises:
-        ValueError: If embed_dim is not divisible by eight.
     """
-    if embed_dim % 8 != 0:
-        raise ValueError(f"embed_dim must be divisible by eight, got {embed_dim}")
-
-    time = sincos_1d(embed_dim // 2, torch.arange(num_steps, dtype=torch.float32))
-    space = sincos_2d(embed_dim // 2, grid_size).squeeze(0)
-    return torch.cat(
-        [time.repeat_interleave(len(space), dim=0), space.repeat(num_steps, 1)], dim=1
-    ).unsqueeze(0)
+    axis_dim = 2 * math.ceil(embed_dim / 6)
+    axes = [torch.arange(size, dtype=torch.float32) for size in (num_steps, grid_size, grid_size)]
+    positions = torch.meshgrid(*axes, indexing="ij")
+    embeddings = [sincos_1d(axis_dim, axis.reshape(-1)) for axis in positions]
+    return torch.cat(embeddings, dim=1)[:, :embed_dim].unsqueeze(0).contiguous()

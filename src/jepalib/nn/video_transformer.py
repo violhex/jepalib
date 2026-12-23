@@ -10,6 +10,7 @@ from jepalib.nn.transformer import (
     build_blocks,
     init_weights,
     rescale_residuals,
+    run_blocks,
 )
 
 
@@ -51,16 +52,20 @@ class VideoTransformer(nn.Module):
         self.apply(init_weights)
         rescale_residuals(self.blocks)
 
-    def forward(self, clips: Tensor, token_ids: Tensor | None = None) -> Tensor:
+    def forward(
+        self, clips: Tensor, token_ids: Tensor | None = None, num_layers: int = 1
+    ) -> Tensor:
         """Encode the tubelets of a clip.
 
         Args:
             clips: Clips with shape (B, C, T, H, W), at most as long as a full-length clip.
             token_ids: Indices of the tokens the encoder may see with shape (B, K), or None to use
                 every token.
+            num_layers: Number of blocks at the end whose normalized outputs are concatenated.
 
         Returns:
-            Normalized tokens with shape (B, K, D), or (B, N, D) if token_ids is None.
+            Normalized tokens with shape (B, K, num_layers * D), or (B, N, num_layers * D) if
+            token_ids is None.
         """
         num_steps = clips.shape[2] // self.tubelet_size
         height, width = (side // self.patch_size for side in clips.shape[-2:])
@@ -68,9 +73,7 @@ class VideoTransformer(nn.Module):
         if token_ids is not None:
             tokens = gather_tokens(tokens, token_ids)
 
-        for block in self.blocks:
-            tokens = block(tokens)
-        return self.norm(tokens)
+        return run_blocks(self.blocks, self.norm, tokens, num_layers)
 
     def _positions(self, num_steps: int, height: int, width: int) -> Tensor:
         """Fit the position embeddings to a clip.

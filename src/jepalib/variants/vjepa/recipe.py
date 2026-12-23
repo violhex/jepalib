@@ -23,7 +23,9 @@ class VJEPARecipe(Recipe[VJEPAConfig]):
     config_type = VJEPAConfig
     training_defaults = {
         "per_gpu_batch_size": 32,
+        "warmup_epochs": 40,
         "learning_rate": 3e-4,
+        "max_grad_norm": 10.0,
         "schedule_scale": 1.25,
     }
 

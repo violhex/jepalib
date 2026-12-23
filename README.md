@@ -62,7 +62,7 @@ model = jepalib.load_model("work_dir/ijepa_vitb/checkpoint_299")
 `--path_to_data` is the ImageNet root, with a `train/` folder holding one subfolder per class.
 
 ```bash
-uv run accelerate launch -m jepalib train ijepa \
+uv run accelerate launch --mixed_precision bf16 -m jepalib train ijepa \
     --experiment_name       "ijepa_vitb" \
     --path_to_data          "/path/to/ImageNet" \
     --working_directory     "work_dir" \
@@ -76,6 +76,36 @@ Defaults are ViT-B/16 at 224x224. Everything goes to `<working_directory>/<exper
 
 `uv run jepalib train ijepa --help` lists every flag.
 
+The learning rate is not scaled to the batch size. Meta used 2,048 images per step in total, so with one GPU expect to lower it.
+
+The defaults are the paper's ViT-B/16. For Meta's ViT-H/14 add `--patch_size 14 --encoder_embed_dim 1280 --encoder_depth 32 --encoder_num_heads 16 --predictor_depth 12 --warmup_epochs 40 --start_lr 2e-4`.
+
+### How close is it to the official training?
+
+I checked every variant against its paper, the official settings and, for I-JEPA and V-JEPA, the optimizer state inside Meta's released checkpoints. These are the defaults now:
+
+| | I-JEPA | V-JEPA | LeJEPA |
+| --- | --- | --- | --- |
+| Extra LayerNorm on the targets | yes | yes | no target encoder |
+| Predictor | one target block at a time | one learned mask token per kind of mask | none |
+| Weight decay | 0.04 to 0.4 on a cosine, not on biases and norms | same | 0.05 on everything |
+| Gradient clipping | none | 10 | none |
+| Warmup | 15 epochs | 40 epochs | 1 epoch |
+| Stochastic depth | none | none | 0.1 |
+
+Both Meta papers say the weight decay grows linearly. The values stored in their checkpoints only fit a cosine, so that is what this uses.
+
+Still different:
+
+- **V-JEPA learning rate and batch size.** See below, the official ones need 3,072 clips per step.
+- **LeJEPA extras.** The authors' ablation scripts also average the weights of the encoder that makes the targets (SWA), hide 30% of the patches and put a 512-dimensional layer before the projector. The paper calls the first one optional, with a small gain for ViTs. The README of the official code lists none of them.
+- **LeJEPA on several GPUs.** The projector's BatchNorm uses the statistics of each GPU on its own.
+- **Probes.** Papers train them on random crops, and V-JEPA uses an attention probe. See [Evaluating](#evaluating).
+
+The official I-JEPA, V-JEPA and LeJEPA code is non-commercial, so none of it is copied here. For V-JEPA's masks I read [V-JEPA 2](https://github.com/facebookresearch/vjepa2), which is MIT.
+
+Runs from before this change still load. To resume one, add `--decay_bias_and_norm`. The rest of the run then follows the new recipe, so finishing it with the old version is cleaner.
+
 ### Is it collapsing?
 
 The loss will not tell you, a collapsed model can have a great one. Every variant logs two numbers for that, in the progress bar and in the trackers:
@@ -85,14 +115,14 @@ The loss will not tell you, a collapsed model can have a great one. Every varian
 
 You need both. The rank ignores scale, so it can look fine while everything shrinks to a point.
 
-They are computed on what the loss compares against: the target encoder's output for I-JEPA and V-JEPA, the projector's output for LeJEPA. They are only logged, training is bit-identical without them.
+They are computed on the target encoder's output for I-JEPA and V-JEPA, before the extra LayerNorm, which would hide a shrinking scale. For LeJEPA it is the projector's output. They are only logged, training is bit-identical without them.
 
 ### LeJEPA
 
 Same command with `lejepa`:
 
 ```bash
-uv run accelerate launch -m jepalib train lejepa \
+uv run accelerate launch --mixed_precision bf16 -m jepalib train lejepa \
     --experiment_name       "lejepa_vitb" \
     --path_to_data          "/path/to/ImageNet" \
     --working_directory     "work_dir" \
@@ -124,6 +154,7 @@ uv run accelerate launch --mixed_precision bf16 -m jepalib train vjepa \
 - The defaults are ViT-B/16 on 16 frames at 224x224, which needs about 0.9 GB per clip. The command above should fit on a 12 GB card. Both numbers are estimates, nothing here has run on a GPU yet.
 - A clip is every 4th frame of the video (`--frame_stride`). Videos that are too short repeat their last frame.
 - Shrink the videos to roughly the training size first, or decoding will hold back the GPU.
+- The learning rate warms up for 40 epochs out of 300, like in the paper. Lower `--warmup_epochs` for shorter runs.
 - `short_range_hidden` and `long_range_hidden` are how much of the video each mask hides. The paper says about 90%, but its own settings give about 63% and 81% on a 14x14 grid.
 - `--schedule_scale` is 1.25 here, like in the paper: the schedules are stretched, so training stops before they finish.
 - The 3e-4 learning rate is a guess for small batches. The paper used 6.25e-4 with 3,072 clips per batch.
@@ -142,6 +173,7 @@ k-NN and a linear probe on frozen, mean pooled features, plus the two collapse m
 uv run jepalib evaluate work_dir/ijepa_vitb/checkpoint_299 --path_to_data "/path/to/ImageNet"
 ```
 
+- `--feature_layers` concatenates the last few encoder layers. The LeJEPA README probes the last 2, the I-JEPA paper reports the better of the last 1 and the last 4.
 - It uses 100 training images per class. Papers use all of them, that is `--train_images_per_class 1300` on ImageNet.
 - The probe is a logistic regression. It holds out a fifth of the training images to pick the L2 penalty, so the validation labels only see the final probe. `--penalty` sets it by hand.
 - No augmentation: every image is encoded once. Papers usually train the probe on random crops, so expect to land a bit below them.
@@ -162,7 +194,8 @@ The second command compares it with the paper on CIFAR-100. What I got with ViT-
 | Check | Published | jepalib |
 | --- | --- | --- |
 | Encoder output on one photo, from Hugging Face's converter | 9 values | same, within 0.00005 |
-| Training loss, last epoch of Meta's log | 0.1823 | 0.1825 ± 0.007 (128 Imagenette images, their recipe) |
+| Training loss, last epoch of Meta's log | 0.1823 | 0.181 ± 0.003 (256 Imagenette images) |
+| Training loss, first step of Meta's log | 0.471 | 0.476 (64 Imagenette images, random weights) |
 | CIFAR-100, linear probe (Table 3) | 87.5% | 84.5% |
 | CIFAR-100, k-NN | not reported | 72.2% |
 
@@ -172,7 +205,7 @@ ImageNet is the bigger test, 79.3% (Table 1), with `jepalib evaluate`. Not run y
 
 The weights are non-commercial (CC BY-NC 4.0). They are not in this repo, and neither is anything converted from them.
 
-Loading them does not make training identical. The official code differs from this one in two ways: it normalizes the targets with one more LayerNorm, and it predicts each target block on its own instead of all four together.
+The two losses come from the same code that `train` runs, so the loss, the masks and the starting point agree with theirs. That is not a full training run, which is still to do.
 
 ## Sweeps
 
