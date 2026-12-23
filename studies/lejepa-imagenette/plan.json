@@ -128,6 +128,7 @@
     "val": 1000
   },
   "max_rescore_gap": 0.003,
+  "min_batch_std": 0.25,
   "min_embedding_std": 0.05,
   "min_effective_rank": 5,
   "script": "scripts/study_imagenette.sh",

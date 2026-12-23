@@ -135,8 +135,11 @@ class Plan:
         confirm_images: Number of images by split that the confirmation uses.
         scored_per_class: Labelled images per class that the scores use, by split.
         max_rescore_gap: Largest difference between a score and the one from the saved model.
-        min_embedding_std: Lowest spread of the features that does not count as collapse.
-        min_effective_rank: Lowest effective rank that does not count as collapse.
+        min_batch_std: Lowest embedding_std of the training batches that does not count as collapse.
+            It is measured where the loss works, so it shows a collapse first.
+        min_embedding_std: Lowest spread of the scored features that does not count as collapse.
+        min_effective_rank: Lowest effective rank of the scored features that does not count as
+            collapse.
         script: Script of the repository that runs a training step on a rented machine.
         max_cost: Highest cost in dollars of every rented step.
         max_hours: Longest rental in hours of every rented step.
@@ -165,6 +168,7 @@ class Plan:
     confirm_images: Mapping[str, int]
     scored_per_class: Mapping[str, int]
     max_rescore_gap: float
+    min_batch_std: float
     min_embedding_std: float
     min_effective_rank: float
     script: str
@@ -756,6 +760,10 @@ def _check_short(study: Study, evidence: Mapping[str, Any]) -> list[str]:
             found.append(f"{arm.name}: the loss is not finite for all {plan.short_epochs} epochs")
         elif losses[-1] >= losses[0]:
             found.append(f"{arm.name}: the loss did not fall")
+        if not run["batches"]["embedding_std"] >= plan.min_batch_std:
+            found.append(
+                f"{arm.name}: embedding_std is {run['batches']['embedding_std']:.3g} in training"
+            )
         if not trained["embedding_std"] >= plan.min_embedding_std:
             found.append(f"{arm.name}: embedding_std is {trained['embedding_std']:.3g}")
         if not trained["effective_rank"] >= plan.min_effective_rank:
