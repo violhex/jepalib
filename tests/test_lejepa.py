@@ -1,10 +1,11 @@
+import json
 import os
 import pickle
 import socket
 import subprocess
 import sys
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from threading import Timer
 from unittest.mock import Mock
@@ -279,9 +280,22 @@ def test_earlier_checkpoint_named_like_an_export_is_kept(
     model = LeJEPA(tiny_lejepa_config)
     checkpoint = save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "initial")
     checkpoint = checkpoint.rename(tmp_path / "initial.part")
+    weights = (checkpoint / "model.safetensors").read_bytes()
     with pytest.raises(FileExistsError, match="already holds a run"):
-        save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "initial")
+        save_model(LeJEPA(tiny_lejepa_config), "lejepa", tiny_lejepa_config, tmp_path, "initial")
+    assert (checkpoint / "model.safetensors").read_bytes() == weights
     load_model(checkpoint)
+
+
+def test_saved_configuration_keeps_lists_and_tuples_apart() -> None:
+    @dataclass(frozen=True)
+    class Widths:
+        exact: list[int]
+        fixed: tuple[int, ...]
+
+    config = Widths(exact=[1, 2], fixed=(3, 4))
+    record = json.loads(json.dumps(asdict(config)))
+    assert checkpoints._build_dataclass(Widths, record) == config
 
 
 def test_interrupted_export_can_be_repeated(
@@ -298,14 +312,16 @@ def test_interrupted_export_can_be_repeated(
 def test_weights_of_an_earlier_interrupted_export_are_set_aside(
     tiny_lejepa_config: LeJEPAConfig, tmp_path: Path
 ) -> None:
-    model = LeJEPA(tiny_lejepa_config)
-    save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "official")
+    earlier_model, model = LeJEPA(tiny_lejepa_config), LeJEPA(tiny_lejepa_config)
+    checkpoint = save_model(earlier_model, "lejepa", tiny_lejepa_config, tmp_path, "official")
+    weights = (checkpoint / "model.safetensors").read_bytes()
     (tmp_path / "config.json").unlink()
     with pytest.raises(FileExistsError, match="already holds a run"):
         save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "other")
     load_model(save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "official"))
     [earlier] = tmp_path.glob("official.*.part")
-    assert (earlier / "model.safetensors").is_file()
+    assert (earlier / "model.safetensors").read_bytes() == weights
+    assert (checkpoint / "model.safetensors").read_bytes() != weights
 
     (tmp_path / "config.json").unlink()
     (tmp_path / "official" / "optimizer.bin").touch()

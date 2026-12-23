@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, fields, is_dataclass
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, get_type_hints
+from typing import Any, get_origin, get_type_hints
 from uuid import uuid4
 
 from safetensors.torch import load_file, save_file
@@ -228,7 +228,8 @@ def _build_dataclass[ConfigT](config_type: type[ConfigT], values: Mapping[str, A
 
     Args:
         config_type: Dataclass to build.
-        values: Field values, with nested dataclasses as mappings and tuples as lists.
+        values: Field values, with nested dataclasses as mappings and tuples as lists. Lists stay
+            lists only where the dataclass asks for one.
 
     Returns:
         The configuration.
@@ -242,9 +243,10 @@ def _build_dataclass[ConfigT](config_type: type[ConfigT], values: Mapping[str, A
         if item.name not in values:
             continue
         value = values[item.name]
-        if isinstance(value, Mapping) and is_dataclass(hints[item.name]):
+        hint = hints[item.name]
+        if isinstance(value, Mapping) and is_dataclass(hint):
             value = _build_dataclass(hints[item.name], value)
-        elif isinstance(value, list):
+        elif isinstance(value, list) and list not in (hint, get_origin(hint)):
             value = tuple(value)
         kwargs[item.name] = value
     return config_type(**kwargs)
