@@ -15,6 +15,9 @@ class ViewConfig:
         small_size: Height and width of the small crops in pixels.
         large_scale: Range of the image fraction covered by a large crop.
         small_scale: Range of the image fraction covered by a small crop.
+        color_jitter: Largest change of brightness, contrast, saturation, and hue.
+        blur_kernel_size: Width of the blur kernel in pixels, or None for one that fits the radius.
+        solarize_probability: Share of the crops that are solarized.
     """
 
     num_large: int = 2
@@ -22,6 +25,9 @@ class ViewConfig:
     small_size: int = 96
     large_scale: tuple[float, float] = (0.3, 1.0)
     small_scale: tuple[float, float] = (0.05, 0.3)
+    color_jitter: tuple[float, float, float, float] = (0.4, 0.4, 0.2, 0.1)
+    blur_kernel_size: int | None = None
+    solarize_probability: float = 0.2
 
     def __post_init__(self) -> None:
         """Validate the counts and ranges."""
@@ -34,6 +40,12 @@ class ViewConfig:
             low, high = getattr(self, name)
             if not 0.0 < low <= high <= 1.0:
                 raise ValueError(f"{name} must satisfy 0 < low <= high <= 1, got {(low, high)}")
+        if self.blur_kernel_size is not None and self.blur_kernel_size % 2 != 1:
+            raise ValueError(f"blur_kernel_size must be odd, got {self.blur_kernel_size}")
+        if not 0.0 <= self.solarize_probability <= 1.0:
+            raise ValueError(
+                f"solarize_probability must be between 0 and 1, got {self.solarize_probability}"
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -65,6 +77,9 @@ class LeJEPAConfig:
         patch_size: Height and width of each square patch in pixels.
         in_channels: Number of input image channels.
         encoder: Size of the encoder.
+        class_token_dim: Dimension of the image features that a linear layer reads from a class
+            token, or None to average the patches. With a class token the encoder also has learned
+            positions and the initial weights of timm, like the authors' minimal example.
         projector: Size of the projector.
         views: Random crops taken from every image.
         sigreg: Regularizer that prevents collapse.
@@ -76,6 +91,7 @@ class LeJEPAConfig:
     patch_size: int = 16
     in_channels: int = 3
     encoder: TransformerConfig = TransformerConfig(drop_path=0.1)
+    class_token_dim: int | None = None
     projector: ProjectorConfig = ProjectorConfig()
     views: ViewConfig = ViewConfig()
     sigreg: SIGReg = SIGReg()
@@ -91,6 +107,8 @@ class LeJEPAConfig:
                 raise ValueError(
                     f"{name} ({size}) must be divisible by patch_size ({self.patch_size})"
                 )
+        if self.class_token_dim is not None and self.class_token_dim < 1:
+            raise ValueError(f"class_token_dim must be positive, got {self.class_token_dim}")
         if not 0.0 <= self.sigreg_weight <= 1.0:
             raise ValueError(f"sigreg_weight must be between 0 and 1, got {self.sigreg_weight}")
 

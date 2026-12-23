@@ -17,6 +17,7 @@ if (($#)); then shift; fi
 results=${RESULTS_DIR:-results}
 data=data/imagenette2-320
 train_data=data/imagenette2-${TRAIN_SIZE:-320}
+model=(--img_size 128 --patch_size 8 --small_crop_size 48 --encoder_embed_dim 384 --encoder_num_heads 6)
 mkdir -p data work_dir "$results"
 
 for folder in "$data" "$train_data"; do
@@ -46,22 +47,20 @@ trap 'kill $!' EXIT
 
 for seed in "${seeds[@]}"; do
     name=lejepa_seed$seed
-    uv run --no-sync python - "$name" "$seed" <<'PYTHON'
+    uv run --no-sync python - "$name" "$seed" "${model[@]}" "$@" <<'PYTHON'
 import sys
-from argparse import ArgumentParser
 from pathlib import Path
 
 from accelerate.utils import set_seed
 
 import jepalib
+from jepalib.cli import build_parser
 from jepalib.training import save_model
 
-name, seed = sys.argv[1:]
+name, seed, *flags = sys.argv[1:]
+required = ["--experiment_name", name, "--path_to_data", "data", "--working_directory", "work_dir"]
 recipe = jepalib.get_recipe("lejepa")
-parser = ArgumentParser()
-recipe.add_arguments(parser)
-flags = "--img_size 128 --patch_size 8 --small_crop_size 48 --encoder_embed_dim 384"
-config = recipe.config_from_args(parser.parse_args([*flags.split(), "--encoder_num_heads", "6"]))
+config = recipe.config_from_args(build_parser().parse_args(["train", "lejepa", *required, *flags]))
 set_seed(int(seed))
 save_model(recipe.build_model(config), "lejepa", config, Path("work_dir", f"{name}_untrained"), "initial")
 PYTHON
@@ -72,8 +71,7 @@ PYTHON
         --experiment_name "$name" \
         --path_to_data "$train_data" \
         --working_directory work_dir \
-        --img_size 128 --patch_size 8 --small_crop_size 48 \
-        --encoder_embed_dim 384 --encoder_num_heads 6 \
+        "${model[@]}" \
         --checkpoint_activations \
         --per_gpu_batch_size 256 \
         --epochs "$epochs" \

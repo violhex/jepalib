@@ -8,7 +8,7 @@ from PIL import Image
 
 import jepalib
 from jepalib.nn import DropPath, TransformerConfig, build_blocks
-from jepalib.training import TrainingConfig, load_model
+from jepalib.training import TrainingConfig, load_model, save_model
 from jepalib.variants.lejepa import (
     LeJEPA,
     LeJEPABatch,
@@ -106,6 +106,38 @@ def test_encode_returns_one_token_per_patch(tiny_lejepa_config: LeJEPAConfig) ->
     assert LeJEPA(tiny_lejepa_config).encode(torch.randn(2, 3, 32, 32)).shape == (2, 64, 16)
 
 
+def test_class_token_replaces_the_patch_average(tiny_lejepa_config: LeJEPAConfig) -> None:
+    config = replace(tiny_lejepa_config, class_token_dim=20)
+    model = LeJEPA(config).eval()
+    batch = make_batch(config)
+    assert model.encode(batch.large[:, 0]).shape == (4, 1, 20)
+    model(batch).backward()
+    parameters = dict(model.named_parameters())
+    assert {id(p) for p in parameters.values()} == {id(p) for p in model.trainable_parameters()}
+    assert [name for name, p in parameters.items() if p.grad is None] == []
+    with pytest.raises(ValueError, match="last layer"):
+        model.encode(batch.large[:, 0], num_layers=2)
+
+
+def test_class_token_model_survives_saving(
+    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path
+) -> None:
+    views = replace(
+        tiny_lejepa_config.views,
+        color_jitter=(0.8, 0.8, 0.8, 0.2),
+        blur_kernel_size=7,
+        solarize_probability=0.1,
+    )
+    config = replace(tiny_lejepa_config, class_token_dim=20, views=views)
+    model = LeJEPA(config).eval()
+    save_model(model, "lejepa", config, tmp_path, "initial")
+    loaded = load_model(tmp_path / "initial").eval()
+    assert isinstance(loaded, LeJEPA)
+    assert loaded.config == config
+    images = torch.randn(2, 3, config.image_size, config.image_size)
+    torch.testing.assert_close(loaded.encode(images), model.encode(images))
+
+
 def test_training_can_resume(
     tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path
 ) -> None:
@@ -147,6 +179,7 @@ def test_training_can_resume(
         ({"views": ViewConfig(small_size=98)}, "small_size"),
         ({"image_size": 100}, "image_size"),
         ({"sigreg_weight": 1.5}, "sigreg_weight"),
+        ({"class_token_dim": 0}, "class_token_dim"),
     ],
 )
 def test_invalid_config_raises(changes: dict[str, object], message: str) -> None:

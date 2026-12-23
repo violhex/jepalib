@@ -141,6 +141,19 @@ uv run accelerate launch --mixed_precision bf16 -m jepalib train lejepa \
 - `embedding_std` should head toward 1.
 - The learning rate and weight decay defaults are different from I-JEPA's. In Python, pass them along with `TrainingConfig(..., **jepalib.get_recipe("lejepa").training_defaults)`.
 
+The defaults are the authors' ImageNet settings. Their [minimal example](https://github.com/rbalestr-lab/lejepa/blob/main/MINIMAL.md) for Imagenette is a different setup: 4 equal crops, a class token instead of the patch average, stronger color changes and a smaller projector. To train that one instead:
+
+```bash
+TRAIN_SIZE=160 scripts/imagenette.sh 100 0 -- \
+    --num_large_crops 4 --num_small_crops 0 --min_large_scale 0.08 \
+    --color_jitter 0.8 0.8 0.8 0.2 --blur_kernel_size 7 --solarize_probability 0.1 \
+    --class_token_dim 512 --projector_output_dim 16 \
+    --sigreg_weight 0.02 --num_directions 256 --sigreg_limit 3 --sigreg_points 33 \
+    --learning_rate 2e-3 --start_lr 2e-5 --final_lr 1e-3
+```
+
+With the same weights and crops, the loss and the gradients match their code. They train for 800 epochs.
+
 - `--checkpoint_activations` recomputes activations instead of keeping them. Slower, but the gradients are the same and it takes far less memory. ViT-S/8 at batch size 256 needs about 34 GB without it.
 
 ### V-JEPA
