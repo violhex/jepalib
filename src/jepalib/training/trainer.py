@@ -69,7 +69,10 @@ class Trainer[ConfigT]:
             FileExistsError: If the run folder holds weights of a model with other settings.
         """
         resuming = config.resume_from_checkpoint is not None
-        check_run_folder(recipe.name, model_config, config.run_dir, resuming=resuming)
+        self._check_run_folder = partial(
+            check_run_folder, recipe.name, model_config, config.run_dir, resuming=resuming
+        )
+        self._check_run_folder()
         self.config = config
         self.on_epoch_end = on_epoch_end
         self.accelerator = self._build_accelerator(recipe.name, model_config)
@@ -115,7 +118,13 @@ class Trainer[ConfigT]:
 
         Returns:
             The trained model, without distributed wrappers.
+
+        Raises:
+            FileExistsError: If weights of a model with other settings were saved to the run folder
+                in the meantime.
         """
+        self._check_run_folder()
+        self.accelerator.wait_for_everyone()
         first_epoch = self._resume()
         if self.accelerator.is_main_process:
             self._save_run_config()

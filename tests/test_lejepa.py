@@ -9,7 +9,7 @@ from PIL import Image
 import jepalib
 from jepalib.evaluation.features import FeatureConfig, collect_features
 from jepalib.nn import DropPath, TransformerConfig, build_blocks
-from jepalib.training import TrainingConfig, load_model, save_model
+from jepalib.training import Trainer, TrainingConfig, load_model, save_model
 from jepalib.training.checkpoints import check_run_folder
 from jepalib.variants.lejepa import (
     LeJEPA,
@@ -127,6 +127,39 @@ def test_new_run_keeps_the_record_of_saved_weights(
     (tmp_path / "config.json").unlink()
     with pytest.raises(FileExistsError, match="without config.json"):
         check_run_folder("lejepa", tiny_lejepa_config, tmp_path, resuming=False)
+
+
+def test_run_can_resume_with_less_memory(tiny_lejepa_config: LeJEPAConfig, tmp_path: Path) -> None:
+    save_model(LeJEPA(tiny_lejepa_config), "lejepa", tiny_lejepa_config, tmp_path, "checkpoint_0")
+    encoder = tiny_lejepa_config.encoder
+    changed = replace(encoder, checkpoint_activations=not encoder.checkpoint_activations)
+    smaller = replace(tiny_lejepa_config, encoder=changed)
+    check_run_folder("lejepa", smaller, tmp_path, resuming=True)
+    deeper = replace(tiny_lejepa_config, encoder=replace(changed, depth=encoder.depth + 1))
+    with pytest.raises(FileExistsError, match="repeat its settings"):
+        check_run_folder("lejepa", deeper, tmp_path, resuming=True)
+
+
+def test_run_folder_is_checked_again_before_training(
+    tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path
+) -> None:
+    training_config = TrainingConfig(
+        experiment_name="run",
+        path_to_data=image_folder,
+        working_directory=tmp_path,
+        epochs=1,
+        warmup_epochs=0,
+        per_gpu_batch_size=4,
+        num_workers=0,
+    )
+    trainer = Trainer(jepalib.get_recipe("lejepa"), tiny_lejepa_config, training_config)
+    other = replace(tiny_lejepa_config, class_token_dim=20)
+    run_dir = tmp_path / "run"
+    save_model(LeJEPA(other), "lejepa", other, run_dir, "initial")
+    saved = (run_dir / "config.json").read_text()
+    with pytest.raises(FileExistsError, match="other settings"):
+        trainer.fit()
+    assert (run_dir / "config.json").read_text() == saved
 
 
 def test_attentive_probe_reads_the_patches_behind_a_class_token(

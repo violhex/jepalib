@@ -10,6 +10,7 @@ from typing import Any, get_type_hints
 from safetensors.torch import load_file, save_file
 
 from jepalib.base import JEPAModel, Recipe
+from jepalib.nn.transformer import EXECUTION_ONLY
 from jepalib.registry import get_recipe
 from jepalib.training.config import TrainingConfig
 
@@ -69,7 +70,8 @@ def save_run_config(variant: str, model_config: Any, training_config: TrainingCo
 def check_run_folder(variant: str, model_config: Any, run_dir: Path, *, resuming: bool) -> None:
     """Refuse a run whose model differs from the weights already in its folder.
 
-    All weights of a folder are read with its one configuration, which the run replaces.
+    All weights of a folder are read with its one configuration, which the run replaces. Settings
+    that only change how the model is computed, such as checkpoint_activations, may differ.
 
     Args:
         variant: Name of the variant.
@@ -89,7 +91,7 @@ def check_run_folder(variant: str, model_config: Any, run_dir: Path, *, resuming
             return
         raise FileExistsError(f"{run_dir} holds weights without {CONFIG_NAME}, choose another name")
     recipe, earlier = load_recipe(saved)
-    if (recipe.name, earlier) != (variant, model_config):
+    if (recipe.name, _model_settings(earlier)) != (variant, _model_settings(model_config)):
         advice = "repeat its settings" if resuming else "choose another experiment_name"
         raise FileExistsError(
             f"{run_dir} holds weights of a model with other settings, {advice}: "
@@ -170,6 +172,26 @@ def _holds_weights(folder: Path) -> bool:
         Whether it is a checkpoint of the trainer or was written by save_model.
     """
     return folder.name.startswith("checkpoint_") or (folder / WEIGHTS_NAME).is_file()
+
+
+def _model_settings(config: Any) -> dict[str, Any]:
+    """Collect the settings that decide which model a configuration describes.
+
+    Args:
+        config: Dataclass instance, which may hold others.
+
+    Returns:
+        The values by field name, without fields marked as EXECUTION_ONLY.
+    """
+    values = {
+        item.name: getattr(config, item.name)
+        for item in fields(config)
+        if not item.metadata.get(EXECUTION_ONLY)
+    }
+    return {
+        name: _model_settings(value) if is_dataclass(value) else value
+        for name, value in values.items()
+    }
 
 
 def _build_dataclass[ConfigT](config_type: type[ConfigT], values: Mapping[str, Any]) -> ConfigT:

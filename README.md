@@ -455,7 +455,7 @@ The training loop knows nothing about the variants. It asks the model for a loss
 
 ## Adding a variant
 
-1. Write the model as a `JEPAModel`: `forward` returns the loss, `encode` returns features, `trainable_parameters` lists what the optimizer gets.
+1. Write the model as a `JEPAModel`: `forward` returns the loss, `encode` returns features, `trainable_parameters` lists what the optimizer gets. Set `max_feature_layers` too if `encode` only has the last few blocks to offer.
 2. Write a `Recipe`: its name, config, training and evaluation datasets, collate function and flags. Set `training_defaults` if the usual learning rate or weight decay does not fit.
 3. Call `jepalib.register(MyRecipe())`.
 

@@ -105,9 +105,10 @@ def collect_features[ConfigT](
             that many layers.
     """
     config = config if config is not None else FeatureConfig()
-    if config.feature_layers > model.max_feature_layers:
+    available = model.max_feature_layers
+    if available is not None and config.feature_layers > available:
         raise ValueError(
-            f"this model has features of at most {model.max_feature_layers} layers, got "
+            f"this model has features of at most {available} layers, got "
             f"feature_layers={config.feature_layers}"
         )
     train_set = recipe.build_eval_dataset(model_config, path_to_data, "train")

@@ -112,9 +112,9 @@ class JEPAModel(nn.Module, ABC):
         return tokens
 
     @property
-    @abstractmethod
-    def max_feature_layers(self) -> int:
-        """Largest num_layers that encode accepts."""
+    def max_feature_layers(self) -> int | None:
+        """Largest num_layers that encode accepts, or None if the model does not say."""
+        return None
 
     @abstractmethod
     def trainable_parameters(self) -> list[nn.Parameter]:
