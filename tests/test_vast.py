@@ -59,7 +59,9 @@ class FakeVast:
 
 
 def rental(vast: ModuleType, seconds: float) -> Any:
-    return vast.Rental(instance_id=7, ends_at=vast.time.time() + seconds, hourly=0.4)
+    return vast.Rental(
+        instance_id=7, ends_at=vast.time.time() + seconds, hourly=0.4, host_secret="s"
+    )
 
 
 def test_offers_are_ranked_by_total_cost(vast: ModuleType) -> None:
@@ -95,7 +97,7 @@ def test_failed_key_destroys_the_machine(vast: ModuleType) -> None:
         client, "RTX_4090", 40, vast.Limits(max_price=1, max_hours=1, max_cost=9)
     )[0]
     with pytest.raises(ConnectionError):
-        vast.rent(client, offer, "", "key", 40, "run", 1.0)
+        vast.rent(client, offer, "", "key", 40, "run", 1.0, "s")
     assert not client.rented
 
 
@@ -113,7 +115,7 @@ def test_gone_offer_is_told_apart(
     offer = vast.find_offers(client, "RTX_4090", 40, limits)[0]
     monkeypatch.setattr(client, "create_instance", create_instance)
     with pytest.raises(vast.OfferGoneError) as refused:
-        vast.rent(client, offer, "", "key", 40, "run", 1.0)
+        vast.rent(client, offer, "", "key", 40, "run", 1.0, "s")
     assert str(refused.value) == f"offer {offer.id} was refused: " + ("unavailable " * 40)[:300]
 
 
@@ -192,7 +194,9 @@ def dataset(vast: ModuleType) -> Any:
 
 def test_rental_survives_a_restart(vast: ModuleType, tmp_path: Path) -> None:
     for archive, folder in ((None, None), (dataset(vast), None), (None, str(tmp_path))):
-        saved = vast.Rental(instance_id=7, ends_at=1.0, hourly=0.4, dataset=archive, upload=folder)
+        saved = vast.Rental(
+            instance_id=7, ends_at=1.0, hourly=0.4, host_secret="s", dataset=archive, upload=folder
+        )
         saved.save(tmp_path / "rental.json")
         assert vast.Rental.load(tmp_path / "rental.json") == saved
 
@@ -216,7 +220,7 @@ def test_dataset_link_is_only_sent_over_ssh(
     assert sent[-1][1] == 'url = "https://secret"'
     assert all("secret" not in command for command, _ in sent)
     assert "secret" not in caplog.text
-    assert "secret" not in vast.startup_script("abc", ["job.sh"], 1.0, dataset(vast))
+    assert "https://secret" not in vast.startup_script("abc", ["job.sh"], 1.0, "s", dataset(vast))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake scp")
@@ -238,6 +242,77 @@ def test_broken_off_download_keeps_the_earlier_file(
         machine.download("model", target)
     assert target.read_text() == "complete\n"
     assert list(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")
+def test_only_the_rented_machine_proves_its_host_key(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "ssh_host_ed25519_key.pub").write_text("ssh-ed25519 REAL root@machine\n")
+    (tmp_path / "ssh_host_rsa_key.pub").write_text("ssh-rsa OTHER root@machine\n")
+    (tmp_path / "started").touch()
+    monkeypatch.setattr(vast, "WORKSPACE", str(tmp_path))
+    startup = vast.startup_script("abc", ["job.sh"], 1, "secret")
+    keep = next(line for line in startup.splitlines() if "host_secret" in line)
+    subprocess.run(["bash", "-c", keep], cwd=tmp_path, check=True)
+    assert (tmp_path / "host_secret").stat().st_mode & 0o777 == 0o600
+    prove = vast.PROVE_HOST_KEYS.replace("/workspace", str(tmp_path))
+    prove = prove.replace("/etc/ssh", str(tmp_path))
+    proofs = subprocess.check_output(["bash", "-c", prove], text=True)
+    monkeypatch.setattr(vast.Machine, "run", lambda self, command: proofs)
+
+    known = tmp_path / "known_hosts"
+    known.write_text("[other]:40 ssh-ed25519 FAKE\n[host]:40 ssh-ed25519 REAL\n")
+    machine = vast.Machine("host", 40, tmp_path / "key", tmp_path)
+    with pytest.raises(vast.HostKeyError):
+        machine.verify_host("another secret")
+    assert "StrictHostKeyChecking=accept-new" in machine.options
+    machine.verify_host("secret")
+    assert "StrictHostKeyChecking=yes" in machine.options
+    for impostor in ("[host]:40 ssh-ed25519 FAKE\n", ""):
+        known.write_text(impostor)
+        with pytest.raises(vast.HostKeyError):
+            vast.Machine("host", 40, tmp_path / "key", tmp_path).verify_host("secret")
+
+
+def test_unproven_machine_gets_no_inputs(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeVast()
+    send = Mock()
+    verify = Mock(side_effect=vast.HostKeyError("no proof"))
+    monkeypatch.setattr(vast, "send_inputs", send)
+    monkeypatch.setattr(vast.Machine, "verify_host", verify)
+    with pytest.raises(vast.StartError, match="no proof"):
+        vast.watch(client, rental(vast, 0.2), tmp_path / "key", tmp_path, wait=0.05)
+    assert verify.called
+    send.assert_not_called()
+    assert not client.rented
+
+
+def test_machine_of_an_older_version_is_left_running(vast: ModuleType, tmp_path: Path) -> None:
+    client = FakeVast()
+    old = vast.Rental(instance_id=7, ends_at=vast.time.time() + 60, hourly=0.4)
+    with pytest.raises(ValueError, match="older version"):
+        vast.watch(client, old, tmp_path / "key", tmp_path)
+    assert client.rented
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
+@pytest.mark.usefixtures("local_ssh")
+def test_uploads_stop_at_the_traffic_that_was_budgeted(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "models"
+    folder.mkdir()
+    monkeypatch.setattr(vast.Machine, "run", lambda self, command: "waiting")
+    (tmp_path / "bin" / "ssh").write_text("#!/bin/bash\ncat > /dev/null\nexit 255\n")
+    machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
+    for _ in range(vast.INPUT_TRIES):
+        with pytest.raises(subprocess.CalledProcessError):
+            machine.upload(folder, 60)
+    with pytest.raises(RuntimeError, match="failed 3 times"):
+        machine.upload(folder, 60)
 
 
 def test_dataset_link_is_only_signed_for_https(
@@ -636,6 +711,7 @@ def test_watch_resumes_transfers_before_polling(
         instance_id=7,
         ends_at=100,
         hourly=0.4,
+        host_secret="s",
         dataset=dataset(vast),
         upload=str(tmp_path / "models"),
         upload_state="state",
@@ -662,7 +738,11 @@ def test_refused_inputs_end_the_run(
 ) -> None:
     client = FakeVast()
     saved = vast.Rental(
-        instance_id=7, ends_at=vast.time.time() + 60, hourly=0.4, upload=str(tmp_path / "models")
+        instance_id=7,
+        ends_at=vast.time.time() + 60,
+        hourly=0.4,
+        host_secret="s",
+        upload=str(tmp_path / "models"),
     )
     machine = Mock()
     machine.upload.side_effect = problem
@@ -686,6 +766,7 @@ def test_lost_connection_does_not_end_the_run(
         instance_id=7,
         ends_at=vast.time.time() + 60,
         hourly=0.4,
+        host_secret="s",
         dataset=dataset(vast),
         upload=str(tmp_path / "models"),
     )
@@ -744,7 +825,7 @@ def test_startup_gates_job_on_dataset_fetch(
     fetch = repo / "scripts" / "fetch_dataset.sh"
     fetch.write_text(f"exit {0 if fetch_succeeds else 7}\n")
     (repo / "job.sh").write_text('printf "%s\\n" "$DATASET_DIR" "$UPLOAD_DIR" "$1"\n')
-    startup = vast.startup_script("abc", ["job.sh", "two words"], 1, dataset(vast), True)
+    startup = vast.startup_script("abc", ["job.sh", "two words"], 1, "s", dataset(vast), True)
     job = startup.split("<<'JOB'\n", 1)[1].split("\nJOB\n", 1)[0]
 
     # Execute the generated job without contacting GitHub or installing dependencies.
@@ -776,7 +857,7 @@ def test_job_waits_for_the_upload(
     monkeypatch.setattr(vast, "UPLOAD_DIR", str(upload))
     (tmp_path / "jepalib").mkdir()
     (tmp_path / "jepalib" / "job.sh").write_text("echo job >> ../calls\n")
-    startup = vast.startup_script("abc", ["job.sh"], 1, None, True)
+    startup = vast.startup_script("abc", ["job.sh"], 1, "s", None, True)
     job = startup.split("<<'JOB'\n", 1)[1].split("\nJOB\n", 1)[0]
     arrive = f"[[ $(wc -l < {tmp_path}/calls) == 2 ]] && mkdir {upload}"
     sleep = f"sleep() {{ echo wait >> {tmp_path}/calls; {arrive}; :; }}"

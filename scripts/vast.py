@@ -18,6 +18,9 @@ up again. Needs ssh, scp, and ssh-keygen.
 With `--dataset` the machine first unpacks a tar archive from an S3 bucket. This computer signs a
 link that expires, so no storage key ever reaches the machine. The key comes from a profile
 in `~/.aws`. `--upload` sends a local folder over SSH.
+
+Vast.ai does not tell which SSH host key a machine has. The startup script therefore carries a
+random secret, and a machine only counts as the rented one if it proves its host key with it.
 """
 
 import hashlib
@@ -25,6 +28,7 @@ import json
 import logging
 import math
 import re
+import secrets
 import shlex
 import subprocess
 import tarfile
@@ -54,17 +58,23 @@ UPLOAD_DIR = f"{WORKSPACE}/upload"
 WAITING_SUFFIX = ".waiting"
 MAX_TRIES = 3
 TRANSFER_TRIES = 5
+INPUT_TRIES = 3
 GIT_TIMEOUT = 300
 SSH_FAILED = 255
 RECORD_NAME = "rental.json"
 FETCHER = "scripts/fetch_dataset.sh"
 REFUSED_STATUSES = frozenset({400, 404, 410})
 FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
+PROVE_HOST_KEYS = (
+    f"cd {WORKSPACE} && test -f started && for file in /etc/ssh/ssh_host_*_key.pub; do "
+    "{ cut -d' ' -f1,2 \"$file\"; cat host_secret; } | sha256sum; done"
+)
 
 ONSTART = """\
 touch ~/.no_auto_tmux
 mkdir -p {workspace}/results
 cd {workspace}
+(umask 077; echo {host_secret} > host_secret)
 [ -f deadline ] || echo $(( $(date +%s) + {seconds} )) > deadline
 cat > guard.sh <<'GUARD'
 while [ "$(date +%s)" -lt "$(cat {workspace}/deadline)" ]; do sleep 20; done
@@ -114,6 +124,10 @@ class StartError(RuntimeError):
     """A machine that did not get ready to run the job."""
 
 
+class HostKeyError(RuntimeError):
+    """A server that did not prove to be the rented machine."""
+
+
 class OfferGoneError(RuntimeError):
     """An offer that Vast.ai refused to rent out, usually because it is gone."""
 
@@ -126,7 +140,7 @@ class Limits:
         max_price: Highest hourly price in dollars.
         max_hours: Hours after which the machine is destroyed.
         max_cost: Highest total in dollars, for the full time and the expected downloads.
-        download_gb: Expected downloads in GB.
+        download_gb: Highest expected downloads in GB, with the tries that may repeat.
         min_cores: Lowest number of virtual CPUs.
         min_ghz: Lowest CPU clock rate in GHz.
     """
@@ -243,6 +257,7 @@ class Rental:
         instance_id: Identifier of the machine.
         ends_at: Unix time after which this computer destroys the machine.
         hourly: Price per hour in dollars.
+        host_secret: Secret of the startup script, with which the machine proves its host key.
         dataset: Archive that the job waits for, if any.
         upload: Local folder that the job waits for, if any.
         upload_state: State of that folder when the machine was rented, from folder_state.
@@ -251,6 +266,7 @@ class Rental:
     instance_id: int
     ends_at: float
     hourly: float
+    host_secret: str = ""
     dataset: Dataset | None = None
     upload: str | None = None
     upload_state: str | None = None
@@ -312,6 +328,7 @@ class Machine:
         self.port = port
         self.run_dir = run_dir
         self.linked = False
+        self.uploads = 0
         self.options = [
             "-i",
             str(key.resolve()),
@@ -349,6 +366,31 @@ class Machine:
             timeout=300,
             cwd=self.run_dir,
         ).stdout
+
+    def verify_host(self, secret: str) -> None:
+        """Check that this is the rented machine, and accept no other host key from then on.
+
+        Args:
+            secret: Secret that the startup script put on the machine.
+
+        Raises:
+            CalledProcessError: If the machine cannot be reached or has not started the job.
+            HostKeyError: If the machine does not prove the host key that it showed.
+        """
+        proofs = set(self.run(PROVE_HOST_KEYS).split())
+        name = self.host if self.port == 22 else f"[{self.host}]:{self.port}"
+        known = (self.run_dir / "known_hosts").read_text(encoding="utf-8").splitlines()
+        keys = [
+            line.split(maxsplit=1)[1].strip()
+            for line in known
+            if name.lower() in line.split(maxsplit=1)[0].lower().split(",")
+        ]
+        digests = {hashlib.sha256(f"{key}\n{secret}\n".encode()).hexdigest() for key in keys}
+        if not digests or not digests <= proofs:
+            raise HostKeyError(f"{name} did not prove its host key")
+        self.options[self.options.index("StrictHostKeyChecking=accept-new")] = (
+            "StrictHostKeyChecking=yes"
+        )
 
     def download(self, source: str, target: Path) -> None:
         """Copy one file to this computer, where it only gets its name once it is complete.
@@ -414,6 +456,7 @@ class Machine:
         Raises:
             CalledProcessError: If the folder does not arrive completely.
             TimeoutExpired: If the transfer takes too long.
+            RuntimeError: If earlier tries used up the traffic that the cost limit allows for.
             OSError: If a file cannot be read, or if the folder is not in the expected state or
                 changes in the meantime.
         """
@@ -424,6 +467,8 @@ class Machine:
         ).strip()
         if answer != "waiting":
             return answer == "ready"
+        if self.uploads == INPUT_TRIES:
+            raise RuntimeError(f"sending {folder} failed {INPUT_TRIES} times")
         before = folder_state(folder)
         if state is not None and before != state:
             raise OSError(f"{folder} changed since the machine was rented")
@@ -434,6 +479,7 @@ class Machine:
             f"mkdir {part} && tar -x -C {part} && rm {part}/{last} && mv -T {part} {UPLOAD_DIR} || "
             f"{{ code=$?; rm -rf {part}; exit $code; }}"
         )
+        self.uploads += 1
         process = subprocess.Popen(
             ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
             stdin=subprocess.PIPE,
@@ -579,6 +625,7 @@ def rent(
     disk: int,
     name: str,
     hours: float,
+    host_secret: str,
     dataset: Dataset | None = None,
     upload: Path | None = None,
 ) -> Rental:
@@ -592,6 +639,7 @@ def rent(
         disk: Disk space in GB.
         name: Name of the run.
         hours: Hours after which the machine is destroyed.
+        host_secret: Secret in the startup script.
         dataset: Archive that the job waits for, if any.
         upload: Local folder that the job waits for, if any.
 
@@ -622,6 +670,7 @@ def rent(
         instance_id=int(created["new_contract"]),
         ends_at=time.time() + hours * 3600,
         hourly=offer.hourly,
+        host_secret=host_secret,
         dataset=dataset,
         upload=str(upload.resolve()) if upload else None,
         upload_state=upload_state,
@@ -701,10 +750,10 @@ def connect(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: 
         for host, port in ssh_addresses(row) if status == "running" else ():
             machine = Machine(host, port, key, run_dir)
             try:
-                machine.run(f"test -f {WORKSPACE}/started")
+                machine.verify_host(rental.host_secret)
             except subprocess.CalledProcessError as error:
                 problem = error.stderr
-            except subprocess.TimeoutExpired as error:
+            except (subprocess.TimeoutExpired, HostKeyError) as error:
                 problem = error
             else:
                 return machine
@@ -767,7 +816,13 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
         TimeoutError: If the job runs out of time.
         CalledProcessError: If the machine keeps refusing the inputs of the job.
         OSError: If the folder to upload stays unreadable.
+        ValueError: If the machine has no secret to prove its host key with. It is left running.
     """
+    if not rental.host_secret:
+        raise ValueError(
+            f"machine {rental.instance_id} was rented by an older version of this script, which "
+            "can still watch it; destroy works with this one"
+        )
     try:
         machine = connect(client, rental, key, run_dir, wait)
         logger.info("the job is running")
@@ -829,6 +884,7 @@ def startup_script(
     commit: str,
     command: Sequence[str],
     hours: float,
+    host_secret: str,
     dataset: Dataset | None = None,
     wait_for_upload: bool = False,
 ) -> str:
@@ -838,6 +894,7 @@ def startup_script(
         commit: Commit to check out, which must be on GitHub.
         command: Script of the repository and its arguments.
         hours: Hours after which the machine destroys itself.
+        host_secret: Secret with which the machine proves its SSH host key.
         dataset: Archive to unpack before the command, which finds it in DATASET_DIR.
         wait_for_upload: Whether the command needs an uploaded folder, which it finds in
             UPLOAD_DIR.
@@ -859,6 +916,7 @@ def startup_script(
         commit=shlex.quote(commit),
         command=shlex.join(command),
         fetch=fetch,
+        host_secret=shlex.quote(host_secret),
         seconds=round(hours * 3600),
     )
 
@@ -1032,7 +1090,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_price=args.max_price,
         max_hours=args.max_hours,
         max_cost=args.max_cost,
-        download_gb=DOWNLOAD_GB + dataset_gb + upload_gb,
+        download_gb=DOWNLOAD_GB + INPUT_TRIES * (dataset_gb + upload_gb),
         min_cores=args.min_cores,
         min_ghz=args.min_ghz,
     )
@@ -1072,8 +1130,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
+    host_secret = secrets.token_hex(32)
     script = startup_script(
-        commit, args.command, limits.max_hours, dataset, args.upload is not None
+        commit, args.command, limits.max_hours, host_secret, dataset, args.upload is not None
     )
     tries = 0
     for offer in offers:
@@ -1088,6 +1147,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 disk,
                 args.name,
                 limits.max_hours,
+                host_secret,
                 dataset,
                 args.upload,
             )
