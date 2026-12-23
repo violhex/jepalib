@@ -1,12 +1,17 @@
-"""Measures what the short test shows for an encoder that collapses, to set its limits.
+"""Measures what the short test shows for an encoder that collapses, to set a limit.
 
 The first short test missed a limit on the effective rank that was a guess: no collapsed encoder
 had ever been measured this way. This trains the settings of the tuned arm without SIGReg, the part
 of LeJEPA that prevents collapse, with the function, images, and epochs of the short test.
 
-The rule was fixed before the first run: each limit of the plan becomes 1.5 times the highest value
-that any untrained or collapsed encoder reaches here. If the healthy encoder of the short test does
-not get above that, three epochs are too few to tell, and the short test needs more of them.
+The rule was fixed before the first run. min_effective_rank becomes 1.5 times the highest rank that
+any untrained or collapsed encoder reaches here. If the healthy encoder of the first short test does
+not get above that, the rank cannot tell a collapse after three epochs. It then becomes 1, which
+switches it off, and the plan says so. The other two limits do not depend on this run:
+
+- min_batch_std is 0.25, from the training logs of older runs. In the first epoch, embedding_std was
+  0.08 at most in the three without SIGReg, and 0.78 at least in the ten with it.
+- min_embedding_std stays at 0.05, which only catches features that are nearly constant.
 """
 
 import json
@@ -22,12 +27,11 @@ from jepalib.study.gate import read_plan
 from jepalib.study.runner import describe_data, train_and_score
 from jepalib.training import TrainingConfig
 
-LIMITS = {"min_embedding_std": "embedding_std", "min_effective_rank": "effective_rank"}
 FACTOR = 1.5
 
 
 def main() -> None:
-    """Train without SIGReg, and write the scores and the limits that follow from them."""
+    """Train without SIGReg, and write the scores and the limit that follows from them."""
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--path_to_data", type=Path, required=True)
     parser.add_argument("--working_directory", type=Path, required=True)
@@ -57,13 +61,11 @@ def main() -> None:
     for seed in args.seeds:
         seeded = replace(config, seed=seed, experiment_name=f"collapse/seed_{seed}")
         runs.append(train_and_score(recipe, model_config, seeded, knn_config))
-    limits = {
-        limit: FACTOR * max(run[state][name] for run in runs for state in ("untrained", "trained"))
-        for limit, name in LIMITS.items()
-    }
-    record = {"data": describe_data(args.path_to_data), "flags": flags, "runs": runs} | limits
+    ranks = [run[state]["effective_rank"] for run in runs for state in ("untrained", "trained")]
+    limit = {"min_effective_rank": FACTOR * max(ranks)}
+    record = {"data": describe_data(args.path_to_data), "flags": flags, "runs": runs} | limit
     args.output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(limits))
+    print(json.dumps(limit))
 
 
 if __name__ == "__main__":

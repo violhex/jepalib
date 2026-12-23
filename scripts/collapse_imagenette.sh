@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measure an encoder that collapses, to set the limits of a study's short test on Imagenette.
+# Measure an encoder that collapses, to set a limit of a study's short test on Imagenette.
 #
 # Usage: scripts/collapse_imagenette.sh STUDY
 # Runs STUDY/collapse.py on the images of the short test. The scores appear in
