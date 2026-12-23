@@ -62,7 +62,6 @@ train() {
 
 for seed in "$@"; do
     train "$seed" || train "$seed"
-    find "$run/seed_$seed" -mindepth 2 -type f ! -name model.safetensors -delete
 done
 
 uv run --no-sync jepalib compare "$run" | tee "$results/$variant.md"

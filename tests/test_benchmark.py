@@ -364,6 +364,15 @@ def test_compare_does_not_call_a_run_learned_before_all_seeds() -> None:
     assert compare(continued).endswith("| seeds unknown |")
 
 
+def test_compare_does_not_rank_variants() -> None:
+    low = make_result(0, 0.3, planned_seeds=(0,))
+    high = replace(low, variant="lejepa", run_name="b", trained=make_result(0, 0.9).trained)
+    table = compare([high, low])
+    assert table.index("| a (trained) |") < table.index("| b (trained) |")
+    assert "They do not rank the methods." in table
+    assert "rank the methods" not in compare([low])
+
+
 def test_compare_refuses_a_run_put_together_from_different_settings() -> None:
     with pytest.raises(ValueError, match="mixes results of different settings"):
         compare([make_result(0, 0.3), make_result(1, 0.3, settings_digest="other")])

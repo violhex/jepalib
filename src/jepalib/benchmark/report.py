@@ -43,8 +43,9 @@ def compare(results: Sequence[SeedResult]) -> str:
         results: Results of one or more runs.
 
     Returns:
-        A Markdown table with the mean and sample standard deviation over seeds, and a note if the
-        results come from different versions of the code.
+        A Markdown table with the mean and sample standard deviation over seeds, in alphabetical
+        order. Notes say what a comparison of variants does not show, and whether the results come
+        from different versions of the code.
 
     Raises:
         ValueError: If the results come from different protocols or datasets, or if a run holds
@@ -84,6 +85,12 @@ def compare(results: Sequence[SeedResult]) -> str:
                 f"| {run_name} ({stage}) | {variant} | {len(seeds)} | {epochs} | "
                 f"{' | '.join(cells)} | {verdict} |"
             )
+    if len({result.variant for result in results}) > 1:
+        lines += [
+            "",
+            "Note: these scores hold for this encoder size, compute budget, and dataset. "
+            "They do not rank the methods.",
+        ]
     if len({result.code_digest for result in results}) > 1:
         lines += ["", "Note: the code of jepalib changed between these runs."]
     return "\n".join(lines)
