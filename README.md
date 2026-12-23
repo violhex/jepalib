@@ -387,6 +387,28 @@ Trials are ranked by k-NN accuracy, not by loss. A collapsed JEPA can have a ver
 
 The ranking uses the validation labels, so report final numbers on images the sweep never saw.
 
+## Papers
+
+Papers and reports live in `papers/`, one folder each, and become PDFs with [Typst](https://typst.app). `papers/first-results` is a short sample built from the numbers in this README and the V-JEPA motion test.
+
+```bash
+uv run --no-project scripts/paper.py papers/first-results
+```
+
+The PDF lands in `papers/build`. Nothing else to install, the script brings its own Typst.
+
+The paper itself does not know what it will look like, so the template can change at any time:
+
+| Template | When |
+| --- | --- |
+| `lapreprint`, the default | preprints and reports. A side column for the date, status and links. Color, font and logo go in `options` |
+| `jmlr` | the look of the Journal of Machine Learning Research. Add `--template jmlr` |
+| your own | pass a function: `template: (paper, body) => ...`. `paper` holds the title, authors, abstract and the rest |
+
+[LaPreprint](https://github.com/rowanc1/LaPreprint) does not compile on current Typst versions, so `papers/templates/lapreprint.typ` is an updated copy. [classic-jmlr](https://typst.app/universe/package/classic-jmlr/) is downloaded the first time you use it. It breaks on figure captions and puts a CC BY license on every paper, `papers/templates/jmlr.typ` works around both.
+
+To write a new one, copy `papers/first-results`. `papers/template.typ` lists every field.
+
 ## How it is organized
 
 | Folder | What is in it |
