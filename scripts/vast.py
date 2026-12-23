@@ -1334,9 +1334,9 @@ def _search(client: VastClient, args: Namespace, archive: Path | None, marker: s
             continue
         tries += 1
         try:
+            rental.save(run_dir / RECORD_NAME)
             if archive:
                 _link_or_copy(archive, run_dir / rental.archive_name)
-            rental.save(run_dir / RECORD_NAME)
         except BaseException:
             end_rental(client, rental, run_dir)
             raise
