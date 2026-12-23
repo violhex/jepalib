@@ -43,7 +43,7 @@ def test_an_earlier_run_continues_in_an_empty_folder(folder: Path) -> None:
     weights = folder / "results/ijepa/seed_0/checkpoint_20/model.safetensors"
     assert weights.read_text() == "earlier"
     assert weights.samefile(folder / "earlier/seed_0/checkpoint_20/model.safetensors")
-    assert not list((folder / "results").glob(".import.*"))
+    assert not list(folder.glob("**/.import.*"))
     assert "--seeds 0\n" in result.stdout
     assert "--save_failed_step" not in result.stdout
 
@@ -85,7 +85,7 @@ def test_an_earlier_run_can_lie_in_the_results_folder(
     for run in ("results", "results/ijepa"):
         weights = folder / run / "seed_0/checkpoint_20/model.safetensors"
         assert weights.read_text() == "earlier"
-    assert not list((folder / "results").glob("**/.import.*"))
+    assert not list(folder.glob("**/.import.*"))
 
 
 def test_two_runs_of_a_variant_never_share_a_folder(folder: Path) -> None:

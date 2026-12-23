@@ -54,7 +54,7 @@ if [[ -n ${UPLOAD_DIR:-} ]]; then
         echo "$UPLOAD_DIR holds no plan.json, so its settings are not known" >&2
         exit 1
     fi
-    unfinished=$(mktemp -d "$results/.import.XXXXXX")
+    unfinished=$(mktemp -d "$(dirname "$results")/.import.XXXXXX")
     trap 'rm -rf "$unfinished"' EXIT
     mkdir "$unfinished/run"
     cp -rl "$UPLOAD_DIR"/* "$unfinished/run" 2>/dev/null || {
