@@ -163,13 +163,15 @@ def test_sweep_trial_averages_seeds(
 
 
 def test_sweep_results_are_replaced_together(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     result = SweepResult(params={"training": {"learning_rate": 1e-3}}, metrics={"knn_top1": 0.5})
     trials = [{"params": result.params, "metrics": result.metrics}]
-    _write_results(tmp_path, result, trials)
+    winner = {"variant": "lejepa", "training": {"path_to_data": tmp_path}}
+    _write_results(tmp_path, result, trials, winner)
     written = (tmp_path / "sweep.json").read_text()
-    assert json.loads(written) == trials[0] | {"trials": trials}
+    winner["training"] = {"path_to_data": str(tmp_path)}
+    assert json.loads(written) == trials[0] | {"winner": winner, "trials": trials}
 
     write = Path.write_text
 
@@ -179,7 +181,8 @@ def test_sweep_results_are_replaced_together(
 
     monkeypatch.setattr(Path, "write_text", break_off)
     with pytest.raises(OSError, match="disk full"):
-        _write_results(tmp_path, result, [])
+        _write_results(tmp_path, result, [], {"variant": "ijepa"})
+    assert '"variant": "ijepa"' in caplog.text
     assert [path.read_text() for path in tmp_path.iterdir()] == [written]
 
 
