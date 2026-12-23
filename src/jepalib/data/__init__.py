@@ -12,6 +12,7 @@ from jepalib.data.transforms import (
     train_transform,
 )
 from jepalib.data.videos import ClipReader, video_folder
+from jepalib.data.workers import preload_workers
 
 __all__ = [
     "IMAGENET_MEAN",
@@ -23,6 +24,7 @@ __all__ = [
     "color_distortion",
     "eval_transform",
     "image_eval_dataset",
+    "preload_workers",
     "train_transform",
     "video_folder",
 ]

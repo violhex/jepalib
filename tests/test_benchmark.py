@@ -1,14 +1,14 @@
 import json
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
 from PIL import Image
-from torch import Tensor
+from torch import Tensor, nn
 
 import jepalib
 from jepalib.benchmark import (
@@ -22,13 +22,15 @@ from jepalib.benchmark import (
     run_benchmark,
     run_preflight,
 )
-from jepalib.benchmark.runner import _last_checkpoint, measure_cost
+from jepalib.benchmark.preflight import check_attention
+from jepalib.benchmark.runner import _digest_settings, _last_checkpoint, _settings, measure_cost
 from jepalib.cli import build_parser, main
 from jepalib.data.prepare import identify_images, prepare_images
 from jepalib.evaluation import AttentiveProbeConfig, KNNConfig, LinearProbeConfig, score_attentive
 from jepalib.nn import EMATarget, TransformerConfig
 from jepalib.training import TrainingConfig
 from jepalib.variants.ijepa import IJEPA, IJEPABatch, IJEPAConfig
+from jepalib.variants.lejepa import LeJEPA, LeJEPAConfig, ViewConfig
 from jepalib.variants.vjepa import VJEPAConfig
 
 
@@ -92,6 +94,21 @@ def test_preflight_catches_planted_bugs(
     plant(model)
     with pytest.raises(PreflightError, match=message):
         run_preflight(model, make_batches(tiny_config), batch_size=4, image_size=32)
+
+
+def test_patches_are_checked_behind_a_class_token(tiny_lejepa_config: LeJEPAConfig) -> None:
+    torch.manual_seed(0)
+    model = LeJEPA(replace(tiny_lejepa_config, class_token_dim=20))
+    images = torch.randn(4, 3, 32, 32)
+    check_attention(model, images)
+
+    def keep_patches(module: nn.Module, args: tuple[Tensor, ...], output: Tensor) -> Tensor:
+        return torch.cat([output[:, :1], args[0][:, 1:]], dim=1)
+
+    for block in model.encoder.blocks:
+        block.register_forward_hook(keep_patches)
+    with pytest.raises(PreflightError, match="attention blocks have no effect"):
+        check_attention(model, images)
 
 
 def make_tokens(count: int, seed: int) -> tuple[Tensor, Tensor]:
@@ -371,6 +388,29 @@ def test_benchmark_spends_the_budget_and_continues(
     (benchmark_config.run_dir / "plan.json").unlink()
     with pytest.raises(ValueError, match="without their plan"):
         run_benchmark(recipe, tiny_config, benchmark_config, TINY)
+
+
+def test_settings_added_later_keep_the_hash_of_older_runs(tmp_path: Path) -> None:
+    training = TrainingConfig(
+        experiment_name="a", path_to_data=tmp_path, working_directory=tmp_path
+    )
+    hash_before_the_class_token = "3e71de700e1d"
+    assert _digest_settings("lejepa", LeJEPAConfig(), training) == hash_before_the_class_token
+    for changed in (
+        LeJEPAConfig(class_token_dim=20),
+        LeJEPAConfig(views=ViewConfig(solarize_probability=0.1)),
+    ):
+        assert _digest_settings("lejepa", changed, training) != hash_before_the_class_token
+
+
+def test_settings_in_containers_keep_their_hash() -> None:
+    @dataclass(frozen=True)
+    class Stages:
+        listed: list[KNNConfig]
+        named: dict[str, tuple[KNNConfig, ...]]
+
+    config = Stages(listed=[KNNConfig()], named={"first": (KNNConfig(k=3),)})
+    assert json.dumps(_settings(config)) == json.dumps(asdict(config))
 
 
 def test_benchmark_rejects_what_does_not_fit(

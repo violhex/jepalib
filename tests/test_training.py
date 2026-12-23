@@ -1,3 +1,6 @@
+import json
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -19,7 +22,14 @@ from jepalib.training import (
     weight_decay_at,
 )
 from jepalib.training.checkpoints import CONFIG_NAME, save_run_config
-from jepalib.tuning.sweep import run_trial
+from jepalib.tuning.sweep import (
+    SweepResult,
+    _record_trial,
+    _start_records,
+    _write_results,
+    replace_fields,
+    run_trial,
+)
 from jepalib.variants.ijepa import IJEPA, IJEPAConfig
 from jepalib.variants.lejepa import LeJEPAConfig
 
@@ -424,3 +434,79 @@ def test_sweep_trial_averages_seeds(
     )
     assert set(metrics) == {"knn_top1", "knn_top1_std", "train_loss"}
     assert (training_config.run_dir / "seed_1" / "config.json").is_file()
+
+
+def test_sweep_results_are_replaced_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    result = SweepResult(params={"training": {"learning_rate": 1e-3}}, metrics={"knn_top1": 0.5})
+    trials = [{"params": result.params, "metrics": result.metrics}]
+    winner = {"variant": "lejepa", "training": {"path_to_data": tmp_path}}
+    _write_results(tmp_path, result, trials, winner)
+    written = (tmp_path / "sweep.json").read_text()
+    winner["training"] = {"path_to_data": str(tmp_path)}
+    assert json.loads(written) == trials[0] | {"winner": winner, "trials": trials}
+
+    write = Path.write_text
+
+    def break_off(path: Path, text: str, encoding: str) -> int:
+        write(path, text[:1], encoding)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", break_off)
+    with pytest.raises(OSError, match="disk full"):
+        _write_results(tmp_path, result, [], {"variant": "ijepa"})
+    assert '"variant": "ijepa"' in caplog.text
+    assert [path.read_text() for path in tmp_path.iterdir()] == [written]
+
+
+def test_finished_trials_are_added_to_a_file(tmp_path: Path) -> None:
+    path = tmp_path / "finished_trials.jsonl"
+    trials = [
+        {"params": {"training": {"learning_rate": rate}}, "metrics": {"knn_top1": 0.5}}
+        for rate in (1e-3, 2e-3)
+    ]
+    for trial in trials:
+        _record_trial(path, trial["params"], trial["metrics"])
+    assert [json.loads(line) for line in path.read_text().splitlines()] == trials
+    _record_trial(tmp_path / "missing" / "file", {}, {})
+
+
+def test_new_sweep_keeps_the_trials_of_earlier_ones(tmp_path: Path) -> None:
+    path = tmp_path / "finished_trials.jsonl"
+    for sweep in ("first", "second"):
+        _start_records(path)
+        assert path.read_text() == ""
+        path.write_text(sweep)
+    _start_records(path)
+    _start_records(path)
+    assert sorted(file.read_text() for file in tmp_path.iterdir()) == ["", "first", "second"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a limit on the size of files")
+def test_trial_that_does_not_fit_leaves_no_partial_line(tmp_path: Path) -> None:
+    path = tmp_path / "finished_trials.jsonl"
+    path.write_text('{"params": {}}\n')
+    code = (
+        "import resource, signal, sys; from pathlib import Path;"
+        "from jepalib.tuning.sweep import _record_trial;"
+        "signal.signal(signal.SIGXFSZ, signal.SIG_IGN);"
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (25, 25));"
+        "_record_trial(Path(sys.argv[1]), {'training': {}}, {'knn_top1': 0.5})"
+    )
+    subprocess.run([sys.executable, "-c", code, path], check=True, timeout=60)
+    assert path.read_text() == '{"params": {}}\n'
+
+
+def test_swept_fields_reach_nested_configurations() -> None:
+    config = LeJEPAConfig()
+    changed = replace_fields(config, {"sigreg_weight": 0.1, "encoder.drop_path": 0.2})
+    assert (changed.sigreg_weight, changed.encoder.drop_path) == (0.1, 0.2)
+    assert changed.encoder.depth == config.encoder.depth
+    assert changed.views == config.views
+
+
+def test_lejepa_search_space_names_existing_fields(training_config: TrainingConfig) -> None:
+    space = jepalib.get_recipe("lejepa").search_space()
+    replace_fields(LeJEPAConfig(), {name: value.low for name, value in space["model"].items()})
+    replace_fields(training_config, {name: value.low for name, value in space["training"].items()})

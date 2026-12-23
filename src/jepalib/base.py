@@ -5,6 +5,7 @@ from argparse import ArgumentParser, Namespace
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from PIL import Image
@@ -13,6 +14,9 @@ from torch.utils.data import Dataset
 
 type ImageTransform = Callable[[Image.Image], Tensor]
 type SearchSpace = Mapping[str, Mapping[str, SearchRange]]
+
+ADDED_LATER: Mapping[str, bool] = MappingProxyType({"added_later": True})
+"""Metadata of a configuration field that did not exist when older benchmark runs started."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -23,11 +27,13 @@ class SearchRange:
         low: Smallest value.
         high: Largest value.
         log: Whether to sample on a logarithmic scale.
+        integer: Whether to require whole-number bounds and sample integers including both ends.
     """
 
     low: float
     high: float
     log: bool = False
+    integer: bool = False
 
     def __post_init__(self) -> None:
         """Validate the range."""
@@ -35,6 +41,8 @@ class SearchRange:
             raise ValueError(f"low must be below high, got {self.low} and {self.high}")
         if self.log and self.low <= 0:
             raise ValueError(f"a logarithmic range must be positive, got low={self.low}")
+        if self.integer and not (self.low.is_integer() and self.high.is_integer()):
+            raise ValueError("an integer range must have whole-number bounds")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -78,6 +86,35 @@ class JEPAModel(nn.Module, ABC):
         Returns:
             Token representations with shape (B, N, num_layers * D).
         """
+
+    def encode_tokens(self, images: Tensor, num_layers: int = 1) -> Tensor:
+        """Encode complete images into every token that the encoder puts out.
+
+        Args:
+            images: Images or clips with the shapes that encode accepts.
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
+
+        Returns:
+            Token representations with shape (B, N, num_layers * D), which include the patches even
+            if encode reduces them to fewer tokens.
+        """
+        return self.encode(images, num_layers)
+
+    def summarize_tokens(self, tokens: Tensor) -> Tensor:
+        """Turn the output of encode_tokens into that of encode.
+
+        Args:
+            tokens: Token representations with shape (B, N, num_layers * D).
+
+        Returns:
+            The same tokens, unless a variant reduces them.
+        """
+        return tokens
+
+    @property
+    def max_feature_layers(self) -> int | None:
+        """Largest num_layers that encode accepts, or None if the model does not say."""
+        return None
 
     @abstractmethod
     def trainable_parameters(self) -> list[nn.Parameter]:

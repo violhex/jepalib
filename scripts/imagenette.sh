@@ -1,18 +1,35 @@
 #!/usr/bin/env bash
 # Train LeJEPA on Imagenette and score it before and after.
 #
-# Usage: scripts/imagenette.sh EPOCHS SEED...
-# Finished files appear in $RESULTS_DIR (default: results).
+# Usage: scripts/imagenette.sh EPOCHS SEED... [-- JEPALIB_FLAG...]
+# Trains on the images of $TRAIN_SIZE pixels (default: 320) and always scores on 320.
+# Trains in $PRECISION (default: bf16). Finished files appear in $RESULTS_DIR (default: results).
 set -euo pipefail
 
 epochs=$1
 shift
+seeds=()
+while (($#)) && [[ $1 != -- ]]; do
+    seeds+=("$1")
+    shift
+done
+if (($#)); then shift; fi
 results=${RESULTS_DIR:-results}
 data=data/imagenette2-320
+train_data=data/imagenette2-${TRAIN_SIZE:-320}
 mkdir -p data work_dir "$results"
 
-bash "$(dirname "$0")/fetch_imagenette.sh" 320
-uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/dataset.json"
+for size in 320 "${TRAIN_SIZE:-320}"; do
+    bash "$(dirname "$0")/fetch_imagenette.sh" "$size"
+done
+checkpoint=checkpoint_$((epochs - 1))
+for seed in "${seeds[@]}"; do
+    if [[ -e work_dir/lejepa_seed$seed/$checkpoint ]]; then
+        echo "work_dir/lejepa_seed$seed/$checkpoint exists already" >&2
+        exit 1
+    fi
+done
+uv run --no-sync python scripts/describe_images.py "$train_data" | tee "$results/dataset.json"
 
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
@@ -31,44 +48,37 @@ nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv --loop
     >"$results/gpu.csv" &
 trap 'kill $!' EXIT
 
-for seed in "$@"; do
+for seed in "${seeds[@]}"; do
     name=lejepa_seed$seed
-    uv run --no-sync python - "$name" "$seed" <<'PYTHON'
+    # The script finds the output by these values, so extra flags must not change them.
+    fixed=(--experiment_name "$name" --path_to_data "$train_data" --working_directory work_dir
+        --epochs "$epochs" --save_checkpoint_interval "$epochs" --seed "$seed")
+    flags=("${fixed[@]}" --img_size 128 --patch_size 8 --small_crop_size 48
+        --encoder_embed_dim 384 --encoder_num_heads 6 --checkpoint_activations
+        --per_gpu_batch_size 256 --num_workers "$workers" "$@")
+    uv run --no-sync python scripts/check_flags.py $((${#fixed[@]} / 2)) train lejepa "${flags[@]}"
+    uv run --no-sync python - "${flags[@]}" <<'PYTHON'
 import sys
-from argparse import ArgumentParser
-from pathlib import Path
 
 from accelerate.utils import set_seed
 
 import jepalib
+from jepalib.cli import build_parser
 from jepalib.training import save_model
 
-name, seed = sys.argv[1:]
+args = build_parser().parse_args(["train", "lejepa", *sys.argv[1:]])
 recipe = jepalib.get_recipe("lejepa")
-parser = ArgumentParser()
-recipe.add_arguments(parser)
-flags = "--img_size 128 --patch_size 8 --small_crop_size 48 --encoder_embed_dim 384"
-config = recipe.config_from_args(parser.parse_args([*flags.split(), "--encoder_num_heads", "6"]))
-set_seed(int(seed))
-save_model(recipe.build_model(config), "lejepa", config, Path("work_dir", f"{name}_untrained"), "initial")
+config = recipe.config_from_args(args)
+set_seed(args.seed)
+run_dir = args.working_directory / f"{args.experiment_name}_untrained"
+save_model(recipe.build_model(config), "lejepa", config, run_dir, "initial")
 PYTHON
     score "work_dir/${name}_untrained/initial" "${name}_untrained"
 
     uv run --no-sync accelerate launch --num_processes 1 --num_machines 1 --dynamo_backend no \
-        --mixed_precision bf16 -m jepalib train lejepa \
-        --experiment_name "$name" \
-        --path_to_data "$data" \
-        --working_directory work_dir \
-        --img_size 128 --patch_size 8 --small_crop_size 48 \
-        --encoder_embed_dim 384 --encoder_num_heads 6 \
-        --checkpoint_activations \
-        --per_gpu_batch_size 256 \
-        --epochs "$epochs" \
-        --save_checkpoint_interval "$epochs" \
-        --num_workers "$workers" \
-        --seed "$seed" 2>&1 | tr '\r' '\n' | tee "$results/$name.log"
+        --mixed_precision "${PRECISION:-bf16}" -m jepalib train lejepa "${flags[@]}" \
+        2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
-    checkpoint=checkpoint_$((epochs - 1))
     score "work_dir/$name/$checkpoint" "${name}_eval"
 
     mkdir -p "work_dir/keep/$checkpoint"

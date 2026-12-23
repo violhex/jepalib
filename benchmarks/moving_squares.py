@@ -481,6 +481,22 @@ def train_resumable(
     return model
 
 
+def export_model(model: VJEPA, variant: str, weights_dir: Path) -> None:
+    """Save a trained model, unless a complete copy is there already.
+
+    An interrupted export leaves the configuration or the weights without the other one, and is
+    repeated.
+
+    Args:
+        model: Trained model.
+        variant: Name of the variant.
+        weights_dir: Folder for the configuration and the weights.
+    """
+    name = checkpoint_name(NUM_EPOCHS - 1)
+    if not ((weights_dir / CONFIG_NAME).exists() and (weights_dir / name).exists()):
+        save_model(model, variant, model.config, weights_dir, name)
+
+
 def load_results(path: Path) -> dict[str, dict[str, ProbeResult]]:
     """Read the measurements of earlier runs.
 
@@ -578,9 +594,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 recipe = MovingSquaresRecipe(clips_per_epoch, guarded)
                 model = train_resumable(folder, recipe, preset.model, run_config)
                 weights_dir = folder / f"{name}_{seed}"
-                if guarded and not (weights_dir / CONFIG_NAME).exists():
-                    checkpoint = checkpoint_name(NUM_EPOCHS - 1)
-                    save_model(model, recipe.name, preset.model, weights_dir, checkpoint)
+                if guarded:
+                    export_model(model, recipe.name, weights_dir)
                 models[name] = probe(model, args.num_workers)
                 save_results(path, results)
 

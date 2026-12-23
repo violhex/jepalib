@@ -141,6 +141,19 @@ uv run accelerate launch --mixed_precision bf16 -m jepalib train lejepa \
 - `embedding_std` should head toward 1.
 - The learning rate and weight decay defaults are different from I-JEPA's. In Python, pass them along with `TrainingConfig(..., **jepalib.get_recipe("lejepa").training_defaults)`.
 
+The defaults are the authors' ImageNet settings. Their [minimal example](https://github.com/rbalestr-lab/lejepa/blob/main/MINIMAL.md) for Imagenette is a different setup: 4 equal crops, a class token instead of the patch average, stronger color changes and a smaller projector. To train that one instead:
+
+```bash
+TRAIN_SIZE=160 scripts/imagenette.sh 100 0 -- \
+    --num_large_crops 4 --num_small_crops 0 --min_large_scale 0.08 \
+    --color_jitter 0.8 0.8 0.8 0.2 --blur_kernel_size 7 --solarize_probability 0.1 \
+    --class_token_dim 512 --projector_output_dim 16 \
+    --sigreg_weight 0.02 --num_directions 256 --sigreg_limit 3 --sigreg_points 33 \
+    --learning_rate 2e-3 --start_lr 2e-5 --final_lr 1e-3
+```
+
+With the same weights and crops, the loss and the gradients match their code. They train for 800 epochs.
+
 - `--checkpoint_activations` recomputes activations instead of keeping them. Slower, but the gradients are the same and it takes far less memory. ViT-S/8 at batch size 256 needs about 34 GB without it.
 
 ### V-JEPA
@@ -202,7 +215,7 @@ uv run --no-project scripts/vast.py run --name my_run --max_hours 4 --max_cost 3
 
 Your storage key stays on your computer. It only signs a link that works for six hours, and the machine gets that over SSH, after it has proved that it is the one I rented. The archive is unpacked while it downloads, and the script only starts if the hash is right. It finds the files in `$DATASET_DIR`. The key comes from a profile in `~/.aws`. For Cloudflare R2, set `endpoint_url` and `region = auto` in it.
 
-`--upload my_folder` sends a local folder to the machine, and the script finds it in `$UPLOAD_DIR`. With that, `scripts/score.sh` scores models you already have on Imagenette.
+`--upload my_folder` sends a local folder to the machine, and the script finds it in `$UPLOAD_DIR`. Files named `non_finite.*` stay behind, because they hold training images; rename them if a script needs them. With that, `scripts/score.sh` scores models you already have on Imagenette.
 
 `scripts/imagenette.sh EPOCHS SEED...` trains and scores the LeJEPA from [First results](#first-results), with the current defaults.
 
@@ -406,9 +419,11 @@ uv run --extra tune jepalib sweep ijepa \
     --seeds                 3
 ```
 
-Trials are ranked by k-NN accuracy, not by loss. A collapsed JEPA can have a very low loss and useless features. Each trial trains once per seed, so 20 trials x 3 seeds is 60 runs. The best one lands in `sweep.json`.
+Trials are ranked by k-NN accuracy, not by loss. A collapsed JEPA can have a very low loss and useless features. Each trial trains once per seed, so 20 trials x 3 seeds is 60 runs. `sweep.json` has the best one, all of its settings under `winner`, and every trial under `trials`.
 
-The ranking uses the validation labels, so report final numbers on images the sweep never saw.
+The ranking uses the labels of the images it scores, so report final numbers on images the sweep never saw. `jepalib prepare` sets a `dev` split aside for that: sweep with `--val_split dev`, then score the winner with `jepalib evaluate CHECKPOINT --path_to_data /path/to/data --val_split val`.
+
+`scripts/sweep_imagenette.sh TRIALS EPOCHS` does this for LeJEPA on Imagenette, with 150 training images per class as the `dev` split. It searches the learning rate, the warmup, the weight of SIGReg and the stochastic depth. Every trial is in `finished_trials.jsonl` as soon as it finishes. It only brings back the settings and scores, not the weights, so train the winner again, with the settings under `winner` in `sweep.json`, using `scripts/imagenette.sh EPOCHS SEED... -- FLAGS` before scoring it on `val`. That run trains on all training images, the `dev` split included, so it is a new model and not a repeat of the trial. Both scripts train in bf16 unless you set `PRECISION`.
 
 ## Papers
 
@@ -452,7 +467,7 @@ The training loop knows nothing about the variants. It asks the model for a loss
 
 ## Adding a variant
 
-1. Write the model as a `JEPAModel`: `forward` returns the loss, `encode` returns features, `trainable_parameters` lists what the optimizer gets.
+1. Write the model as a `JEPAModel`: `forward` returns the loss, `encode` returns features, `trainable_parameters` lists what the optimizer gets. Set `max_feature_layers` too if `encode` only has the last few blocks to offer.
 2. Write a `Recipe`: its name, config, training and evaluation datasets, collate function and flags. Set `training_defaults` if the usual learning rate or weight decay does not fit.
 3. Call `jepalib.register(MyRecipe())`.
 
