@@ -1,11 +1,13 @@
 """Run configurations and trained weights on disk."""
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, fields, is_dataclass
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, get_type_hints
+from uuid import uuid4
 
 from safetensors.torch import load_file, save_file
 
@@ -18,6 +20,7 @@ from jepalib.training.config import TrainingConfig
 CONFIG_NAME = "config.json"
 WEIGHTS_NAME = "model.safetensors"
 PART_SUFFIX = ".part"
+UNFINISHED_NAME = re.compile(rf".+\.[0-9a-f]{{32}}{re.escape(PART_SUFFIX)}")
 
 
 def checkpoint_name(epoch: int) -> str:
@@ -128,11 +131,11 @@ def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path,
     }
     weights = {key: value.contiguous() for key, value in model.state_dict().items()}
     checkpoint = run_dir / name
-    part = run_dir / f"{name}{PART_SUFFIX}"
+    part = run_dir / f"{name}.{uuid4().hex}{PART_SUFFIX}"
     with claim_folder(run_dir):
         if any(_holds_weights(path) for path in run_dir.glob("*")):
             raise FileExistsError(f"{run_dir} already holds a run")
-        part.mkdir(exist_ok=True)
+        part.mkdir()
         save_file(weights, part / WEIGHTS_NAME)
         replace_text(run_dir / CONFIG_NAME, json.dumps(record, indent=2, default=str))
         part.replace(checkpoint)
@@ -178,7 +181,7 @@ def _holds_weights(folder: Path) -> bool:
     Returns:
         Whether it is a checkpoint of the trainer or was written by save_model.
     """
-    if folder.name.endswith(PART_SUFFIX):
+    if UNFINISHED_NAME.fullmatch(folder.name):
         return False
     return folder.name.startswith("checkpoint_") or (folder / WEIGHTS_NAME).is_file()
 

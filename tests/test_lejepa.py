@@ -271,6 +271,17 @@ def test_name_of_unfinished_exports_is_refused(
     assert not (tmp_path / "run").exists()
 
 
+def test_earlier_checkpoint_named_like_an_export_is_kept(
+    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path
+) -> None:
+    model = LeJEPA(tiny_lejepa_config)
+    checkpoint = save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "initial")
+    checkpoint = checkpoint.rename(tmp_path / "initial.part")
+    with pytest.raises(FileExistsError, match="already holds a run"):
+        save_model(model, "lejepa", tiny_lejepa_config, tmp_path, "initial")
+    load_model(checkpoint)
+
+
 def test_interrupted_export_can_be_repeated(
     tiny_lejepa_config: LeJEPAConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
