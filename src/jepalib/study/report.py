@@ -200,12 +200,15 @@ def format_report(study: Study) -> str:
                 f"({100 * gain:+.1f} points, p = {permutation_p_value(higher, lower):.2f})"
             )
 
+    lines += ["", f"Expected: {plan.expected}", "", f"Disproved by: {plan.disproved_by}"]
     lines += _format_settings(study)
     match = study.read(Step.MATCH)
     for title, items in (
         ("Differences from the official code", match["differences"]),
         ("Not checked", match["not_checked"]),
         ("Known limits", plan.known_limits),
+        ("Data and misuse", (plan.data_licence, plan.data_bias, plan.misuse)),
+        ("Failed trials", _failed_trials(study)),
         ("Repeated steps", _repeated_steps(study)),
     ):
         lines += ["", f"## {title}", ""]
@@ -237,6 +240,24 @@ def _format_settings(study: Study) -> list[str]:
                     f"- {arm.name}: {name} {value:.3g} (searched {low:g} to {high:g}{note})"
                 )
     return lines
+
+
+def _failed_trials(study: Study) -> list[str]:
+    """Collect the settings whose loss stopped being finite.
+
+    Args:
+        study: The study.
+
+    Returns:
+        One line per trial.
+    """
+    arms = study.read(Step.SWEEP)["arms"]
+    return [
+        f"{arm.name}: {json.dumps(trial['params'])}"
+        for arm in study.plan.tuned_arms
+        for trial in arms[arm.name]["trials"]
+        if not math.isfinite(trial["metrics"].get("train_loss", 0.0))
+    ]
 
 
 def _repeated_steps(study: Study) -> list[str]:

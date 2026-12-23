@@ -1,4 +1,5 @@
 import json
+import math
 import subprocess
 from argparse import Namespace
 from pathlib import Path
@@ -35,6 +36,11 @@ def make_plan() -> dict[str, Any]:
     earlier = {"0": 0.50, "1": 0.51, "2": 0.52}
     return {
         "question": "Does tuning help?",
+        "expected": "a gain of 2 points",
+        "disproved_by": "no gain",
+        "data_licence": "made up here",
+        "data_bias": "random colors",
+        "misuse": "none known",
         "author": "ada",
         "metric": "knn_top1",
         "min_gain": 0.01,
@@ -132,7 +138,7 @@ def add_sweep(root: Path, count: int = TRIALS, **changes: Any) -> list[str]:
     trials = [
         {
             "params": {"training": {"learning_rate": 1e-3 * (index + 1)}},
-            "metrics": {"knn_top1": 0.1 * index},
+            "metrics": {"knn_top1": 0.1 * index, "train_loss": math.inf if index == 0 else 1.0},
         }
         for index in range(count)
     ]
@@ -227,6 +233,7 @@ def test_complete_study_reports_a_verdict(root: Path) -> None:
     assert "tuned against old: better (+10.0 points, p = 0.05)" in report
     assert "**not tuned**: it is the current default" in report
     assert "close to the edge" in report
+    assert "## Failed trials\n\n- tuned: " in report
 
 
 @pytest.mark.parametrize(
@@ -234,6 +241,7 @@ def test_complete_study_reports_a_verdict(root: Path) -> None:
     [
         ({"confirm_seeds": [0, 1, 2]}, "must not appear"),
         ({"confirm_seeds": [10, 11]}, "3 confirmation seeds"),
+        ({"disproved_by": " "}, "disproved_by is empty"),
         ({"trials": 3}, "at least 10 trials"),
         ({"no_independent_code_because": None}, "independent_code"),
         ({"tolerances": {}}, "tolerance for loss"),

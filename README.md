@@ -429,7 +429,7 @@ A study answers one question, like "does tuning beat the published settings?", i
 | `confirm` | the best setting trained again with seeds that were never used, scored on `val` |
 | `final_review` | somebody else recomputed the numbers from the raw files |
 
-Everything is decided in `studies/<name>/plan.json` before the first run: the question, the arms, the metric, the smallest gain that matters, trials, seeds, and what each step may cost.
+Everything is decided in `studies/<name>/plan.json` before the first run: the question, the result I expect and what would prove me wrong, the arms, the metric, the smallest gain that matters, trials, seeds, and what each step may cost.
 
 ```bash
 uv run jepalib study status studies/my-study
@@ -443,6 +443,7 @@ uv run jepalib study report studies/my-study
 - `redo` repeats a step. It needs a reason, keeps the old files, and the report shows both.
 - One arm only counts as better if the gain is large enough and an exact permutation test gives p = 0.05 or less. With three seeds each, that means every seed has to win. Everything else is "no clear difference".
 - An arm that was not tuned is allowed, the report says so next to its score.
+- The report also lists the trials that failed, the licence and bias of the data, and how the result could be misused.
 
 The evidence is plain JSON. This catches skipped steps and honest mistakes. It does not catch somebody who invents a file, that is what the final review is for.
 

@@ -26,6 +26,15 @@ MIN_TRIALS = 10
 SIGNIFICANCE = 0.05
 METRICS = ("knn_top1", "linear_top1")
 SOURCES = ("paper", "official_code", "independent_code")
+WRITTEN_FIELDS = (
+    "question",
+    "expected",
+    "disproved_by",
+    "author",
+    "data_licence",
+    "data_bias",
+    "misuse",
+)
 PLANNED_FLAGS = ("--epochs", "--seed", "--path_to_data", "--working_directory", "--experiment_name")
 DIGEST = re.compile(r"[0-9a-f]{16}")
 
@@ -58,6 +67,7 @@ REVIEW_CRITERIA: Mapping[Step, Mapping[str, str]] = {
         "numbers_recomputed": "The reported numbers follow from the raw run files",
         "seeds_are_new": "The confirmation seeds were not used to choose the settings",
         "tuning_is_equal": "Every tuned arm had the same number of trials on the dev split",
+        "failures_reported": "Failed runs and results against the expectation are in the report",
         "limits_stated": "The report states what was not tuned, not checked, or not comparable",
     },
 }
@@ -95,6 +105,8 @@ class Plan:
 
     Attributes:
         question: What the study should answer.
+        expected: The result that the author expects, and why.
+        disproved_by: The result that would show the expectation to be wrong.
         author: Who wrote the plan. Reviews must come from someone else.
         metric: Score on the val split that decides the comparison.
         min_gain: Smallest difference in that score that matters.
@@ -116,10 +128,15 @@ class Plan:
         script: Script of the repository that runs a training step on a rented machine.
         max_cost: Highest cost in dollars of every rented step.
         max_hours: Longest rental in hours of every rented step.
+        data_licence: Licence of the images and what it allows.
+        data_bias: What the images leave out or over-represent.
+        misuse: How the result or the models could do harm, and what is done about it.
         known_limits: What readers of the result should know.
     """
 
     question: str
+    expected: str
+    disproved_by: str
     author: str
     metric: str
     min_gain: float
@@ -140,6 +157,9 @@ class Plan:
     script: str
     max_cost: Mapping[str, float]
     max_hours: Mapping[str, float]
+    data_licence: str
+    data_bias: str
+    misuse: str
     no_independent_code_because: str | None = None
     known_limits: tuple[str, ...] = ()
 
@@ -160,8 +180,9 @@ class Plan:
             One sentence per problem.
         """
         found = []
-        if not self.question.strip() or not self.author.strip():
-            found.append("the plan needs a question and an author")
+        for name in WRITTEN_FIELDS:
+            if not getattr(self, name).strip():
+                found.append(f"{name} is empty")
         if self.metric not in METRICS:
             found.append(f"metric must be one of {', '.join(METRICS)}")
         if self.min_gain <= 0:
