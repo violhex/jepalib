@@ -75,7 +75,7 @@ class LeJEPAConfig:
     image_size: int = 224
     patch_size: int = 16
     in_channels: int = 3
-    encoder: TransformerConfig = TransformerConfig()
+    encoder: TransformerConfig = TransformerConfig(drop_path=0.1)
     projector: ProjectorConfig = ProjectorConfig()
     views: ViewConfig = ViewConfig()
     sigreg: SIGReg = SIGReg()

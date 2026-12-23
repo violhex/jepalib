@@ -22,11 +22,16 @@ class FeatureConfig:
     )
     val_images_per_class: int = field(default=50, metadata={"help": "Validation samples per class"})
     eval_batch_size: int = field(default=256, metadata={"help": "Samples per evaluation batch"})
+    feature_layers: int = field(
+        default=1, metadata={"help": "Last encoder layers to concatenate into the features"}
+    )
 
     def __post_init__(self) -> None:
         """Validate the counts."""
         if min(self.train_images_per_class, self.val_images_per_class) < 1:
             raise ValueError("the samples per class must be positive")
+        if self.feature_layers < 1:
+            raise ValueError(f"feature_layers must be positive, got {self.feature_layers}")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -47,20 +52,25 @@ class LabelledFeatures:
 
 
 @torch.no_grad()
-def extract_features(model: JEPAModel, loader: DataLoader[tuple[Tensor, Tensor]]) -> Tensor:
+def extract_features(
+    model: JEPAModel, loader: DataLoader[tuple[Tensor, Tensor]], num_layers: int = 1
+) -> Tensor:
     """Encode images or clips and average their tokens.
 
     Args:
         model: Model to evaluate.
         loader: Loader of input and label batches.
+        num_layers: Number of encoder layers at the end whose outputs are concatenated.
 
     Returns:
-        One feature vector per sample with shape (N, D), on the CPU.
+        One feature vector per sample with shape (N, num_layers * D), on the CPU.
     """
     device = next(model.parameters()).device
     was_training = model.training
     model.eval()
-    features = [model.encode(images.to(device)).float().mean(1).cpu() for images, _ in loader]
+    features = [
+        model.encode(images.to(device), num_layers).float().mean(1).cpu() for images, _ in loader
+    ]
     model.train(was_training)
     return torch.cat(features)
 
@@ -107,7 +117,7 @@ def collect_features[ConfigT](
             batch_size=config.eval_batch_size,
             num_workers=num_workers,
         )
-        features.append(extract_features(model, loader))
+        features.append(extract_features(model, loader, config.feature_layers))
         labels.append(torch.tensor(dataset.targets)[indices])
 
     return LabelledFeatures(

@@ -82,10 +82,10 @@ class Trainer[ConfigT]:
         )
         self.trainable_params = model.trainable_parameters()
         optimizer = torch.optim.AdamW(
-            self.trainable_params,
+            self._parameter_groups(),
             lr=config.start_lr,
             weight_decay=config.start_weight_decay,
-            betas=(0.9, 0.95),
+            betas=(0.9, config.adam_beta2),
         )
 
         self.wrapped_model, self.optimizer, self.loader = self.accelerator.prepare(
@@ -133,6 +133,18 @@ class Trainer[ConfigT]:
         self.accelerator.end_training()
         return self.model
 
+    def _parameter_groups(self) -> list[dict[str, Any]]:
+        """Split the trained parameters by whether weight decay applies to them.
+
+        Returns:
+            The parameters with weight decay, then those without it.
+        """
+        if self.config.decay_bias_and_norm:
+            return [{"params": self.trainable_params}]
+        matrices = [param for param in self.trainable_params if param.ndim > 1]
+        vectors = [param for param in self.trainable_params if param.ndim <= 1]
+        return [{"params": matrices}, {"params": vectors, "weight_decay": 0.0}]
+
     def _build_accelerator(self, variant: str, model_config: ConfigT) -> Accelerator:
         """Set up devices, processes, and experiment trackers.
 
@@ -174,13 +186,22 @@ class Trainer[ConfigT]:
 
         Returns:
             Index of the first epoch to train.
+
+        Raises:
+            ValueError: If the optimizer of the checkpoint groups its parameters differently.
         """
         name = self.config.resume_from_checkpoint
         if name is None:
             return 0
 
         first_epoch = checkpoint_epoch(name) + 1
-        self.accelerator.load_state(str(self.config.run_dir / name))
+        try:
+            self.accelerator.load_state(str(self.config.run_dir / name))
+        except ValueError as error:
+            raise ValueError(
+                f"the optimizer state of {name} does not fit; runs from before weight decay "
+                "skipped biases and normalization layers need decay_bias_and_norm=True"
+            ) from error
         self.step = first_epoch * self.steps_per_epoch
         self._log_info("resumed from %s", name)
         return first_epoch
@@ -231,7 +252,7 @@ class Trainer[ConfigT]:
         Returns:
             The learning rate and weight decay.
         """
-        if self.accelerator.sync_gradients:
+        if self.accelerator.sync_gradients and self.config.max_grad_norm is not None:
             self.accelerator.clip_grad_norm_(self.trainable_params, self.config.max_grad_norm)
 
         learning_rate = learning_rate_at(
@@ -250,7 +271,7 @@ class Trainer[ConfigT]:
         )
         for group in self.optimizer.param_groups:
             group["lr"] = learning_rate
-            group["weight_decay"] = weight_decay
+        self.optimizer.param_groups[0]["weight_decay"] = weight_decay
 
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)

@@ -67,15 +67,16 @@ class JEPAModel(nn.Module, ABC):
         """
 
     @abstractmethod
-    def encode(self, images: Tensor) -> Tensor:
+    def encode(self, images: Tensor, num_layers: int = 1) -> Tensor:
         """Encode complete images with the encoder meant for downstream use.
 
         Args:
             images: Images with shape (B, C, H, W). Video variants also accept clips with shape
                 (B, C, T, H, W).
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
 
         Returns:
-            Token representations with shape (B, N, D).
+            Token representations with shape (B, N, num_layers * D).
         """
 
     @abstractmethod

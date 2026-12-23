@@ -4,7 +4,8 @@ import copy
 from dataclasses import dataclass
 
 import torch
-from torch import nn
+import torch.nn.functional as F
+from torch import Tensor, nn
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -62,3 +63,15 @@ class EMATarget:
         """
         for target_param, param in zip(target.parameters(), encoder.parameters(), strict=True):
             target_param.mul_(momentum).add_(param, alpha=1.0 - momentum)
+
+
+def normalize_targets(representations: Tensor) -> Tensor:
+    """Normalize the representations that a predictor has to match, token by token.
+
+    Args:
+        representations: Output of the target encoder with shape (..., D).
+
+    Returns:
+        Representations in float32, each with zero mean and unit variance over its dimensions.
+    """
+    return F.layer_norm(representations.float(), representations.shape[-1:])

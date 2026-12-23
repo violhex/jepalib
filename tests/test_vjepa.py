@@ -11,7 +11,7 @@ from torch import Tensor
 import jepalib
 from jepalib.data import ClipReader, clip_eval_transform, clip_train_transform
 from jepalib.evaluation import KNNConfig, evaluate_knn
-from jepalib.nn import sincos_2d, sincos_3d
+from jepalib.nn import normalize_targets, sincos_2d, sincos_3d
 from jepalib.training import TrainingConfig, load_model
 from jepalib.variants.vjepa import (
     VJEPA,
@@ -37,22 +37,49 @@ def make_batch(config: VJEPAConfig, batch_size: int = 3) -> VJEPABatch:
 def test_masks_split_the_frame_and_repeat_in_time(mask: MaskConfig) -> None:
     torch.manual_seed(0)
     for _ in range(20):
-        visible, hidden, _ = TubeMaskSampler(14, 8, mask).sample(batch_size=4)
-        for ids in (visible, hidden):
-            steps = ids.unflatten(1, (8, -1))
-            offsets = 14**2 * torch.arange(8)[None, :, None]
-            assert torch.equal(steps - offsets, steps[:, :1].expand_as(steps))
-            assert int(steps[:, 0].min()) >= 0 and int(steps[:, 0].max()) < 14**2
-        for clip_visible, clip_hidden in zip(visible, hidden, strict=True):
-            tokens = clip_visible.tolist() + clip_hidden.tolist()
-            assert len(set(tokens)) == len(tokens)
+        visible, hidden, share = TubeMaskSampler(14, 8, mask).sample(batch_size=1)
+        steps = hidden.unflatten(1, (8, -1))
+        offsets = 14**2 * torch.arange(8)[None, :, None]
+        assert torch.equal(steps - offsets, steps[:, :1].expand_as(steps))
+        assert sorted(visible[0].tolist() + hidden[0].tolist()) == list(range(8 * 14**2))
+        assert share.item() == pytest.approx(hidden.shape[1] / (8 * 14**2))
+
+
+@pytest.mark.parametrize("mask", [SHORT_RANGE, LONG_RANGE])
+def test_batches_are_cut_at_the_end_of_the_clip(mask: MaskConfig) -> None:
+    torch.manual_seed(0)
+    sampler = TubeMaskSampler(14, 8, mask)
+    visible, hidden, share = sampler.sample(batch_size=8)
+    assert hidden.shape[1] == round(8 * 14**2 * share.min().item())
+    assert visible.shape[1] == round(8 * 14**2 * (1 - share.max().item()))
+    for clip_visible, clip_hidden in zip(visible, hidden, strict=True):
+        assert not set(clip_visible.tolist()) & set(clip_hidden.tolist())
+        covered = min(int(clip_visible[-1]), int(clip_hidden[-1])) + 1
+        kept = torch.cat([clip_visible, clip_hidden]).sort().values[:covered]
+        assert torch.equal(kept, torch.arange(covered))
+
+
+def test_rectangles_of_a_batch_share_their_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    sampler = TubeMaskSampler(14, 1, LONG_RANGE)
+    sizes: list[tuple[int, int]] = []
+    sample = sampler.sample_frame_mask
+
+    def record(block_size: tuple[int, int]) -> Tensor:
+        sizes.append(block_size)
+        return sample(block_size)
+
+    monkeypatch.setattr(sampler, "sample_frame_mask", record)
+    sampler.sample(batch_size=8)
+    assert len(sizes) == 8 and len(set(sizes)) == 1
 
 
 @pytest.mark.parametrize(("mask", "expected"), [(SHORT_RANGE, 0.63), (LONG_RANGE, 0.81)])
 def test_masks_hide_the_measured_share(mask: MaskConfig, expected: float) -> None:
     torch.manual_seed(0)
-    sampler = TubeMaskSampler(14, 1, replace(mask, min_visible=0.0))
-    masks = torch.stack([sampler.sample_frame_mask() for _ in range(2000)]).float()
+    sampler = TubeMaskSampler(14, 1, mask)
+    masks = torch.stack(
+        [sampler.sample_frame_mask(sampler.sample_block_size()) for _ in range(2000)]
+    ).float()
     assert masks.mean().item() == pytest.approx(expected, abs=0.01)
 
     share = masks.mean(0)
@@ -61,8 +88,8 @@ def test_masks_hide_the_measured_share(mask: MaskConfig, expected: float) -> Non
 
 def test_masks_leave_enough_visible() -> None:
     torch.manual_seed(0)
-    sampler = TubeMaskSampler(14, 1, LONG_RANGE)
-    assert all(sampler.sample_frame_mask().float().mean() < 0.9 for _ in range(500))
+    sampler = TubeMaskSampler(14, 1, replace(LONG_RANGE, min_visible=0.1))
+    assert all(sampler.sample_frame_mask((12, 12)).float().mean() < 0.9 for _ in range(500))
 
 
 def test_impossible_masks_raise_instead_of_looping() -> None:
@@ -72,12 +99,23 @@ def test_impossible_masks_raise_instead_of_looping() -> None:
 
 
 def test_positions_encode_time_height_and_width() -> None:
-    positions = sincos_3d(16, num_steps=3, grid_size=4).unflatten(1, (3, 4, 4))[0]
-    torch.testing.assert_close(positions[2, :, :, 8:].flatten(0, 1), sincos_2d(8, 4)[0])
+    positions = sincos_3d(24, num_steps=3, grid_size=4).unflatten(1, (3, 4, 4))[0]
+    torch.testing.assert_close(positions[2, :, :, 8:].flatten(0, 1), sincos_2d(16, 4)[0])
     assert torch.equal(positions[1, 0, 0, :8], positions[1, 3, 2, :8])
     assert not torch.equal(positions[1, 0, 0, :8], positions[2, 0, 0, :8])
-    with pytest.raises(ValueError, match="eight"):
-        sincos_3d(12, 2, 2)
+    uneven = sincos_3d(16, num_steps=3, grid_size=4)
+    assert uneven.shape == (1, 48, 16)
+    torch.testing.assert_close(uneven[0, :, :6], sincos_3d(18, 3, 4)[0, :, :6])
+
+
+def test_checkpoints_with_one_mask_token_still_load(tiny_vjepa_config: VJEPAConfig) -> None:
+    model = VJEPA(tiny_vjepa_config)
+    assert not model.predictor.mask_token.any()
+    weights = model.state_dict()
+    weights["predictor.mask_token"] = torch.randn(1, 1, 8)
+    model.load_state_dict(weights)
+    assert model.predictor.mask_token.shape == (2, 1, 8)
+    assert torch.equal(model.predictor.mask_token[0], model.predictor.mask_token[1])
 
 
 def test_encoder_cannot_see_hidden_pixels(tiny_vjepa_config: VJEPAConfig) -> None:
@@ -103,15 +141,18 @@ def test_encoder_cannot_see_hidden_pixels(tiny_vjepa_config: VJEPAConfig) -> Non
 def test_loss_is_the_mean_of_both_masks(tiny_vjepa_config: VJEPAConfig) -> None:
     model = VJEPA(tiny_vjepa_config).eval()
     batch = make_batch(tiny_vjepa_config)
-    targets = model.encode(batch.clips)
+    targets = normalize_targets(model.encode(batch.clips))
+    with torch.no_grad():
+        model.predictor.mask_token.normal_()
 
     losses = []
-    for visible, hidden, _ in (batch.short_range, batch.long_range):
-        predicted = model.predictor(model.context_encoder(batch.clips, visible), visible, hidden)
+    for index, (visible, hidden, _) in enumerate((batch.short_range, batch.long_range)):
+        context = model.context_encoder(batch.clips, visible)
+        predicted = model.predictor(context, visible, hidden, mask_index=index)
         errors = [
-            (predicted[clip, index] - targets[clip, token]).abs().mean()
+            (predicted[clip, position] - targets[clip, token]).abs().mean()
             for clip, tokens in enumerate(hidden.tolist())
-            for index, token in enumerate(tokens)
+            for position, token in enumerate(tokens)
         ]
         losses.append(torch.stack(errors).mean())
     torch.testing.assert_close(model(batch), (losses[0] + losses[1]) / 2)

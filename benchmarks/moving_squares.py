@@ -187,16 +187,17 @@ class UnguardedVJEPA(VJEPA):
         return self.context_encoder(clips)
 
     @override
-    def encode(self, images: Tensor) -> Tensor:
+    def encode(self, images: Tensor, num_layers: int = 1) -> Tensor:
         """Encode complete clips with the encoder that is being trained.
 
         Args:
             images: Clips with shape (B, C, T, H, W).
+            num_layers: Number of Transformer blocks at the end whose outputs are concatenated.
 
         Returns:
-            Token representations with shape (B, N, D).
+            Token representations with shape (B, N, num_layers * D).
         """
-        return self.context_encoder(images)
+        return self.context_encoder(images, num_layers=num_layers)
 
 
 class MovingSquaresRecipe(VJEPARecipe):
@@ -448,6 +449,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         per_gpu_batch_size=args.batch_size,
         learning_rate=preset.learning_rate,
         final_weight_decay=preset.final_weight_decay,
+        max_grad_norm=10.0,
         schedule_scale=1.25,
         save_checkpoint_interval=NUM_EPOCHS,
         num_workers=args.num_workers,

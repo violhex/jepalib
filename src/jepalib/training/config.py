@@ -37,7 +37,16 @@ class TrainingConfig:
     final_weight_decay: float = field(
         default=0.4, metadata={"help": "Weight decay at the end of training"}
     )
-    max_grad_norm: float = field(default=1.0, metadata={"help": "Gradient norm limit"})
+    decay_bias_and_norm: bool = field(
+        default=False,
+        metadata={"help": "Apply weight decay to biases and normalization layers too"},
+    )
+    adam_beta2: float = field(
+        default=0.999, metadata={"help": "Decay rate of AdamW's squared gradient average"}
+    )
+    max_grad_norm: float | None = field(
+        default=None, metadata={"help": "Gradient norm limit, no clipping by default"}
+    )
 
     schedule_scale: float = field(
         default=1.0,
@@ -66,6 +75,8 @@ class TrainingConfig:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
         if self.warmup_epochs < 0:
             raise ValueError(f"warmup_epochs must not be negative, got {self.warmup_epochs}")
+        if self.max_grad_norm is not None and self.max_grad_norm <= 0:
+            raise ValueError(f"max_grad_norm must be positive, got {self.max_grad_norm}")
         if self.schedule_scale < 1.0:
             raise ValueError(f"schedule_scale must be at least 1, got {self.schedule_scale}")
         if self.per_gpu_batch_size < self.gradient_accumulation_steps:
