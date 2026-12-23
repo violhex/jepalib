@@ -187,7 +187,7 @@ uv run --no-project scripts/vast.py offers --max_hours 1
 uv run --no-project scripts/vast.py run --name timing --max_hours 1 --max_cost 1 -- scripts/imagenette.sh 3 0
 ```
 
-- If a machine does not start, it is destroyed and the next one is tried, three at most.
+- If a machine does not start, it is destroyed and the next one is tried, three at most. Offers that are already gone are skipped.
 - It takes the cheapest machine that fits `--max_price`, `--max_hours` and `--max_cost`, and refuses to start if the credit does not cover the full time.
 - The machine is destroyed when the script ends, fails or runs out of time. It also has its own timer, so it goes away even if this computer is off. Results that were not copied by then are lost.
 - After an interruption, `watch <name>` continues and `destroy <name>` ends it.
