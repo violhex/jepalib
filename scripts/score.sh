@@ -10,9 +10,7 @@ results=${RESULTS_DIR:-results}
 data=data/imagenette2-320
 mkdir -p data "$results"
 
-if [[ ! -d $data ]]; then
-    curl -fsSL --retry 5 https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz | tar -xz -C data
-fi
+bash "$(dirname "$0")/fetch_imagenette.sh" 320
 uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/dataset.json"
 
 workers=$(nproc)

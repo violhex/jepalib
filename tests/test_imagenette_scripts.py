@@ -87,6 +87,26 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
         assert_evaluations(scores / "default.log", scores / "all.log", f"uploaded models/{model}")
 
 
+def test_interrupted_download_is_not_used(tmp_path: Path, commands: Path) -> None:
+    broken = tmp_path / "imagenette.tgz"
+    with tarfile.open(broken, "w:gz") as archive:
+        directory = tarfile.TarInfo("imagenette2-320")
+        directory.type = tarfile.DIRTYPE
+        archive.addfile(directory)
+        archive.add(__file__, "imagenette2-320/image")
+    complete = broken.read_bytes()
+    script = ["bash", str(SCRIPTS / "fetch_imagenette.sh"), "320"]
+
+    broken.write_bytes(complete[: len(complete) // 2])
+    assert subprocess.run(script, cwd=tmp_path, capture_output=True, timeout=10).returncode
+    assert not (tmp_path / DATA).exists()
+
+    broken.write_bytes(complete)
+    subprocess.run(script, cwd=tmp_path, check=True, timeout=10)
+    assert (tmp_path / DATA / "image").read_bytes() == Path(__file__).read_bytes()
+    assert [path.name for path in (tmp_path / "data").iterdir()] == ["imagenette2-320"]
+
+
 def test_score_needs_a_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: Path
 ) -> None:
