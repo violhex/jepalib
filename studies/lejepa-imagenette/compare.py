@@ -28,6 +28,7 @@ import sys
 from argparse import ArgumentParser
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType
@@ -36,6 +37,7 @@ from typing import Any
 import timm
 import torch
 from PIL import Image
+from timm.models import vision_transformer
 from torch import Tensor, nn
 from torch.nn import functional
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
@@ -65,6 +67,12 @@ DIFFERENCES = [
     "The README does not give the start or the length of the warmup, both come from the arm",
     "The README does not give the SIGReg weight. The arm starts from 0.05",
     "The sweep changes the learning rate, warmup, SIGReg weight and stochastic depth on purpose",
+    "Our encoder has fixed sine and cosine positions, the ones of timm are learned. The reference "
+    "takes ours",
+    "Our positions are resized for small crops without antialiasing, timm uses it. That alone "
+    "moves the loss of random images by up to 0.3%, so the reference switches it off",
+    "Our starting weights are smaller in the last layer of every attention and MLP, down to a "
+    "fifth of timm's, as in I-JEPA. The reference starts from the same weights as ours",
     "timm normalizes the averaged patches by default, the arm averages the normalized ones",
     "stable-pretraining adds SIGReg to the prediction loss instead of weighting both, and pools "
     "all views into one batch for it, so its terms are compared one by one",
@@ -183,7 +191,6 @@ def pair_parameters(theirs: Any, ours: Any) -> Iterator[tuple[Tensor, Tensor]]:
         Pairs of parameters.
     """
     backbone, encoder = theirs.backbone, ours.encoder
-    yield backbone.pos_embed, encoder.pos_embed
     for left, right in (
         (backbone.patch_embed.proj, encoder.patch_embed.proj),
         (backbone.norm, encoder.norm),
@@ -234,21 +241,17 @@ def compare_training(
     pairs = list(pair_parameters(theirs, ours))
     counts = [
         sum(param.numel() for param in params)
-        for params in (ours.trainable_parameters(), theirs.parameters())
+        for params in (ours.parameters(), theirs.parameters())
     ]
     rows = [_row("inputs", "number of parameters", *counts)]
-    spreads = [
-        (right.std() / left.std()).item()
-        for left, right in pairs
-        if left.numel() > 1000 and left.std() > 0
-    ]
-    rows += [
-        _row("inputs", "narrowest initial weights, relative to theirs", min(spreads), 1.0),
-        _row("inputs", "widest initial weights, relative to theirs", max(spreads), 1.0),
-    ]
     with torch.no_grad():
         for left, right in pairs:
             right.copy_(left)
+        theirs.backbone.pos_embed.copy_(ours.encoder.pos_embed)
+    theirs.backbone.pos_embed.requires_grad_(False)
+    vision_transformer.resample_abs_pos_embed = partial(
+        vision_transformer.resample_abs_pos_embed, antialias=False
+    )
 
     steps_per_epoch = 9469 // training.per_gpu_batch_size
     warmup, total = steps_per_epoch * training.warmup_epochs, steps_per_epoch * epochs
