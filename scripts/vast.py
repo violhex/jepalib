@@ -38,6 +38,7 @@ DOWNLOAD_GB = 12.0
 START_TIMEOUT = 12 * 60
 MAX_TRIES = 3
 RECORD_NAME = "rental.json"
+GONE_STATUSES = frozenset({404, 410})
 FAILED_STATES = frozenset({"exited", "offline", "stopped", "unknown"})
 
 ONSTART = """\
@@ -91,6 +92,10 @@ class VastClient(Protocol):
 
 class StartError(RuntimeError):
     """A machine that did not get ready to run the job."""
+
+
+class OfferGoneError(RuntimeError):
+    """An offer that can no longer be rented."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -381,17 +386,26 @@ def rent(
 
     Returns:
         The rental.
+
+    Raises:
+        OfferGoneError: If somebody else rented the machine or it went offline.
     """
-    created = client.create_instance(
-        offer.id,
-        image=IMAGE,
-        disk=disk,
-        label=f"jepalib-{name}",
-        onstart_cmd=script,
-        ssh=True,
-        direct=True,
-        cancel_unavail=True,
-    )
+    try:
+        created = client.create_instance(
+            offer.id,
+            image=IMAGE,
+            disk=disk,
+            label=f"jepalib-{name}",
+            onstart_cmd=script,
+            ssh=True,
+            direct=True,
+            cancel_unavail=True,
+        )
+    except Exception as error:
+        response = getattr(error, "response", None)
+        if getattr(response, "status_code", None) in GONE_STATUSES:
+            raise OfferGoneError(f"offer {offer.id} is no longer available") from error
+        raise
     rental = Rental(
         instance_id=int(created["new_contract"]),
         ends_at=time.time() + hours * 3600,
@@ -669,8 +683,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
     script = startup_script(commit.strip(), args.command, limits.max_hours)
-    for offer in offers[:MAX_TRIES]:
-        rental = rent(client, offer, script, public_key, args.disk, args.name, limits.max_hours)
+    tries = 0
+    for offer in offers:
+        if tries == MAX_TRIES:
+            break
+        try:
+            rental = rent(client, offer, script, public_key, args.disk, args.name, limits.max_hours)
+        except OfferGoneError as error:
+            logger.warning("%s", error)
+            continue
+        tries += 1
         (run_dir / RECORD_NAME).write_text(json.dumps(asdict(rental), indent=2), encoding="utf-8")
         logger.info("rented machine %d with offer %d", rental.instance_id, offer.id)
         try:
