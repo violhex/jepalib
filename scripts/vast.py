@@ -187,10 +187,16 @@ class Dataset:
 
         Returns:
             The S3 client.
+
+        Raises:
+            ValueError: If the endpoint is not encrypted, because links would travel in the open.
         """
         session = import_module("boto3").Session(profile_name=self.profile)
         config = import_module("botocore.config").Config(signature_version="s3v4")
-        return session.client("s3", config=config)
+        client = session.client("s3", config=config)
+        if not client.meta.endpoint_url.startswith("https://"):
+            raise ValueError(f"the endpoint of profile {self.profile} must use https")
+        return client
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

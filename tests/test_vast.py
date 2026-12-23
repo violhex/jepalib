@@ -240,6 +240,24 @@ def test_broken_off_download_keeps_the_earlier_file(
     assert list(target.parent.iterdir()) == [target]
 
 
+def test_dataset_link_is_only_signed_for_https(
+    vast: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = Mock()
+    modules = {
+        "boto3": SimpleNamespace(Session=lambda profile_name: Mock(client=lambda *a, **b: client)),
+        "botocore.config": SimpleNamespace(Config=Mock()),
+    }
+    monkeypatch.setattr(vast, "import_module", modules.__getitem__)
+    client.meta.endpoint_url = "http://storage.example"
+    for method in (dataset(vast).gigabytes, dataset(vast).link):
+        with pytest.raises(ValueError, match="must use https"):
+            method()
+    client.meta.endpoint_url = "https://storage.example"
+    client.generate_presigned_url.return_value = "https://storage.example/signed"
+    assert dataset(vast).link() == "https://storage.example/signed"
+
+
 def test_dataset_counts_towards_cost(vast: ModuleType) -> None:
     limits = vast.Limits(max_price=0.5, max_hours=1.0, max_cost=1.0, download_gb=20.0)
     offers = vast.find_offers(FakeVast(), "RTX_4090", 40, limits)
