@@ -3,10 +3,13 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from importlib.metadata import version
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +19,7 @@ from torch.utils.data import DataLoader
 
 import jepalib
 from jepalib.base import ADDED_LATER, JEPAModel, Recipe
-from jepalib.benchmark.preflight import STEPS, run_preflight
+from jepalib.benchmark.preflight import COST_IMAGES, MIN_STEPS, run_preflight
 from jepalib.benchmark.protocol import Protocol
 from jepalib.data.prepare import RECORD_NAME, PreparedDataset, identify_images
 from jepalib.evaluation import (
@@ -27,13 +30,18 @@ from jepalib.evaluation import (
     score_linear,
 )
 from jepalib.training import EpochResult, TrainingConfig, train
-from jepalib.training.checkpoints import checkpoint_epoch
+from jepalib.training.checkpoints import (
+    CONFIG_NAME,
+    WEIGHTS_NAME,
+    checkpoint_epoch,
+    checkpoint_name,
+)
 
 logger = logging.getLogger(__name__)
 
 PLAN_NAME = "plan.json"
 RESULT_NAME = "result.json"
-LAST_CHECKPOINT_FILE = "random_states_0.pkl"
+CHECKPOINT_FILES = (WEIGHTS_NAME, "optimizer.bin", "random_states_0.pkl")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -74,6 +82,8 @@ class SeedResult:
         trained: Scores after training.
         code_digest: Hash of the source code of this package.
         versions: Versions of the packages that produced the result.
+        settings_digest: Hash of the variant's and the optimizer's settings, or None in older files.
+        planned_seeds: All seeds of the protocol, or None in older files.
     """
 
     variant: str
@@ -90,6 +100,8 @@ class SeedResult:
     trained: Scores
     code_digest: str
     versions: dict[str, str]
+    settings_digest: str | None = None
+    planned_seeds: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -104,6 +116,7 @@ class Plan:
         images_per_epoch: Number of training images.
         epochs: Number of epochs that fit the compute budget.
         warmup_epochs: Number of those epochs that warm up the learning rate.
+        num_workers: Number of data loading processes, or None in older files.
     """
 
     protocol_digest: str
@@ -113,6 +126,7 @@ class Plan:
     images_per_epoch: int
     epochs: int
     warmup_epochs: int
+    num_workers: int | None = None
 
 
 def run_benchmark[ConfigT](
@@ -120,8 +134,9 @@ def run_benchmark[ConfigT](
     model_config: ConfigT,
     training_config: TrainingConfig,
     protocol: Protocol,
+    seeds: Sequence[int] | None = None,
 ) -> list[SeedResult]:
-    """Train and score one variant with every seed of a protocol.
+    """Train and score one variant with the seeds of a protocol.
 
     Finished seeds are read back instead of repeated, and an interrupted seed continues from its
     last checkpoint.
@@ -132,23 +147,28 @@ def run_benchmark[ConfigT](
         training_config: Optimization settings of the variant, and the data and output folders. The
             protocol replaces the seed and the number of epochs, and warmup keeps its share.
         protocol: Conditions of the benchmark.
+        seeds: Seeds of the protocol to run now, or None for all of them.
 
     Returns:
-        One result per seed.
+        One result per seed that was asked for.
 
     Raises:
         PreflightError: If the variant is visibly broken.
-        ValueError: If the settings or the data do not fit the protocol, or if the run folder holds
-            a run with other settings.
+        ValueError: If the settings, the seeds, or the data do not fit the protocol, or if the run
+            folder holds a run with other or unknown settings.
     """
+    seeds = protocol.seeds if seeds is None else seeds
+    if len(set(seeds)) != len(seeds) or not set(seeds) <= set(protocol.seeds):
+        raise ValueError(f"seeds must be different ones of {protocol.seeds}, got {tuple(seeds)}")
     if int(os.environ.get("WORLD_SIZE", "1")) > 1:
         raise ValueError("the benchmark runs in one process, start it without several GPUs")
     protocol.check_model(model_config)
     dataset = load_dataset_record(training_config.path_to_data, protocol)
     plan = _make_plan(recipe, model_config, training_config, protocol, dataset)
+    _update_results(training_config.run_dir, plan, protocol)
 
     results = []
-    for seed in protocol.seeds:
+    for seed in seeds:
         seed_config = replace(
             training_config,
             experiment_name=f"{training_config.experiment_name}/seed_{seed}",
@@ -159,10 +179,14 @@ def run_benchmark[ConfigT](
         path = seed_config.run_dir / RESULT_NAME
         if path.exists():
             logger.info("seed %d is already finished", seed)
+            weights = seed_config.run_dir / checkpoint_name(plan.epochs - 1) / WEIGHTS_NAME
+            for needed in (weights, seed_config.run_dir / CONFIG_NAME):
+                if not needed.exists():
+                    logger.warning("its result is kept, but to load its model %s is needed", needed)
             results.append(read_result(path))
             continue
         result = _run_seed(recipe, model_config, seed_config, protocol, plan, seed)
-        path.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
+        _write_record(path, result)
         results.append(result)
     return results
 
@@ -171,6 +195,9 @@ def measure_cost[ConfigT](
     recipe: Recipe[ConfigT], model_config: ConfigT, training_config: TrainingConfig
 ) -> float:
     """Run the preflight checks on real batches and measure the cost of training.
+
+    The cost can change from batch to batch, since I-JEPA draws the size of its masks once per batch
+    and cuts them to the shortest one. So this averages over thousands of images.
 
     Args:
         recipe: Recipe of the variant.
@@ -191,20 +218,19 @@ def measure_cost[ConfigT](
         recipe.build_dataset(model_config, training_config.path_to_data),
         batch_size=batch_size,
         shuffle=True,
-        num_workers=min(training_config.num_workers, STEPS),
+        num_workers=training_config.num_workers,
         prefetch_factor=1 if training_config.num_workers else None,
         drop_last=True,
         collate_fn=recipe.build_collate(model_config),
     )
-    batches = [
-        send_to_device(batch, device) for _, batch in zip(range(STEPS), loader, strict=False)
-    ]
-    if len(batches) < STEPS:
-        raise ValueError(f"the dataset holds fewer than {STEPS} batches of {batch_size} images")
+    if len(loader) < MIN_STEPS:
+        raise ValueError(f"the dataset holds fewer than {MIN_STEPS} batches of {batch_size} images")
+    steps = min(max(MIN_STEPS, math.ceil(COST_IMAGES / batch_size)), len(loader))
+    batches = (send_to_device(batch, device) for batch in islice(loader, steps))
 
     config: Any = model_config
     model = recipe.build_model(model_config).to(device)
-    return run_preflight(model, batches, batch_size, config.image_size)
+    return run_preflight(model, batches, batch_size, config.image_size, steps)
 
 
 def score_encoder[ConfigT](
@@ -308,6 +334,8 @@ def read_result(path: Path) -> SeedResult:
     record = json.loads(path.read_text(encoding="utf-8"))
     for name in ("untrained", "trained"):
         record[name] = Scores(**record[name])
+    if record.get("planned_seeds") is not None:
+        record["planned_seeds"] = tuple(record["planned_seeds"])
     return SeedResult(**record)
 
 
@@ -348,7 +376,7 @@ def _make_plan[ConfigT](
         The plan, which is also written to plan.json in the run folder.
 
     Raises:
-        ValueError: If the run folder holds a plan with other settings.
+        ValueError: If the run folder holds a plan with other settings, or seeds without a plan.
     """
     path = training_config.run_dir / PLAN_NAME
     settings_digest = _digest_settings(recipe.name, model_config, training_config)
@@ -360,8 +388,20 @@ def _make_plan[ConfigT](
                 f"{training_config.run_dir} holds a run with other settings, protocol, or data, "
                 "choose another experiment_name"
             )
+        if plan.num_workers not in (None, training_config.num_workers):
+            logger.warning(
+                "the run began with %d data loading processes and continues with %d, so its "
+                "batches will differ from those of an uninterrupted run",
+                plan.num_workers,
+                training_config.num_workers,
+            )
         return plan
 
+    if any(training_config.run_dir.glob("seed_*")):
+        raise ValueError(
+            f"{training_config.run_dir} holds seeds without their {PLAN_NAME}, so their settings "
+            "are not known"
+        )
     flops_per_image = measure_cost(recipe, model_config, training_config)
     epochs = int(protocol.training_flops / (flops_per_image * dataset.num_images["train"]))
     if epochs < 1:
@@ -375,15 +415,52 @@ def _make_plan[ConfigT](
         images_per_epoch=dataset.num_images["train"],
         epochs=epochs,
         warmup_epochs=max(1, round(warmup)) if warmup > 0 else 0,
+        num_workers=training_config.num_workers,
     )
     training_config.run_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(plan), indent=2), encoding="utf-8")
+    _write_record(path, plan)
     logger.info(
         "checks passed, %.2f GFLOPs per image, so the budget is %d epochs per seed",
         flops_per_image / 1e9,
         epochs,
     )
     return plan
+
+
+def _update_results(run_dir: Path, plan: Plan, protocol: Protocol) -> None:
+    """Make the finished seeds of a run agree on its name, settings, and planned seeds.
+
+    A run can move to a folder with another name, a protocol can get more seeds, and older results
+    lack their settings. The plan was checked against the current settings, so it holds for every
+    seed in the folder.
+
+    Args:
+        run_dir: Folder of the run.
+        plan: Plan of the run.
+        protocol: Conditions of the benchmark.
+    """
+    for path in run_dir.glob(f"seed_*/{RESULT_NAME}"):
+        recorded = read_result(path)
+        result = replace(
+            recorded,
+            run_name=run_dir.name,
+            settings_digest=recorded.settings_digest or plan.settings_digest,
+            planned_seeds=tuple(sorted({*protocol.seeds, *(recorded.planned_seeds or ())})),
+        )
+        if result != recorded:
+            _write_record(path, result)
+
+
+def _write_record(path: Path, record: Plan | SeedResult) -> None:
+    """Write a JSON file that is either complete or missing.
+
+    Args:
+        path: File to write.
+        record: Content of the file.
+    """
+    unfinished = path.with_suffix(".tmp")
+    unfinished.write_text(json.dumps(asdict(record), indent=2), encoding="utf-8")
+    unfinished.replace(path)
 
 
 def _run_seed[ConfigT](
@@ -445,6 +522,8 @@ def _run_seed[ConfigT](
         trained=trained,
         code_digest=code_digest,
         versions={name: version(name) for name in ("jepalib", "torch")},
+        settings_digest=plan.settings_digest,
+        planned_seeds=protocol.seeds,
     )
 
 
@@ -469,6 +548,7 @@ def _digest_settings(variant: str, model_config: Any, training_config: TrainingC
         "save_checkpoint_interval",
         "num_workers",
         "seed",
+        "save_failed_step",
         "log_wandb",
         "log_mlflow",
         "wandb_run_name",
@@ -482,13 +562,19 @@ def _digest_settings(variant: str, model_config: Any, training_config: TrainingC
 def _last_checkpoint(run_dir: Path) -> str | None:
     """Find the newest complete checkpoint of a run.
 
+    The random states are written last, so once they are there, the other files are finished.
+
     Args:
         run_dir: Folder of the run.
 
     Returns:
         The checkpoint name, or None if there is no complete one.
     """
-    names = [path.parent.name for path in run_dir.glob(f"checkpoint_*/{LAST_CHECKPOINT_FILE}")]
+    names = [
+        path.name
+        for path in run_dir.glob("checkpoint_*")
+        if all((path / name).exists() for name in CHECKPOINT_FILES)
+    ]
     return max(names, key=checkpoint_epoch, default=None)
 
 

@@ -74,6 +74,8 @@ class Protocol:
 
         The proportions are those of the papers: small crops are 96 pixels wide in a 224 pixel
         image, and the I-JEPA predictor is half as wide as a ViT-B, with 32 dimensions per head.
+        I-JEPA cuts all masks of a batch to the shortest one, so the default batch of 512 is split
+        into four of 128 images, the batch per GPU in the official configurations.
 
         Args:
             variant: Name of the variant.
@@ -83,7 +85,11 @@ class Protocol:
         """
         if variant == "ijepa":
             width = self.encoder.embed_dim // 2
-            return {"predictor_embed_dim": width, "predictor_num_heads": width // 32}
+            return {
+                "predictor_embed_dim": width,
+                "predictor_num_heads": width // 32,
+                "gradient_accumulation_steps": 4,
+            }
         if variant == "lejepa":
             patches = round(96 / 224 * self.image_size / self.patch_size)
             return {"small_crop_size": max(1, patches) * self.patch_size}

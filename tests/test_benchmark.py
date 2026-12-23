@@ -1,7 +1,7 @@
 import json
 import logging
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ from jepalib.benchmark import (
     run_preflight,
 )
 from jepalib.benchmark.preflight import check_attention
-from jepalib.benchmark.runner import _digest_settings
+from jepalib.benchmark.runner import _digest_settings, _last_checkpoint, measure_cost
 from jepalib.cli import build_parser, main
 from jepalib.data.prepare import identify_images, prepare_images
 from jepalib.evaluation import AttentiveProbeConfig, KNNConfig, LinearProbeConfig, score_attentive
@@ -62,11 +62,16 @@ def divide_by_zero(model: IJEPA) -> None:
     model.distance = lambda predictions, targets: predictions.sum() / 0
 
 
-def test_preflight_passes_and_measures_cost(tiny_config: IJEPAConfig) -> None:
+@pytest.mark.parametrize("streaming", [False, True])
+def test_preflight_passes_and_measures_cost(tiny_config: IJEPAConfig, streaming: bool) -> None:
     torch.manual_seed(0)
     model = IJEPA(tiny_config)
     before = {name: value.clone() for name, value in model.state_dict().items()}
-    flops = run_preflight(model, make_batches(tiny_config), batch_size=4, image_size=32)
+    batches = make_batches(tiny_config)
+    if streaming:
+        flops = run_preflight(model, iter(batches), batch_size=4, image_size=32, steps=2)
+    else:
+        flops = run_preflight(model, batches, batch_size=4, image_size=32)
     assert flops > 0
     for name, value in model.state_dict().items():
         torch.testing.assert_close(value, before[name], rtol=0, atol=0)
@@ -261,11 +266,79 @@ def benchmark_config(source: Path, tmp_path: Path) -> TrainingConfig:
     )
 
 
-def test_benchmark_spends_the_budget_and_continues(
-    tiny_config: IJEPAConfig, benchmark_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("batch_size", "num_images", "expected_steps"),
+    [
+        (150, 4500, 28),  # Round up to reach the target number of images.
+        (150, 499, 3),  # Use all full batches of a small dataset.
+        (4096, 12288, 2),  # Keep two steps even when one batch meets the image target.
+        (150, 299, None),  # A partial second batch is not enough.
+    ],
+)
+def test_cost_uses_full_microbatches_up_to_the_sampling_budget(
+    tiny_config: IJEPAConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+    num_images: int,
+    expected_steps: int | None,
 ) -> None:
     recipe = jepalib.get_recipe("ijepa")
+    config = TrainingConfig(
+        experiment_name="cost",
+        path_to_data=tmp_path,
+        working_directory=tmp_path,
+        per_gpu_batch_size=batch_size * 4,
+        gradient_accumulation_steps=4,
+        num_workers=0,
+    )
+    monkeypatch.setattr(recipe, "build_dataset", lambda config, root: range(num_images))
+    monkeypatch.setattr(recipe, "build_collate", lambda config: torch.tensor)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    def preflight(
+        model: IJEPA, batches: Iterable[Tensor], images: int, size: int, steps: int
+    ) -> float:
+        assert expected_steps is not None, "preflight ran without two full batches"
+        assert (images, size, steps) == (batch_size, tiny_config.image_size, expected_steps)
+        assert [len(batch) for batch in batches] == [batch_size] * expected_steps
+        return 123.0
+
+    monkeypatch.setattr("jepalib.benchmark.runner.run_preflight", preflight)
+    if expected_steps is None:
+        with pytest.raises(ValueError, match="fewer than 2 batches"):
+            measure_cost(recipe, tiny_config, config)
+    else:
+        assert measure_cost(recipe, tiny_config, config) == 123.0
+
+
+@pytest.mark.parametrize("missing", ["model.safetensors", "optimizer.bin", "random_states_0.pkl"])
+def test_checkpoint_selection_requires_all_resume_files(tmp_path: Path, missing: str) -> None:
+    files = {"model.safetensors", "optimizer.bin", "random_states_0.pkl"}
+    for epoch in (9, 10, 11):
+        folder = tmp_path / f"checkpoint_{epoch}"
+        folder.mkdir()
+        for name in files - ({missing} if epoch == 11 else set()):
+            (folder / name).touch()
+
+    assert _last_checkpoint(tmp_path) == "checkpoint_10"
+
+
+def test_benchmark_spends_the_budget_and_continues(
+    tiny_config: IJEPAConfig,
+    benchmark_config: TrainingConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    recipe = jepalib.get_recipe("ijepa")
+    first = run_benchmark(recipe, tiny_config, benchmark_config, TINY, [0])
+    assert [result.seed for result in first] == [0]
+    assert first[0].planned_seeds == (0, 1)
     results = run_benchmark(recipe, tiny_config, benchmark_config, TINY)
+    assert results[0] == first[0]
+    for seeds in ([0, 0], [7]):
+        with pytest.raises(ValueError, match="seeds must be different ones"):
+            run_benchmark(recipe, tiny_config, benchmark_config, TINY, seeds)
 
     plan = json.loads((benchmark_config.run_dir / "plan.json").read_text())
     per_epoch = plan["flops_per_image"] * 18
@@ -281,9 +354,30 @@ def test_benchmark_spends_the_budget_and_continues(
     monkeypatch.setattr("jepalib.benchmark.runner.train", fail)
     assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
     assert find_results([benchmark_config.working_directory]) == results
+    assert "to load its model" not in caplog.text
+    last = benchmark_config.run_dir / "seed_0" / f"checkpoint_{plan['epochs'] - 1}"
+    (last / "model.safetensors").unlink()
+    assert run_benchmark(recipe, tiny_config, benchmark_config, TINY) == results
+    assert caplog.text.count("to load its model") == 1
+
+    more_workers = replace(benchmark_config, num_workers=benchmark_config.num_workers + 1)
+    assert run_benchmark(recipe, tiny_config, more_workers, TINY) == results
+    assert "batches will differ" in caplog.text
 
     path = benchmark_config.run_dir / "seed_1" / "result.json"
+    record = json.loads(path.read_text())
+    del record["settings_digest"], record["planned_seeds"]
+    record["run_name"] = "earlier"
+    path.write_text(json.dumps(record))
+    assert run_benchmark(recipe, tiny_config, benchmark_config, TINY, [0]) == results[:1]
+    assert find_results([benchmark_config.working_directory]) == results
+    longer = replace(TINY, seeds=(0, 1, 2))
+    extended = run_benchmark(recipe, tiny_config, benchmark_config, longer, [0, 1])
+    assert [result.planned_seeds for result in extended] == [(0, 1, 2)] * 2
     path.unlink()
+    partial = path.parent / "checkpoint_999"
+    partial.mkdir()
+    (partial / "random_states_0.pkl").touch()
     monkeypatch.undo()
     repeated = run_benchmark(recipe, tiny_config, benchmark_config, TINY)
     assert repeated[1].trained == results[1].trained
@@ -291,6 +385,9 @@ def test_benchmark_spends_the_budget_and_continues(
 
     with pytest.raises(ValueError, match="other settings"):
         run_benchmark(recipe, tiny_config, replace(benchmark_config, learning_rate=1.0), TINY)
+    (benchmark_config.run_dir / "plan.json").unlink()
+    with pytest.raises(ValueError, match="without their plan"):
+        run_benchmark(recipe, tiny_config, benchmark_config, TINY)
 
 
 def test_settings_added_later_keep_the_hash_of_older_runs(tmp_path: Path) -> None:
@@ -350,6 +447,8 @@ def make_result(seed: int, trained: float, **changes: Any) -> SeedResult:
         trained=scores(trained),
         code_digest="c",
         versions={},
+        settings_digest="s",
+        planned_seeds=(0, 1),
     )
     return replace(result, **changes)
 
@@ -362,6 +461,54 @@ def test_compare_marks_runs_that_did_not_learn() -> None:
         [make_result(0, 0.3), make_result(1, 0.5, code_digest="other")]
     )
     assert "no (k-NN, linear, attentive)" in compare([make_result(0, 0.9), make_result(1, 0.2)])
+
+
+def test_compare_does_not_call_a_run_learned_before_all_seeds() -> None:
+    results = [make_result(seed, 0.3, planned_seeds=(0, 1, 2)) for seed in range(3)]
+    assert compare(results[:2]).endswith("| not all seeds yet |")
+    assert compare(results).endswith("| yes |")
+    assert compare([make_result(0, 0.1)]).endswith("| no (k-NN, linear, attentive) |")
+    older = [make_result(seed, 0.3, planned_seeds=None) for seed in range(2)]
+    assert compare(older).endswith("| seeds unknown |")
+
+
+def test_compare_knows_seeds_that_a_protocol_got_later() -> None:
+    smoke = PROTOCOLS["smoke"]
+    conditions = {"protocol": "smoke", "protocol_digest": smoke.digest, "planned_seeds": (0,)}
+    results = [make_result(seed, 0.3, **conditions) for seed in smoke.seeds]
+    assert compare(results[:1]).endswith("| not all seeds yet |")
+    assert compare(results).endswith("| yes |")
+    more_planned = [replace(result, planned_seeds=(0, 1, 2)) for result in results]
+    assert compare(more_planned).endswith("| not all seeds yet |")
+
+
+def test_compare_uses_recorded_seed_plans_for_a_different_protocol_revision() -> None:
+    conditions = {"protocol": "imagenet100", "protocol_digest": "older"}
+    first = make_result(0, 0.3, planned_seeds=(0,), **conditions)
+    second = make_result(1, 0.4, planned_seeds=(0, 1), **conditions)
+
+    assert compare([first, second]).endswith("| yes |")
+    assert compare([first, replace(second, planned_seeds=(0, 1, 2))]).endswith(
+        "| not all seeds yet |"
+    )
+    assert compare([first, replace(second, planned_seeds=None)]).endswith("| seeds unknown |")
+
+
+def test_compare_does_not_rank_variants() -> None:
+    low = make_result(0, 0.3, planned_seeds=(0,))
+    high = replace(low, variant="lejepa", run_name="b", trained=make_result(0, 0.9).trained)
+    table = compare([high, low])
+    assert table.index("| a (trained) |") < table.index("| b (trained) |")
+    assert "They do not rank the methods." in table
+    assert "rank the methods" not in compare([low])
+
+
+@pytest.mark.parametrize(
+    "changes", [{"settings_digest": "other"}, {"settings_digest": None}, {"epochs": 4}]
+)
+def test_compare_refuses_a_run_put_together_from_different_ones(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="mixes results of different"):
+        compare([make_result(0, 0.3), make_result(1, 0.3, **changes)])
 
 
 @pytest.mark.parametrize("changes", [{"protocol_digest": "q"}, {"dataset_fingerprint": "e"}])
@@ -379,11 +526,68 @@ def test_command_line_defaults_fit_every_protocol(protocol: str, variant: str) -
     PROTOCOLS[protocol].check_model(config)
 
 
-def test_compare_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from dataclasses import asdict
+@pytest.mark.parametrize(("variant", "microbatch_size"), [("ijepa", 128), ("lejepa", 512)])
+def test_imagenet100_default_microbatch_sizes(variant: str, microbatch_size: int) -> None:
+    args = build_parser().parse_args(
+        [
+            "benchmark",
+            "imagenet100",
+            variant,
+            "--experiment_name",
+            "a",
+            "--path_to_data",
+            "b",
+            "--working_directory",
+            "c",
+        ]
+    )
+    assert args.per_gpu_batch_size == 512
+    assert args.per_gpu_batch_size // args.gradient_accumulation_steps == microbatch_size
 
+
+def test_compare_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     folder = tmp_path / "a" / "seed_0"
     folder.mkdir(parents=True)
     (folder / "result.json").write_text(json.dumps(asdict(make_result(0, 0.3))))
     main(["compare", str(tmp_path)])
     assert "a (trained)" in capsys.readouterr().out
+
+
+def test_benchmark_seed_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    received: list[tuple[int, ...]] = []
+
+    def record(
+        recipe: Any, model: Any, training: Any, protocol: Protocol, seeds: list[int]
+    ) -> list[SeedResult]:
+        assert protocol == PROTOCOLS["imagenet100"]
+        received.append(tuple(seeds))
+        results = [make_result(seed, 0.3) for seed in seeds]
+        for result in results:
+            folder = training.run_dir / f"seed_{result.seed}"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "result.json").write_text(json.dumps(asdict(result)))
+        return results
+
+    monkeypatch.setattr("jepalib.cli.run_benchmark", record)
+    command = ["benchmark", "imagenet100", "ijepa", "--experiment_name", "run"]
+    command += ["--path_to_data", str(tmp_path), "--working_directory", str(tmp_path)]
+    (tmp_path / "run" / "seed_0" / "checkpoint_20").mkdir(parents=True)
+    main([*command, "--seeds", "1"])
+    assert "| a (trained) | ijepa | 1 |" in capsys.readouterr().out
+    nested = tmp_path / "run" / "other" / "seed_0"
+    nested.mkdir(parents=True)
+    other = make_result(0, 0.3, protocol_digest="other")
+    (nested / "result.json").write_text(json.dumps(asdict(other)))
+    main([*command, "--seeds", "2", "0"])
+    assert "| a (trained) | ijepa | 3 |" in capsys.readouterr().out
+    main(command)
+
+    with pytest.raises(SystemExit):
+        main([*command, "--seeds", "7"])
+    with pytest.raises(SystemExit) as error:
+        main([*command, "--seeds", "0", "0"])
+    assert error.value.code == 2
+    assert "--seeds must be unique" in capsys.readouterr().err
+    assert received == [(1,), (2, 0), (0, 1, 2)]

@@ -1,6 +1,6 @@
 # jepalib
 
-JEPA variants in one PyTorch package. Train, run and compare them the same way. I-JEPA, LeJEPA and V-JEPA so far, more to come.
+JEPA variants in one PyTorch package, with one way to train, run and test them. I-JEPA, LeJEPA and V-JEPA so far, more to come.
 
 The idea behind all of them: show the model part of the input, and have it match the *representation* of what it did not see. No pixel reconstruction, no negative pairs, no labels.
 
@@ -219,6 +219,8 @@ Your storage key stays on your computer. It only signs a link that works for six
 
 `scripts/imagenette.sh EPOCHS SEED...` trains and scores the LeJEPA from [First results](#first-results), with the current defaults.
 
+`scripts/benchmark.sh VARIANT SEED...` runs the [benchmark](#benchmark), reading the prepared images from `$DATASET_DIR/imagenet100` or from `$DATA_DIR`. Checkpoints are copied to your computer while it trains. A seed that fails continues once from its last checkpoint, with the same batches, which shows whether the failure repeats.
+
 ## Evaluating
 
 k-NN and a linear probe on frozen, mean pooled features, plus the two collapse metrics. Needs a validation folder with the same classes, `val/` by default.
@@ -236,7 +238,9 @@ For V-JEPA add something like `--eval_batch_size 32`, since a clip is 16 images.
 
 ## Benchmark
 
-`train` and `evaluate` let you change everything, so two numbers from them rarely mean the same thing. The benchmark fixes what has to be equal and leaves the rest to the variant:
+The first question for every variant is whether it matches its own paper: [the training](#how-close-is-it-to-the-official-training) and, where weights are published, [the scores](#official-i-jepa-weights). The benchmark comes second. It asks how good the features of different variants are under the same conditions, because a gap between two papers can also come from a bigger model or a longer training.
+
+It shares the exam, not the training. The variants work differently, so each keeps its own loss, and losses are never compared:
 
 | Same for everyone | Up to the variant |
 | --- | --- |
@@ -244,6 +248,11 @@ For V-JEPA add something like `--eval_batch_size 32`, since a clip is 16 images.
 | encoder size, input and patch size | predictor, projector, target encoder |
 | compute: floating point operations of training | how many epochs that buys |
 | seeds, probes, collapse metrics | loss, optimizer settings |
+
+**What it does not say.** There is no overall winner, and `compare` does not name one. A result holds for this encoder size, this budget and these images, and could turn around with others.
+
+- **The budget is not neutral.** 1e17 operations buy about 80 epochs of I-JEPA but only about 18 of LeJEPA, because LeJEPA encodes 10 crops of every image. That can favor I-JEPA, which sees every image more often, or whichever learns faster early on. Equal epochs would not be neutral either: they would give LeJEPA more than four times the compute.
+- **It only tests images.** V-JEPA learns from motion, so a photo test would undersell it. The benchmark refuses it until there is one for video.
 
 **Data.** `prepare` copies a labelled dataset into three splits. `val` is only for the final numbers. `dev` is taken out of the training images, 50 per class, for choosing hyperparameters. Files are named after their content, so the splits are the same everywhere, duplicates are dropped, and one fingerprint in `dataset.json` says whether two results used the same images.
 
@@ -255,7 +264,7 @@ uvx hf download ILSVRC/imagenet-1k --repo-type dataset --exclude "data/test-*" -
 uv run jepalib prepare data/imagenet-1k --classes imagenet100.txt --output data/imagenet100
 ```
 
-I have only tried this on small files made in the same layout. If the real ones do not name their classes as expected, `prepare` stops and says so.
+That gives 121,676 images in `train`, 5,000 in `dev` and 5,000 in `val`, with the fingerprint `ca0d2e7dd20e65da`.
 
 It also takes a folder with `train/` and `val/`, like Imagenette.
 
@@ -271,19 +280,22 @@ uv run jepalib compare work_dir
 ```
 
 - The encoder is a ViT-S/14 at 140x140. The images can be larger, they are cropped and resized while loading.
-- The budget is 1e17 operations per seed, counted on real batches before training. That is about 80 epochs of I-JEPA and 18 of LeJEPA, because LeJEPA encodes 10 crops of every image. Equal epochs would hand it more than four times the compute.
+- The budget is 1e17 operations per seed, counted on real batches before training.
+- `--seeds 0` runs only that seed. The others can follow later with the same command.
+- I-JEPA trains on 512 images per step, in four parts of 128. Its masks are cut to the shortest one in each part, and Meta also uses 128 images per GPU.
+- Training stops at the first loss or gradient that is not finite. It says where the number appeared. `--save_failed_step` also saves the weights and the images of that step to `non_finite.pt`, so it is off unless you ask for it (`SAVE_FAILED_STEP=1` for `scripts/benchmark.sh`). With fp16 the gradient scaler may skip steps that overflow, until its scale falls below one.
 - Stopping is fine. The same command continues from the last checkpoint and skips finished seeds.
-- `compare` refuses to mix results from different protocols or images.
+- `compare` refuses to mix results from different protocols or images, or seeds of one run with different settings.
 - Lower `--per_gpu_batch_size` if it does not fit. The learning rate is not adjusted for you.
 - One GPU only, and image variants only. V-JEPA needs a video version of this.
 
-**Tuning.** Give every variant the same number of trials and rank them on `dev`: `jepalib sweep ... --val_split dev`, with `--img_size 140 --patch_size 14 --encoder_embed_dim 384 --encoder_num_heads 6`. Then run the benchmark once with the winner.
+**Tuning.** Give every variant the same number of trials and rank them on `dev`: `jepalib sweep ... --val_split dev`, with `--img_size 140 --patch_size 14 --encoder_embed_dim 384 --encoder_num_heads 6`. Then run the benchmark once with the best settings.
 
-**Read the gain, not the accuracy.** An untrained encoder with a good probe already scores far above chance, so every table has its row too. A run only counts as learned if it beats its own untrained start with every probe and every seed.
+**Read the gain, not the accuracy.** An untrained encoder with a good probe already scores far above chance, so every table has its row too. A run only counts as learned if it beats its own untrained start with every probe and every seed. As long as seeds are missing, `compare` says so instead of "yes".
 
-**Checks before training.** Most mistakes in a JEPA do not crash. Before spending hours, the benchmark trains a copy for two steps and stops if attention has no effect, a parameter gets no gradient, the loss is not finite, or training never reaches the encoder that gets evaluated.
+**Checks before training.** Most mistakes in a JEPA do not crash. Before spending hours, the benchmark trains a copy on about 4,000 images and stops if attention has no effect, a parameter gets no gradient, the loss is not finite, or training never reaches the encoder that gets evaluated.
 
-**Does it work?** So far only on a small scale: the `smoke` protocol, a tiny ViT on Imagenette, on a CPU. ImageNet-100 has not been run.
+**Does it work?** So far only on a small scale: the `smoke` protocol, a tiny ViT on Imagenette, on a CPU. ImageNet-100 has no scores of trained models yet.
 
 | Top-1, mean of 2 seeds | Epochs | k-NN | Linear | Attentive | Learned |
 | --- | --- | --- | --- | --- | --- |
@@ -291,7 +303,7 @@ uv run jepalib compare work_dir
 | I-JEPA | 17 | 28.1% | 44.9% | 52.4% | no (k-NN, attentive) |
 | LeJEPA | 6 | 44.9% | 55.4% | 59.8% | yes |
 
-This does not say that LeJEPA is the better method. It says that I-JEPA needs more than 17 short epochs on 9,000 images.
+This does not say that LeJEPA is the better method. It says that I-JEPA needs more than 17 short epochs on 9,000 images. These runs are from before I split the I-JEPA batches into four, so a new run will not match them exactly.
 
 I also planted five bugs that do not crash (`benchmarks/planted_bugs.py`, one seed each):
 
