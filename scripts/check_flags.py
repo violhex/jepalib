@@ -1,4 +1,4 @@
-"""Stop a script when extra flags change what the script itself relies on.
+"""Stop a script when its flags are not allowed or change what the script itself relies on.
 
 uv run python scripts/check_flags.py 2 train lejepa --epochs 5 --seed 0 --learning_rate 1e-3
 """
@@ -8,7 +8,10 @@ from argparse import Namespace
 from collections.abc import Sequence
 
 from jepalib import get_recipe
-from jepalib.cli import build_parser
+from jepalib.cli import build_parser, config_from_args
+from jepalib.evaluation import KNNConfig
+from jepalib.training import TrainingConfig
+from jepalib.tuning import SweepConfig
 
 
 def changed_flags(count: int, command: Sequence[str], flags: Sequence[str]) -> list[str]:
@@ -60,6 +63,27 @@ def searched_flags(variant: str, flags: Sequence[str]) -> list[str]:
     return [f"--{name}" for name in ranges if getattr(low, name) == getattr(high, name)]
 
 
+def refused_value(command: str, variant: str, flags: Sequence[str]) -> str | None:
+    """Build the configurations of a command, which check their values, as the command itself does.
+
+    Args:
+        command: Subcommand of jepalib, train or sweep.
+        variant: Name of the variant.
+        flags: All flags of the command.
+
+    Returns:
+        What is wrong with a value, or None if all are allowed.
+    """
+    args = build_parser().parse_args([command, variant, *flags])
+    try:
+        get_recipe(variant).config_from_args(args)
+        for config in (TrainingConfig, *((SweepConfig, KNNConfig) if command == "sweep" else ())):
+            config_from_args(config, args)
+    except ValueError as error:
+        return str(error)
+    return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Check a command line.
 
@@ -67,7 +91,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv: Number of fixed flags, subcommand, variant and flags, or None for sys.argv.
 
     Returns:
-        0 if the fixed flags keep their values and a sweep sets none that it searches, 2 otherwise.
+        0 if the fixed flags keep their values, a sweep sets none that it searches, and every value
+        is allowed, 2 otherwise.
     """
     count, command, variant, *flags = sys.argv[1:] if argv is None else argv
     changed = changed_flags(int(count), (command, variant), flags)
@@ -76,7 +101,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     searched = searched_flags(variant, flags) if command == "sweep" else []
     if searched:
         print(f"the sweep searches {', '.join(searched)}, extra flags cannot", file=sys.stderr)
-    return 2 if changed or searched else 0
+    refused = refused_value(command, variant, flags)
+    if refused:
+        print(refused, file=sys.stderr)
+    return 2 if changed or searched or refused else 0
 
 
 if __name__ == "__main__":

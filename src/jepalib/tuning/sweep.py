@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 from statistics import fmean, pstdev
 from typing import Any, cast
+from uuid import uuid4
 
 import torch
 
@@ -138,7 +139,8 @@ def sweep[ConfigT](
     Returns:
         The best setting, which is also written to sweep.json in the run folder, next to every
         finished trial and to all settings that training the winner again needs. While the sweep
-        runs, finished_trials.jsonl gets a line for every trial that finishes.
+        runs, finished_trials.jsonl gets a line for every trial that finishes. The lines of an
+        earlier sweep move to a file with another name.
 
     Raises:
         ImportError: If the tune extra is not installed.
@@ -219,7 +221,7 @@ def sweep[ConfigT](
         run_config=tune.RunConfig(name="ray", storage_path=str(base.run_dir), callbacks=[recorder]),
     )
     base.run_dir.mkdir(parents=True, exist_ok=True)
-    (base.run_dir / TRIALS_NAME).write_text("", encoding="utf-8")
+    _start_records(base.run_dir / TRIALS_NAME)
     results = tuner.fit()
     best = results.get_best_result()
 
@@ -301,6 +303,20 @@ def _write_results(
     except OSError:
         logger.error("could not write %s, its content is:\n%s", path, text)
         raise
+
+
+def _start_records(path: Path) -> None:
+    """Start an empty file for finished trials, and keep those of an earlier sweep next to it.
+
+    Args:
+        path: File to start. If it is a link, the file it points to is replaced, not the link.
+    """
+    path = path.resolve()
+    if path.exists() and path.stat().st_size:
+        earlier = path.with_name(f"{path.stem}.{uuid4().hex}{path.suffix}")
+        path.replace(earlier)
+        logger.info("kept the trials of an earlier sweep in %s", earlier)
+    path.write_text("", encoding="utf-8")
 
 
 def _record_trial(path: Path, params: Mapping[str, Any], metrics: Mapping[str, float]) -> None:

@@ -97,6 +97,13 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
         checkpoint = tmp_path / "uploaded models" / model
         checkpoint.mkdir(parents=True)
         (checkpoint / "model.safetensors").touch()
+    linked = tmp_path / "elsewhere" / "last"
+    (linked / "deeper" / "copy").mkdir(parents=True)
+    (linked / "model.safetensors").touch()
+    (linked / "deeper" / "copy" / "model.safetensors").touch()
+    (tmp_path / "uploaded models" / "linked").symlink_to(linked.parent)
+    (tmp_path / "uploaded models" / "seed0" / "last" / "loop").symlink_to(tmp_path)
+    models = (*models, "linked/last")
 
     subprocess.run(["bash", SCRIPTS / "score.sh"], cwd=tmp_path, check=True, timeout=10)
 
@@ -387,5 +394,27 @@ def test_sweep_keeps_its_own_settings(tmp_path: Path, commands: Path, flag: str)
     )
     assert result.returncode == 2
     assert "extra flags cannot" in result.stderr
+    assert not (tmp_path / "calls").exists()
+    assert (commands / "sweep.json").read_text() == "earlier sweep"
+
+
+@pytest.mark.parametrize(
+    ("counts", "flags", "problem"),
+    [
+        (("0", "20"), (), "num_trials"),
+        (("4", "0"), (), "epochs must be positive"),
+        (("4", "20"), ("--train_images_per_class", "0"), "samples per class"),
+        (("4", "20"), ("--patch_size", "7"), "patch_size"),
+    ],
+)
+def test_sweep_with_a_refused_value_keeps_earlier_results(
+    tmp_path: Path, commands: Path, counts: tuple[str, str], flags: tuple[str, ...], problem: str
+) -> None:
+    commands.mkdir()
+    (commands / "sweep.json").write_text("earlier sweep")
+    script = ["bash", SCRIPTS / "sweep_imagenette.sh", *counts, *flags]
+    result = subprocess.run(script, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 2
+    assert problem in result.stderr
     assert not (tmp_path / "calls").exists()
     assert (commands / "sweep.json").read_text() == "earlier sweep"

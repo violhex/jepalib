@@ -215,7 +215,7 @@ uv run --no-project scripts/vast.py run --name my_run --max_hours 4 --max_cost 3
 
 Your storage key stays on your computer. It only signs a link that works for six hours, and the machine gets that over SSH, after it has proved that it is the one I rented. The archive is unpacked while it downloads, and the script only starts if the hash is right. It finds the files in `$DATASET_DIR`. The key comes from a profile in `~/.aws`. For Cloudflare R2, set `endpoint_url` and `region = auto` in it.
 
-`--upload my_folder` sends a local folder to the machine, and the script finds it in `$UPLOAD_DIR`. With that, `scripts/score.sh` scores models you already have on Imagenette.
+`--upload my_folder` sends a local folder to the machine, and the script finds it in `$UPLOAD_DIR`. Files named `non_finite.*` stay behind, because they hold training images; rename them if a script needs them. With that, `scripts/score.sh` scores models you already have on Imagenette.
 
 `scripts/imagenette.sh EPOCHS SEED...` trains and scores the LeJEPA from [First results](#first-results), with the current defaults.
 
