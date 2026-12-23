@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from statistics import fmean, stdev
 
+from jepalib.benchmark.protocol import PROTOCOLS
 from jepalib.benchmark.runner import RESULT_NAME, SeedResult, read_result
 
 ACCURACIES = {"k-NN": "knn_top1", "linear": "linear_top1", "attentive": "attentive_top1"}
@@ -35,7 +36,8 @@ def compare(results: Sequence[SeedResult]) -> str:
     """Put comparable results in one table.
 
     A trained encoder must beat its own untrained start with every scorer and every seed.
-    Otherwise it is marked, because its other numbers say nothing about the method.
+    Otherwise it is marked, because its other numbers say nothing about the method. A run that lacks
+    seeds of its protocol is marked as unfinished.
 
     Args:
         results: Results of one or more runs.
@@ -92,7 +94,8 @@ def _verdict(results: Sequence[SeedResult]) -> str:
         results: Results of one run.
 
     Returns:
-        Either "yes", or "no" with the scorers that disagree.
+        Either "yes", "no" with the scorers that disagree, or "not all seeds yet" if nothing
+        disagrees so far but seeds of the protocol are missing.
     """
     failed = [
         label
@@ -101,7 +104,11 @@ def _verdict(results: Sequence[SeedResult]) -> str:
             getattr(result.trained, name) <= getattr(result.untrained, name) for result in results
         )
     ]
-    return f"no ({', '.join(failed)})" if failed else "yes"
+    if failed:
+        return f"no ({', '.join(failed)})"
+    protocol = PROTOCOLS.get(results[0].protocol)
+    missing = set(protocol.seeds if protocol else ()) - {result.seed for result in results}
+    return "not all seeds yet" if missing else "yes"
 
 
 def _summarize(values: Sequence[float], unit: str = "") -> str:

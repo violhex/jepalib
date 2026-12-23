@@ -263,7 +263,7 @@ uv run jepalib compare work_dir
 - The budget is 1e17 operations per seed, counted on real batches before training. That is about 85 epochs of I-JEPA and 18 of LeJEPA, because LeJEPA encodes 10 crops of every image. Equal epochs would hand it more than four times the compute.
 - `--seeds 0` runs only that seed. The others can follow later with the same command.
 - I-JEPA trains on 512 images per step, in four parts of 128. Its masks are cut to the shortest one in each part, and Meta also uses 128 images per GPU.
-- Training stops at the first loss or gradient that is not finite. It says where the number appeared, and saves the weights and batches of that step to `non_finite.pt`.
+- Training stops at the first loss or gradient that is not finite. It says where the number appeared, and saves the weights and batches of that step to `non_finite.pt`. With fp16 only the loss counts, because the gradient scaler skips steps that overflow.
 - Stopping is fine. The same command continues from the last checkpoint and skips finished seeds.
 - `compare` refuses to mix results from different protocols or images.
 - Lower `--per_gpu_batch_size` if it does not fit. The learning rate is not adjusted for you.
@@ -271,7 +271,7 @@ uv run jepalib compare work_dir
 
 **Tuning.** Give every variant the same number of trials and rank them on `dev`: `jepalib sweep ... --val_split dev`, with `--img_size 140 --patch_size 14 --encoder_embed_dim 384 --encoder_num_heads 6`. Then run the benchmark once with the winner.
 
-**Read the gain, not the accuracy.** An untrained encoder with a good probe already scores far above chance, so every table has its row too. A run only counts as learned if it beats its own untrained start with every probe and every seed.
+**Read the gain, not the accuracy.** An untrained encoder with a good probe already scores far above chance, so every table has its row too. A run only counts as learned if it beats its own untrained start with every probe and every seed. As long as seeds are missing, `compare` says so instead of "yes".
 
 **Checks before training.** Most mistakes in a JEPA do not crash. Before spending hours, the benchmark trains a copy on about 4,000 images and stops if attention has no effect, a parameter gets no gradient, the loss is not finite, or training never reaches the encoder that gets evaluated.
 

@@ -333,6 +333,14 @@ def test_compare_marks_runs_that_did_not_learn() -> None:
     assert "no (k-NN, linear, attentive)" in compare([make_result(0, 0.9), make_result(1, 0.2)])
 
 
+def test_compare_does_not_call_a_run_learned_before_all_seeds() -> None:
+    results = [make_result(seed, 0.3, protocol="imagenet100") for seed in range(3)]
+    assert compare(results[:2]).endswith("| not all seeds yet |")
+    assert compare(results).endswith("| yes |")
+    failed = make_result(0, 0.1, protocol="imagenet100")
+    assert compare([failed]).endswith("| no (k-NN, linear, attentive) |")
+
+
 @pytest.mark.parametrize("changes", [{"protocol_digest": "q"}, {"dataset_fingerprint": "e"}])
 def test_compare_refuses_different_conditions(changes: dict[str, str]) -> None:
     with pytest.raises(ValueError, match="cannot be compared"):

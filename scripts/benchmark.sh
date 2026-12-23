@@ -5,7 +5,8 @@
 # Reads a folder written by `jepalib prepare` from $DATA_DIR (default: $DATASET_DIR/imagenet100).
 # The images of a batch depend on the number of loading processes, so it is always 24, whatever the
 # machine, unless $WORKERS says otherwise.
-# Continues an earlier run if $UPLOAD_DIR holds its plan.json and seed folders.
+# Continues an earlier run if $UPLOAD_DIR holds its plan.json and seed folders. $RESULTS_DIR must not
+# hold a run of this variant then, so that two runs never mix.
 # PROTOCOL=smoke tries the script on Imagenette without a GPU.
 # Everything goes to $RESULTS_DIR (default: results), so that checkpoints are copied away during the
 # run. A seed that fails continues once from its last checkpoint. That repeats the same batches, so
@@ -23,7 +24,6 @@ data=${DATA_DIR:-${DATASET_DIR:-data}/imagenet100}
 results=${RESULTS_DIR:-results}
 protocol=${PROTOCOL:-imagenet100}
 run=$results/$variant
-mkdir -p "$run"
 
 if [[ ! -f $data/dataset.json ]]; then
     echo "$data is not a prepared dataset" >&2
@@ -31,8 +31,14 @@ if [[ ! -f $data/dataset.json ]]; then
 fi
 
 if [[ -n ${UPLOAD_DIR:-} ]]; then
-    cp -rn "$UPLOAD_DIR/." "$run/"
+    if [[ -e $run ]]; then
+        echo "$run already exists, so the run in $UPLOAD_DIR cannot be continued there" >&2
+        exit 1
+    fi
+    mkdir -p "$results"
+    cp -r "$UPLOAD_DIR" "$run"
 fi
+mkdir -p "$run"
 
 df -h /dev/shm .
 if command -v nvidia-smi >/dev/null; then

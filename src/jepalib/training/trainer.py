@@ -247,12 +247,13 @@ class Trainer[ConfigT]:
                     if self.accelerator.sync_gradients:
                         mean_loss = self.accelerator.gather_for_metrics(step_loss).mean().item()
                         grad_norm = self._clip_gradients()
-                        if not (math.isfinite(mean_loss) and math.isfinite(grad_norm)):
+                        if not self._is_usable(mean_loss, grad_norm):
                             self._fail(epoch, mean_loss, grad_norm, step_batches)
                     metrics = self._optimizer_step()
 
                 if self.accelerator.sync_gradients:
-                    metrics["grad_norm"] = grad_norm
+                    if grad_norm is not None:
+                        metrics["grad_norm"] = grad_norm
                     metrics |= self.model.on_step_end(self.step, self.schedule_steps)
                     losses.append(mean_loss)
                     step_loss = 0.0
@@ -265,17 +266,37 @@ class Trainer[ConfigT]:
 
         return fmean(losses)
 
-    def _clip_gradients(self) -> float:
+    def _is_usable(self, loss: float, grad_norm: float | None) -> bool:
+        """Say whether a step may change the weights.
+
+        With fp16, gradients overflow now and then. The gradient scaler then skips the step and
+        lowers its scale, so only the loss counts.
+
+        Args:
+            loss: Loss of the step.
+            grad_norm: Gradient norm of the step, or None if it is not known.
+
+        Returns:
+            Whether the loss is finite, and the gradient too unless a scaler looks after it.
+        """
+        if grad_norm is None or self.accelerator.scaler is not None:
+            return math.isfinite(loss)
+        return math.isfinite(loss) and math.isfinite(grad_norm)
+
+    def _clip_gradients(self) -> float | None:
         """Limit the gradient norm, if the configuration asks for it.
 
         Returns:
-            The gradient norm before clipping.
+            The gradient norm before clipping, or None with DeepSpeed, which clips by itself and may
+            not tell the norm.
         """
         limit = self.config.max_grad_norm if self.config.max_grad_norm is not None else math.inf
         norm = self.accelerator.clip_grad_norm_(self.trainable_params, limit)
-        return cast(Tensor, norm).item()
+        return None if norm is None else float(norm)
 
-    def _fail(self, epoch: int, loss: float, grad_norm: float, batches: list[Any]) -> NoReturn:
+    def _fail(
+        self, epoch: int, loss: float, grad_norm: float | None, batches: list[Any]
+    ) -> NoReturn:
         """Save a step that is not finite, find out where it broke, and stop.
 
         The forward pass is repeated with the same weights and batches. If it is finite this time,
@@ -338,10 +359,12 @@ class Trainer[ConfigT]:
             for name, module in self.model.named_modules()
             if name
         ]
-        with self.accelerator.autocast():
-            check("the loss", self.model(batch))
-        for hook in hooks:
-            hook.remove()
+        try:
+            with self.accelerator.autocast():
+                check("the loss", self.model(batch))
+        finally:
+            for hook in hooks:
+                hook.remove()
         return found[0] if found else None
 
     def _optimizer_step(self) -> dict[str, float]:

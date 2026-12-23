@@ -1,12 +1,14 @@
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import torch
+from accelerate import Accelerator
 from accelerate.state import AcceleratorState, GradientState
 
 import jepalib
+import jepalib.training.trainer as trainer_module
 from jepalib.evaluation import KNNConfig, evaluate_knn, score_knn
 from jepalib.training import (
     EpochResult,
@@ -200,6 +202,42 @@ def test_training_stops_before_a_broken_step_changes_the_weights(
 
     saved = torch.load(config.run_dir / "non_finite.pt", weights_only=False)
     assert torch.equal(saved["batches"][1].images, broken_batch[0])
+
+
+def test_a_gradient_scaler_skips_an_overflow_without_stopping_the_run(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ScalingAccelerator(Accelerator):
+        """Accelerator that scales on the CPU, where fp16 does not."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.scaler = torch.amp.GradScaler("cpu", init_scale=8.0)
+
+    monkeypatch.setattr(trainer_module, "Accelerator", ScalingAccelerator)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
+    model = cast(IJEPA, trainer.model)
+    factors = iter([torch.inf])
+    model.predictor.output_proj.weight.register_hook(lambda grad: grad * next(factors, 1.0))
+
+    trainer.fit()
+
+    scaler = trainer.accelerator.scaler
+    assert scaler is not None and scaler.get_scale() == 4.0
+    assert all(value.isfinite().all() for value in model.state_dict().values())
+
+
+@pytest.mark.parametrize("grad_norm", [None, 3])
+def test_gradient_norm_may_be_missing_or_a_number(
+    tiny_config: IJEPAConfig,
+    training_config: TrainingConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    grad_norm: int | None,
+) -> None:
+    monkeypatch.setattr(Accelerator, "clip_grad_norm_", lambda *args: grad_norm)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, training_config)
+    trainer.fit()
+    assert trainer.step == trainer.total_steps
 
 
 def test_training_says_when_a_failure_does_not_repeat(
