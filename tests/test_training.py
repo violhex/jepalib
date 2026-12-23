@@ -121,6 +121,36 @@ def test_gradients_are_clipped_only_on_request(
     assert all(norm > 1e-4 if limit is None else norm < 1.01e-6 for norm in norms)
 
 
+@pytest.mark.parametrize("num_batches", [5, 6])
+def test_partial_accumulation_step_averages_loss_and_gradients(
+    tiny_config: IJEPAConfig,
+    training_config: TrainingConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    num_batches: int,
+) -> None:
+    images = sorted((training_config.path_to_data / "train").glob("*/*.png"))
+    for image in images[num_batches:]:
+        image.unlink()
+    config = replace(training_config, epochs=1, gradient_accumulation_steps=4)
+    results: list[EpochResult] = []
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config, results.append)
+    parameter = cast(IJEPA, trainer.model).predictor.mask_token
+
+    def loss_for_batch(batch: object) -> torch.Tensor:
+        value = parameter.flatten()[0]
+        return 2.0 + (value - value.detach())
+
+    monkeypatch.setattr(trainer.wrapped_model, "forward", loss_for_batch)
+    grads: list[float] = []
+    trainer.optimizer.optimizer.register_step_pre_hook(
+        lambda optimizer, args, kwargs: grads.append(parameter.grad.flatten()[0].item())
+    )
+    trainer.fit()
+
+    assert grads == pytest.approx([1.0, 1.0])
+    assert results[0].loss == pytest.approx(2.0)
+
+
 @pytest.mark.parametrize(
     ("module_name", "origin"),
     [

@@ -12,6 +12,11 @@
 # a second failure at the same step is a bug, and none points to the machine.
 set -euo pipefail
 
+if (( $# < 2 )); then
+    echo "Usage: scripts/benchmark.sh VARIANT SEED..." >&2
+    exit 2
+fi
+
 variant=$1
 shift
 data=${DATA_DIR:-${DATASET_DIR:-data}/imagenet100}

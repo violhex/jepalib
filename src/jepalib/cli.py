@@ -218,7 +218,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     Args:
         argv: Arguments, or None to read them from the process.
     """
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "benchmark" and len(args.seeds) != len(set(args.seeds)):
+        parser.error("--seeds must be unique")
     if args.command == "list":
         for name in list_variants():
             print(f"{name}: {get_recipe(name).summary}")

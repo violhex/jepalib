@@ -225,16 +225,23 @@ class Trainer[ConfigT]:
         losses: list[float] = []
         step_loss: Tensor | float = 0.0
         step_batches: list[Any] = []
+        accumulation_steps = self.config.gradient_accumulation_steps
+        num_batches = len(self.loader)
+        tail_size = num_batches % accumulation_steps
 
         with tqdm(
             total=self.steps_per_epoch,
             desc=f"epoch {epoch}",
             disable=not self.accelerator.is_local_main_process,
         ) as progress_bar:
-            for batch in self.loader:
+            for index, batch in enumerate(self.loader):
+                group_size = tail_size if index >= num_batches - tail_size else accumulation_steps
                 with self.accelerator.accumulate(self.wrapped_model):
                     loss = self.wrapped_model(batch)
-                    step_loss += loss.detach() / self.config.gradient_accumulation_steps
+                    step_loss += loss.detach() / group_size
+                    if group_size != accumulation_steps:
+                        # Accelerate still divides by the configured number of batches.
+                        loss = loss * (accumulation_steps / group_size)
                     self.accelerator.backward(loss)
                     step_batches.append(batch)
                     if self.accelerator.sync_gradients:

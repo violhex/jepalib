@@ -358,7 +358,9 @@ def test_compare_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     assert "a (trained)" in capsys.readouterr().out
 
 
-def test_seeds_can_run_one_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_benchmark_seed_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     received: list[Protocol] = []
 
     def record(recipe: Any, model: Any, training: Any, protocol: Protocol) -> list[SeedResult]:
@@ -369,9 +371,14 @@ def test_seeds_can_run_one_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyP
     command = ["benchmark", "imagenet100", "ijepa", "--experiment_name", "run"]
     command += ["--path_to_data", str(tmp_path), "--working_directory", str(tmp_path)]
     main([*command, "--seeds", "1"])
+    main([*command, "--seeds", "2", "0"])
     main(command)
-    assert [protocol.seeds for protocol in received] == [(1,), (0, 1, 2)]
-    assert received[0].digest == received[1].digest == PROTOCOLS["imagenet100"].digest
 
     with pytest.raises(SystemExit):
         main([*command, "--seeds", "7"])
+    with pytest.raises(SystemExit) as error:
+        main([*command, "--seeds", "0", "0"])
+    assert error.value.code == 2
+    assert "--seeds must be unique" in capsys.readouterr().err
+    assert [protocol.seeds for protocol in received] == [(1,), (2, 0), (0, 1, 2)]
+    assert {protocol.digest for protocol in received} == {PROTOCOLS["imagenet100"].digest}
