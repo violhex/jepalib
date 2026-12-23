@@ -35,7 +35,7 @@ import tarfile
 import time
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from posixpath import normpath
@@ -161,31 +161,36 @@ class Dataset:
         uri: Location, such as s3://bucket/folder/images.tar.
         sha256: Digest of the archive in hexadecimal.
         profile: Profile in ~/.aws that can read it.
+        etag: Version of the archive that links are signed for, from pinned.
     """
 
     uri: str
     sha256: str
     profile: str
+    etag: str | None = None
 
-    def gigabytes(self) -> float:
-        """Look up the size of the archive.
+    def pinned(self) -> tuple[Self, float]:
+        """Look up the archive as it is now.
 
         Returns:
-            The size in GB.
+            The dataset with the version of the archive, and its size in GB.
         """
-        size: int = self._client().head_object(**self._location())["ContentLength"]
-        return size / 1e9
+        found = self._client().head_object(**self._location())
+        return replace(self, etag=found["ETag"]), found["ContentLength"] / 1e9
 
     def link(self) -> str:
         """Sign a link that anyone can download the archive with until it expires.
 
         Returns:
-            The link, which must stay out of logs and files on this computer.
+            A curl config with the link, which must stay out of logs and files on this computer. It
+            stops working if another archive takes the place of the pinned one.
         """
+        version = {"IfMatch": self.etag} if self.etag else {}
         link: str = self._client().generate_presigned_url(
-            "get_object", Params=self._location(), ExpiresIn=LINK_SECONDS
+            "get_object", Params=self._location() | version, ExpiresIn=LINK_SECONDS
         )
-        return link
+        header = f"If-Match: {self.etag}".replace('"', '\\"')
+        return f'url = "{link}"\n' + (f'header = "{header}"\n' if self.etag else "")
 
     def _location(self) -> dict[str, str]:
         """Split the location into the names that S3 uses.
@@ -425,16 +430,17 @@ class Machine:
             part.unlink(missing_ok=True)
 
     def send_link(self, dataset: Dataset) -> None:
-        """Give the job a link to its dataset once, unless it has unpacked it already.
+        """Give the job a link to its dataset once, unless it has unpacked it or ended already.
 
         Args:
             dataset: Archive to link to.
         """
-        if self.linked or self.run(f"test -d {DATASET_DIR} && echo ready || true").strip():
+        done = f"[ -d {DATASET_DIR} ] || [ -f {WORKSPACE}/exit_code ]"
+        if self.linked or self.run(f"if {done}; then echo done; fi").strip():
             return
         self.run(
             f"umask 077 && cat > {LINK_FILE}.part && mv {LINK_FILE}.part {LINK_FILE}",
-            text=f'url = "{dataset.link()}"',
+            text=dataset.link(),
         )
         self.linked = True
         logger.info("sent the link to %s", dataset.uri)
@@ -462,6 +468,7 @@ class Machine:
             OSError: If a file cannot be read, or if the folder is not in the expected state or
                 changes in the meantime.
         """
+        ends_at = time.monotonic() + seconds
         answer = self.run(
             f"if [ -d {UPLOAD_DIR} ]; then echo ready; "
             f"elif [ -f {UPLOAD_DIR}{WAITING_SUFFIX} ] && [ ! -f {WORKSPACE}/exit_code ]; "
@@ -488,8 +495,7 @@ class Machine:
             cwd=self.run_dir,
         )
         assert process.stdin is not None
-        ends_at = time.monotonic() + seconds
-        timer = Timer(max(0.0, seconds), process.kill)
+        timer = Timer(max(0.0, ends_at - time.monotonic()), process.kill)
         timer.start()
         try:
             with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
@@ -1082,7 +1088,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     dataset, dataset_gb = None, 0.0
     if args.dataset:
         dataset = Dataset(uri=args.dataset, sha256=args.dataset_sha256, profile=args.aws_profile)
-        dataset_gb = dataset.gigabytes()
+        dataset, dataset_gb = dataset.pinned()
         logger.info("dataset: %.1f GB", dataset_gb)
     upload = getattr(args, "upload", None)
     upload_gb = _folder_gigabytes(upload) if upload else 0.0

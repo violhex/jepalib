@@ -210,7 +210,7 @@ def test_dataset_link_is_only_sent_over_ssh(
         sent.append((command, text))
         return ""
 
-    monkeypatch.setattr(vast.Dataset, "link", lambda self: "https://secret")
+    monkeypatch.setattr(vast.Dataset, "link", lambda self: 'url = "https://secret"')
     monkeypatch.setattr(vast.Machine, "run", run)
     caplog.set_level("INFO")
     machine = vast.Machine("host", 22, tmp_path / "key", tmp_path)
@@ -325,12 +325,20 @@ def test_dataset_link_is_only_signed_for_https(
     }
     monkeypatch.setattr(vast, "import_module", modules.__getitem__)
     client.meta.endpoint_url = "http://storage.example"
-    for method in (dataset(vast).gigabytes, dataset(vast).link):
+    for method in (dataset(vast).pinned, dataset(vast).link):
         with pytest.raises(ValueError, match="must use https"):
             method()
     client.meta.endpoint_url = "https://storage.example"
     client.generate_presigned_url.return_value = "https://storage.example/signed"
-    assert dataset(vast).link() == "https://storage.example/signed"
+    client.head_object.return_value = {"ContentLength": 1_250_000_000, "ETag": '"v1"'}
+    pinned, size = dataset(vast).pinned()
+    assert size == 1.25
+    assert pinned.link().splitlines() == [
+        'url = "https://storage.example/signed"',
+        'header = "If-Match: \\"v1\\""',
+    ]
+    params = {"Bucket": "bucket", "Key": "folder/images.tar", "IfMatch": '"v1"'}
+    assert client.generate_presigned_url.call_args.kwargs["Params"] == params
 
 
 def test_dataset_counts_towards_cost(vast: ModuleType) -> None:
@@ -562,9 +570,9 @@ def test_dataset_size_uses_the_full_object_key(
     vast: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     storage = Mock()
-    storage.head_object.return_value = {"ContentLength": 1_250_000_000}
+    storage.head_object.return_value = {"ContentLength": 1_250_000_000, "ETag": "v1"}
     monkeypatch.setattr(vast.Dataset, "_client", lambda self: storage)
-    assert dataset(vast).gigabytes() == 1.25
+    assert dataset(vast).pinned() == (vast.replace(dataset(vast), etag="v1"), 1.25)
     storage.head_object.assert_called_once_with(Bucket="bucket", Key="folder/images.tar")
 
 
@@ -605,7 +613,7 @@ def test_transfers_count_towards_budget_and_disk(
     monkeypatch.setattr(client, "show_user", lambda: {"credit": credit}, raising=False)
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
     monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
-    monkeypatch.setattr(vast.Dataset, "gigabytes", lambda self: 5.1)
+    monkeypatch.setattr(vast.Dataset, "pinned", lambda self: (self, 5.1))
     monkeypatch.setattr(vast, "watch", watch)
     monkeypatch.setattr(vast, "find_commit", lambda ref, path: "f" * 40)
     monkeypatch.chdir(tmp_path)
@@ -662,7 +670,7 @@ def test_commit_without_the_fetcher_is_not_rented_for(
     monkeypatch.setattr(client, "create_instance", create)
     monkeypatch.setattr(client, "show_user", lambda: {"credit": 9.0}, raising=False)
     monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
-    monkeypatch.setattr(vast.Dataset, "gigabytes", lambda self: 1.0)
+    monkeypatch.setattr(vast.Dataset, "pinned", lambda self: (self, 1.0))
     monkeypatch.setattr(vast, "find_commit", Mock(side_effect=LookupError("not on GitHub")))
     argv = ["--output", str(tmp_path), "run", "--name", "run", "--commit", "abc", "--max_cost", "5"]
     argv += ["--dataset", "s3://bucket/images.tar", "--dataset_sha256", SHA256, "--", "job.sh"]
@@ -792,6 +800,18 @@ def test_ready_dataset_does_not_request_another_link(
     monkeypatch.setattr(vast.Machine, "run", run)
     vast.Machine("host", 22, tmp_path / "key", tmp_path).send_link(dataset(vast))
     assert run.call_count == 1
+    link.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell as fake ssh")
+@pytest.mark.usefixtures("local_ssh")
+def test_ended_job_gets_no_link(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = Mock()
+    monkeypatch.setattr(vast.Dataset, "link", link)
+    (tmp_path / "exit_code").write_text("1")
+    vast.Machine("host", 22, tmp_path / "key", tmp_path).send_link(dataset(vast))
     link.assert_not_called()
 
 
