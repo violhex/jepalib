@@ -21,6 +21,14 @@ for weights in "$UPLOAD_DIR"/*/*/model.safetensors; do
         echo "no checkpoints in $UPLOAD_DIR" >&2
         exit 1
     fi
+    name=${weights#"$UPLOAD_DIR"/}
+    if [[ $name == *[!A-Za-z0-9._/=+-]* ]]; then
+        echo "rename $name: the scores use letters, digits and ._=+- only" >&2
+        exit 1
+    fi
+done
+
+for weights in "$UPLOAD_DIR"/*/*/model.safetensors; do
     checkpoint=$(dirname "$weights")
     scores=$results/scores/$(basename "$(dirname "$checkpoint")")/$(basename "$checkpoint")
     mkdir -p "$scores"
