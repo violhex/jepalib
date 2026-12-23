@@ -18,7 +18,7 @@ uv sync --frozen --no-dev --extra tune --no-progress
 if [[ ! -d $source ]]; then
     curl -fsSL --retry 5 https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz | tar -xz -C data
 fi
-if [[ ! -d $data ]]; then
+if [[ ! -f $data/dataset.json ]]; then
     uv run --no-sync jepalib prepare "$source" --output "$data" --dev_images_per_class 150
 fi
 uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/dataset.json"

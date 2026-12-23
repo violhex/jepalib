@@ -23,7 +23,7 @@ class SearchRange:
         low: Smallest value.
         high: Largest value.
         log: Whether to sample on a logarithmic scale.
-        integer: Whether to sample whole numbers, including both ends.
+        integer: Whether to require whole-number bounds and sample integers including both ends.
     """
 
     low: float
@@ -37,6 +37,8 @@ class SearchRange:
             raise ValueError(f"low must be below high, got {self.low} and {self.high}")
         if self.log and self.low <= 0:
             raise ValueError(f"a logarithmic range must be positive, got low={self.low}")
+        if self.integer and not (self.low.is_integer() and self.high.is_integer()):
+            raise ValueError("an integer range must have whole-number bounds")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

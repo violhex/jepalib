@@ -14,6 +14,17 @@ while (($#)) && [[ $1 != -- ]]; do
     shift
 done
 if (($#)); then shift; fi
+for arg in "$@"; do
+    flag=${arg%%=*}
+    [[ $flag == --?* ]] || continue
+    # argparse accepts unique prefixes of long options.
+    for owned in --experiment_name --path_to_data --working_directory --epochs --seed; do
+        if [[ $owned == "$flag"* ]]; then
+            printf 'Cannot override %s in this script.\n' "$owned" >&2
+            exit 2
+        fi
+    done
+done
 results=${RESULTS_DIR:-results}
 data=data/imagenette2-320
 train_data=data/imagenette2-${TRAIN_SIZE:-320}
@@ -46,40 +57,41 @@ trap 'kill $!' EXIT
 
 for seed in "${seeds[@]}"; do
     name=lejepa_seed$seed
-    uv run --no-sync python - "$name" "$seed" <<'PYTHON'
+    train_args=(
+        --experiment_name "$name"
+        --path_to_data "$train_data"
+        --working_directory work_dir
+        --img_size 128 --patch_size 8 --small_crop_size 48
+        --encoder_embed_dim 384 --encoder_num_heads 6
+        --checkpoint_activations
+        --per_gpu_batch_size 256
+        --epochs "$epochs"
+        --save_checkpoint_interval "$epochs"
+        --num_workers "$workers"
+        --seed "$seed"
+        "$@"
+    )
+    uv run --no-sync python - "${train_args[@]}" <<'PYTHON'
 import sys
-from argparse import ArgumentParser
-from pathlib import Path
 
 from accelerate.utils import set_seed
 
 import jepalib
+from jepalib.cli import build_parser
 from jepalib.training import save_model
 
-name, seed = sys.argv[1:]
+args = build_parser().parse_args(["train", "lejepa", *sys.argv[1:]])
 recipe = jepalib.get_recipe("lejepa")
-parser = ArgumentParser()
-recipe.add_arguments(parser)
-flags = "--img_size 128 --patch_size 8 --small_crop_size 48 --encoder_embed_dim 384"
-config = recipe.config_from_args(parser.parse_args([*flags.split(), "--encoder_num_heads", "6"]))
-set_seed(int(seed))
-save_model(recipe.build_model(config), "lejepa", config, Path("work_dir", f"{name}_untrained"), "initial")
+config = recipe.config_from_args(args)
+set_seed(args.seed)
+run_dir = args.working_directory / f"{args.experiment_name}_untrained"
+save_model(recipe.build_model(config), "lejepa", config, run_dir, "initial")
 PYTHON
     score "work_dir/${name}_untrained/initial" "${name}_untrained"
 
     uv run --no-sync accelerate launch --num_processes 1 --num_machines 1 --dynamo_backend no \
-        --mixed_precision bf16 -m jepalib train lejepa \
-        --experiment_name "$name" \
-        --path_to_data "$train_data" \
-        --working_directory work_dir \
-        --img_size 128 --patch_size 8 --small_crop_size 48 \
-        --encoder_embed_dim 384 --encoder_num_heads 6 \
-        --checkpoint_activations \
-        --per_gpu_batch_size 256 \
-        --epochs "$epochs" \
-        --save_checkpoint_interval "$epochs" \
-        --num_workers "$workers" \
-        --seed "$seed" "$@" 2>&1 | tr '\r' '\n' | tee "$results/$name.log"
+        --mixed_precision bf16 -m jepalib train lejepa "${train_args[@]}" \
+        2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
     checkpoint=checkpoint_$((epochs - 1))
     score "work_dir/$name/$checkpoint" "${name}_eval"
