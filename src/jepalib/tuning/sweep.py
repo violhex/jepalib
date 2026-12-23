@@ -175,15 +175,13 @@ def sweep[ConfigT](
         trial_config = replace(base, experiment_name=f"{base.experiment_name}/{trial_name}")
         return run_trial(params, recipe, model_config, trial_config, knn_config, config.seeds)
 
-    class TrialRecorder(tune.Callback):
-        """Record finished trials from the process that runs the sweep, so writes never overlap."""
+    def record_finished(*, trial: Any, **_: Any) -> None:
+        """Record a finished trial from the process that runs the sweep, so writes never overlap."""
+        metrics = {name: trial.last_result[name] for name in names if name in trial.last_result}
+        _record_trial(base.run_dir / TRIALS_NAME, trial.config, metrics)
 
-        def on_trial_complete(
-            self, iteration: int, trials: list[Any], trial: Any, **info: Any
-        ) -> None:
-            """Add the trial to the file of finished trials."""
-            metrics = {name: trial.last_result[name] for name in names if name in trial.last_result}
-            _record_trial(base.run_dir / TRIALS_NAME, trial.config, metrics)
+    recorder: Any = tune.Callback()
+    recorder.on_trial_complete = record_finished
 
     def to_domain(search_range: SearchRange) -> Any:
         """Convert a range to its Ray Tune equivalent."""
@@ -218,9 +216,7 @@ def sweep[ConfigT](
             num_samples=config.num_trials,
             search_alg=OptunaSearch(seed=base.seed),
         ),
-        run_config=tune.RunConfig(
-            name="ray", storage_path=str(base.run_dir), callbacks=[TrialRecorder()]
-        ),
+        run_config=tune.RunConfig(name="ray", storage_path=str(base.run_dir), callbacks=[recorder]),
     )
     base.run_dir.mkdir(parents=True, exist_ok=True)
     (base.run_dir / TRIALS_NAME).write_text("", encoding="utf-8")
