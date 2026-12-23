@@ -84,7 +84,7 @@ def test_score_uses_320px_data_and_writes_both_evaluations(
         assert curl_args.read_text().splitlines()[-1].endswith("/imagenette2-320.tgz")
     assert (commands / "dataset.json").read_text().strip() == '{"dataset":"imagenette2-320"}'
     for model in models:
-        scores = commands / model
+        scores = commands / "scores" / model
         assert_evaluations(scores / "default.log", scores / "all.log", f"uploaded models/{model}")
 
 
