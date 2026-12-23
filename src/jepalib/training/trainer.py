@@ -255,8 +255,9 @@ class Trainer[ConfigT]:
         if self.accelerator.sync_gradients and self.config.max_grad_norm is not None:
             self.accelerator.clip_grad_norm_(self.trainable_params, self.config.max_grad_norm)
 
+        position = self.step + self.config.first_schedule_step
         learning_rate = learning_rate_at(
-            self.step,
+            position,
             warmup_steps=self.warmup_steps,
             total_steps=self.schedule_steps,
             start_lr=self.config.start_lr,
@@ -264,7 +265,7 @@ class Trainer[ConfigT]:
             final_lr=self.config.final_lr,
         )
         weight_decay = weight_decay_at(
-            self.step,
+            position,
             total_steps=self.schedule_steps,
             start=self.config.start_weight_decay,
             final=self.config.final_weight_decay,

@@ -11,7 +11,6 @@ from jepalib.nn.transformer import (
     TransformerConfig,
     build_blocks,
     init_weights,
-    rescale_residuals,
 )
 
 
@@ -47,7 +46,6 @@ class Predictor(nn.Module):
         self.output_proj = nn.Linear(config.embed_dim, encoder_dim)
 
         self.apply(init_weights)
-        rescale_residuals(self.blocks)
         cast(Any, self).register_load_state_dict_pre_hook(_share_mask_token)
 
     def forward(

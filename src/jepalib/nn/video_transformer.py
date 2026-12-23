@@ -9,7 +9,6 @@ from jepalib.nn.transformer import (
     TransformerConfig,
     build_blocks,
     init_weights,
-    rescale_residuals,
     run_blocks,
 )
 
@@ -50,7 +49,6 @@ class VideoTransformer(nn.Module):
         self.norm = nn.LayerNorm(config.embed_dim, eps=1e-6)
 
         self.apply(init_weights)
-        rescale_residuals(self.blocks)
 
     def forward(
         self, clips: Tensor, token_ids: Tensor | None = None, num_layers: int = 1

@@ -97,6 +97,10 @@ I checked every variant against its paper, the official settings and, for I-JEPA
 | Gradient clipping | none | 10 | none |
 | Warmup | 15 epochs | 40 epochs | 1 epoch |
 | Stochastic depth | none | none | 0.1 |
+| First step of the schedules | one step in | one step in | at the start |
+| Starting weights | 0.02 in every layer | same | same |
+
+The last two rows were wrong for I-JEPA until I trained it next to [Meta's own code](#next-to-metas-code). Meta's model file shrinks the starting weights of deeper layers, but its training script then sets them all again, so the shrinking never happens. I had copied the first part and missed the second. V-JEPA's script does the same, and `timm`, which LeJEPA uses, doesn't shrink them by default.
 
 Both Meta papers say the weight decay grows linearly. The values stored in their checkpoints only fit a cosine, so that is what this uses.
 
@@ -355,6 +359,31 @@ ImageNet is the bigger test, 79.3% (Table 1), with `jepalib evaluate`. Not run y
 The weights are non-commercial (CC BY-NC 4.0). They are not in this repo, and neither is anything converted from them.
 
 The two losses come from the same code that `train` runs, so the loss, the masks and the starting point agree with theirs. That is not a full training run, which is still to do.
+
+### Next to Meta's code
+
+This runs Meta's training function unchanged, records its starting weights and batches, and gives the same ones to `train`:
+
+```bash
+git clone https://github.com/facebookresearch/ijepa
+uv run python benchmarks/match_ijepa.py ijepa data/imagenette2-320
+```
+
+ViT-Ti/16 on 60 Imagenette images, batches of 8, 30 steps on a CPU:
+
+| | Before | Now |
+| --- | --- | --- |
+| Loss, largest relative difference | 9% | 0.00001% |
+| Learning rate, largest relative difference | 390% | 0 |
+| Trained encoder, distance as a share of how far it moved | 46% | 0.0001% |
+| Masks from the same random numbers | not checked | 40 of 40 batches identical |
+| Crops from the same random numbers | not checked | 40 of 40 images identical |
+
+The learning rate was one step behind Meta's. In a real run of many thousand steps that hardly matters. In this one of 30 it does.
+
+This shows that every step computes the same thing. It doesn't show that a full run reaches the paper's score, and it runs in full precision on one process. `benchmarks/race_ijepa.py` is the longer version: both codes train on their own, from several seeds, and get the same probes. I haven't run it on a GPU yet.
+
+One difference is left. Meta draws one block size per step for all its GPUs, and here every batch that a step is split into draws its own.
 
 ## First results
 

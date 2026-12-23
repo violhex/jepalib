@@ -58,12 +58,32 @@ def test_schedule_scale_stretches_the_schedules(
 
     group = trainer.optimizer.param_groups[0]
     expected = learning_rate_at(
-        3, warmup_steps=0, total_steps=5, start_lr=1e-4, peak_lr=1e-3, final_lr=1e-6
+        4, warmup_steps=0, total_steps=5, start_lr=1e-4, peak_lr=1e-3, final_lr=1e-6
     )
     assert group["lr"] == pytest.approx(expected)
     assert group["weight_decay"] == pytest.approx(
-        weight_decay_at(3, total_steps=5, start=0.04, final=0.4)
+        weight_decay_at(4, total_steps=5, start=0.04, final=0.4)
     )
+
+
+@pytest.mark.parametrize("position", [0, 1])
+def test_first_step_starts_at_the_chosen_schedule_position(
+    tiny_config: IJEPAConfig, training_config: TrainingConfig, position: int
+) -> None:
+    config = replace(training_config, warmup_epochs=1, first_schedule_step=position)
+    trainer = Trainer(jepalib.get_recipe("ijepa"), tiny_config, config)
+    metrics = trainer._optimizer_step()
+    assert trainer.warmup_steps == 2
+    assert metrics["learning_rate"] == pytest.approx(1e-4 + 9e-4 * position / 2)
+    assert metrics["weight_decay"] == pytest.approx(
+        weight_decay_at(position, total_steps=4, start=0.04, final=0.4)
+    )
+
+
+def test_variants_follow_the_schedule_position_of_their_authors() -> None:
+    assert "first_schedule_step" not in jepalib.get_recipe("ijepa").training_defaults
+    assert "first_schedule_step" not in jepalib.get_recipe("vjepa").training_defaults
+    assert jepalib.get_recipe("lejepa").training_defaults["first_schedule_step"] == 0
 
 
 def test_weight_decay_skips_biases_and_norms(
