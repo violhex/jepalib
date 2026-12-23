@@ -17,14 +17,10 @@ if (($#)); then shift; fi
 results=${RESULTS_DIR:-results}
 data=data/imagenette2-320
 train_data=data/imagenette2-${TRAIN_SIZE:-320}
-model=(--img_size 128 --patch_size 8 --small_crop_size 48 --encoder_embed_dim 384 --encoder_num_heads 6)
 mkdir -p data work_dir "$results"
 
-for folder in "$data" "$train_data"; do
-    if [[ ! -d $folder ]]; then
-        url=https://s3.amazonaws.com/fast-ai-imageclas/$(basename "$folder").tgz
-        curl -fsSL --retry 5 "$url" | tar -xz -C data
-    fi
+for size in 320 "${TRAIN_SIZE:-320}"; do
+    bash "$(dirname "$0")/fetch_imagenette.sh" "$size"
 done
 uv run --no-sync python scripts/describe_images.py "$train_data" | tee "$results/dataset.json"
 
@@ -47,14 +43,15 @@ trap 'kill $!' EXIT
 
 for seed in "${seeds[@]}"; do
     name=lejepa_seed$seed
-    # The script reads the output folders by these values, so flags cannot change them.
+    # The script finds the output by these values, so extra flags must not change them.
     fixed=(--experiment_name "$name" --path_to_data "$train_data" --working_directory work_dir
         --epochs "$epochs" --save_checkpoint_interval "$epochs" --seed "$seed")
-    settings=("${model[@]}" --checkpoint_activations --per_gpu_batch_size 256
-        --num_workers "$workers")
-    uv run --no-sync python - "${#fixed[@]}" "${fixed[@]}" "${settings[@]}" "$@" <<'PYTHON'
+    flags=("${fixed[@]}" --img_size 128 --patch_size 8 --small_crop_size 48
+        --encoder_embed_dim 384 --encoder_num_heads 6 --checkpoint_activations
+        --per_gpu_batch_size 256 --num_workers "$workers" "$@")
+    uv run --no-sync python scripts/check_flags.py $((${#fixed[@]} / 2)) train lejepa "${flags[@]}"
+    uv run --no-sync python - "${flags[@]}" <<'PYTHON'
 import sys
-from pathlib import Path
 
 from accelerate.utils import set_seed
 
@@ -62,24 +59,18 @@ import jepalib
 from jepalib.cli import build_parser
 from jepalib.training import save_model
 
-count, *flags = sys.argv[1:]
-fixed = flags[: int(count)]
-args = build_parser().parse_args(["train", "lejepa", *flags])
-expected = build_parser().parse_args(["train", "lejepa", *fixed])
-for flag in fixed[::2]:
-    if getattr(args, flag[2:]) != getattr(expected, flag[2:]):
-        sys.exit(f"{flag} is set by this script and cannot be changed after --")
-
+args = build_parser().parse_args(["train", "lejepa", *sys.argv[1:]])
 recipe = jepalib.get_recipe("lejepa")
 config = recipe.config_from_args(args)
 set_seed(args.seed)
-run_dir = Path("work_dir", f"{args.experiment_name}_untrained")
+run_dir = args.working_directory / f"{args.experiment_name}_untrained"
 save_model(recipe.build_model(config), "lejepa", config, run_dir, "initial")
 PYTHON
     score "work_dir/${name}_untrained/initial" "${name}_untrained"
 
     uv run --no-sync accelerate launch --num_processes 1 --num_machines 1 --dynamo_backend no \
-        --mixed_precision bf16 -m jepalib train lejepa "${fixed[@]}" "${settings[@]}" "$@" 2>&1 | tr '\r' '\n' | tee "$results/$name.log"
+        --mixed_precision bf16 -m jepalib train lejepa "${flags[@]}" \
+        2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
     checkpoint=checkpoint_$((epochs - 1))
     score "work_dir/$name/$checkpoint" "${name}_eval"

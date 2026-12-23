@@ -15,16 +15,26 @@ name=lejepa_sweep
 mkdir -p data work_dir "$results"
 
 uv sync --frozen --no-dev --extra tune --no-progress
-if [[ ! -d $source ]]; then
-    curl -fsSL --retry 5 https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz | tar -xz -C data
-fi
-if [[ ! -d $data ]]; then
-    uv run --no-sync jepalib prepare "$source" --output "$data" --dev_images_per_class 150
+bash "$(dirname "$0")/fetch_imagenette.sh" 320
+if [[ ! -f $data/dataset.json ]]; then
+    rm -rf "$data" "$data.part"
+    uv run --no-sync jepalib prepare "$source" --output "$data.part" --dev_images_per_class 150
+    mv "$data.part" "$data"
 fi
 uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/dataset.json"
 
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
+
+# The script relies on these values, so extra flags must not change them.
+fixed=(--experiment_name "$name" --path_to_data "$data" --working_directory work_dir
+    --epochs "$epochs" --num_trials "$trials" --val_split dev)
+flags=("${fixed[@]}" --img_size 128 --patch_size 8 --small_crop_size 48
+    --encoder_embed_dim 384 --encoder_num_heads 6 --checkpoint_activations
+    --per_gpu_batch_size 256 --save_checkpoint_interval "$epochs"
+    --num_workers "$workers" --cpus_per_trial "$workers" --seed 0 --seeds 1
+    --train_images_per_class 2000 --val_images_per_class 150 "$@")
+uv run --no-sync python scripts/check_flags.py $((${#fixed[@]} / 2)) sweep lejepa "${flags[@]}"
 
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv --loop=10 \
     >"$results/gpu.csv" &
@@ -35,19 +45,8 @@ while sleep 60; do
 done &
 trap 'kill "$gpu_log" $!' EXIT
 
-ACCELERATE_MIXED_PRECISION=${PRECISION:-bf16} uv run --no-sync jepalib sweep lejepa \
-    --experiment_name "$name" \
-    --path_to_data "$data" \
-    --working_directory work_dir \
-    --img_size 128 --patch_size 8 --small_crop_size 48 \
-    --encoder_embed_dim 384 --encoder_num_heads 6 \
-    --checkpoint_activations \
-    --per_gpu_batch_size 256 \
-    --epochs "$epochs" \
-    --save_checkpoint_interval "$epochs" \
-    --num_workers "$workers" --cpus_per_trial "$workers" \
-    --seed 0 --seeds 1 --num_trials "$trials" \
-    --val_split dev --train_images_per_class 2000 --val_images_per_class 150 \
-    "$@" 2>&1 | tr '\r' '\n' | tee "$results/$name.log"
+ACCELERATE_MIXED_PRECISION=${PRECISION:-bf16} uv run --no-sync jepalib sweep lejepa "${flags[@]}" \
+    2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
-cp "work_dir/$name/sweep.json" "work_dir/$name/sweep_trials.json" "$results/"
+cp "work_dir/$name/sweep.json" "$results/"
+cp "work_dir/$name/sweep_trials.json" "$results/"

@@ -94,6 +94,16 @@ def test_flags_override_the_defaults_of_a_variant() -> None:
     assert args.final_weight_decay == 0.05
 
 
+@pytest.mark.parametrize(("low", "high"), [(1.2, 3), (1, 2.8)])
+def test_integer_search_range_rejects_fractional_bounds(low: float, high: float) -> None:
+    with pytest.raises(ValueError, match="whole-number bounds"):
+        jepalib.SearchRange(low=low, high=high, integer=True)
+
+
+def test_integer_search_range_accepts_whole_number_bounds() -> None:
+    jepalib.SearchRange(low=1, high=3.0, integer=True)
+
+
 def test_log_lines_look_like_spdlog() -> None:
     record = logging.LogRecord(
         "jepalib.training.trainer", logging.INFO, "", 0, "epoch=%d", (3,), None

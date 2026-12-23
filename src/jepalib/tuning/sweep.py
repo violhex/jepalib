@@ -3,9 +3,10 @@
 import json
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from statistics import fmean, pstdev
 from typing import Any
 
@@ -19,6 +20,8 @@ from jepalib.training import EpochResult, TrainingConfig, train
 logger = logging.getLogger(__name__)
 
 METRIC = "knn_top1"
+BEST_NAME = "sweep.json"
+TRIALS_NAME = "sweep_trials.json"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -169,6 +172,18 @@ def sweep[ConfigT](
         sampler = tune.loguniform if search_range.log else tune.uniform
         return sampler(search_range.low, search_range.high)
 
+    for name in (BEST_NAME, TRIALS_NAME):
+        (base.run_dir / name).unlink(missing_ok=True)
+
+    warmup = space.get("training", {}).get("warmup_epochs")
+    if warmup is not None and warmup.high >= base.epochs:
+        logger.warning(
+            "a warmup of up to %g epochs is searched, but trials train for %d: some never reach "
+            "their peak learning rate",
+            warmup.high,
+            base.epochs,
+        )
+
     gpus = config.gpus_per_trial
     if gpus is None:
         gpus = 1.0 if torch.cuda.is_available() else 0.0
@@ -203,11 +218,8 @@ def sweep[ConfigT](
         for trial in (results[index] for index in range(len(results)))
         if trial.metrics is not None and METRIC in trial.metrics
     ]
-    trials_path = base.run_dir / "sweep_trials.json"
-    trials_path.write_text(json.dumps(trials, indent=2), encoding="utf-8")
-    path = base.run_dir / "sweep.json"
-    path.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
     logger.info("best setting: %s, %s", result.params, result.metrics)
+    _write_results(base.run_dir, result, trials)
     return result
 
 
@@ -234,6 +246,24 @@ def replace_fields[ConfigT](config: ConfigT, changes: Mapping[str, float]) -> Co
         values[outer] = replace_fields(getattr(config, outer), inner_changes)
     copy: Any = config
     return replace(copy, **values)
+
+
+def _write_results(run_dir: Path, result: SweepResult, trials: Sequence[Mapping[str, Any]]) -> None:
+    """Save the best setting, then all trials.
+
+    The best setting does not depend on the longer list: if only that cannot be written, the
+    error is logged.
+
+    Args:
+        run_dir: Folder of the sweep.
+        result: Best setting.
+        trials: Settings and metrics of every finished trial.
+    """
+    (run_dir / BEST_NAME).write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
+    try:
+        (run_dir / TRIALS_NAME).write_text(json.dumps(trials, indent=2), encoding="utf-8")
+    except OSError:
+        logger.exception("could not write %s", run_dir / TRIALS_NAME)
 
 
 def _record_loss(losses: list[float], result: EpochResult) -> None:
