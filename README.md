@@ -467,7 +467,9 @@ uv run mypy src
 uv run pytest
 ```
 
-**Reviews.** CodeRabbit only reviews public repositories by itself from 10 stars on. Until then, comment `@coderabbitai review` on the pull request, and again after pushing changes. What it looks for is in `.coderabbit.yaml`.
+**Checks.** `bash scripts/check.sh` runs everything that CI runs: the four above, mypy and the tests once more without Ray Tune, the package build and the papers. It runs on Linux and macOS. The last step is `scripts/break_changes.py`: it breaks the Python code you changed, one statement, condition, loop, calculation or number at a time, and fails when no test notices. If no test can notice a break, put it in `tests/accepted_breaks.toml` with the reason.
+
+**Reviews.** CodeRabbit only reviews when asked: comment `@coderabbitai review` on the pull request once it is finished, and again if you change it after that. What it looks for is in `.coderabbit.yaml`.
 
 **Versions.** Small steps that stay in 0.x: 0.1.0, 0.1.1, 0.1.2. The second number goes up when something breaks for people using the library, like old checkpoints or renamed flags. `uv version --bump patch` changes `pyproject.toml` and `uv.lock`, the number under [Status](#status) is changed by hand.
 
