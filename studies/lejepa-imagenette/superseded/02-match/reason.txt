@@ -1,0 +1,1 @@
+The second review failed. The list of differences left out that our patch embedding starts with weights half as large as timm's

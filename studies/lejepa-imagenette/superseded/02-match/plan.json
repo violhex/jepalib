@@ -1,0 +1,157 @@
+{
+  "question": "Does a search over learning rate, warmup, SIGReg weight and stochastic depth beat the LeJEPA settings that we picked by hand?",
+  "expected": "Yes, by 1 to 2 points on the linear probe, because the old settings were never searched",
+  "disproved_by": "A gain below 1 point, or any tuned seed that scores below an old one",
+  "author": "violhex",
+  "metric": "linear_top1",
+  "min_gain": 0.01,
+  "arms": [
+    {
+      "name": "tuned",
+      "variant": "lejepa",
+      "flags": [
+        "--img_size",
+        "128",
+        "--patch_size",
+        "8",
+        "--encoder_embed_dim",
+        "384",
+        "--encoder_num_heads",
+        "6",
+        "--drop_path",
+        "0",
+        "--num_large_crops",
+        "2",
+        "--num_small_crops",
+        "8",
+        "--small_crop_size",
+        "48",
+        "--sigreg_weight",
+        "0.05",
+        "--warmup_epochs",
+        "15",
+        "--start_lr",
+        "1e-4",
+        "--learning_rate",
+        "5e-4",
+        "--final_lr",
+        "5e-7",
+        "--adam_beta2",
+        "0.95",
+        "--max_grad_norm",
+        "1.0",
+        "--per_gpu_batch_size",
+        "256",
+        "--checkpoint_activations"
+      ]
+    },
+    {
+      "name": "old_recipe",
+      "variant": "lejepa",
+      "untuned_because": "these are the hand-picked settings we used before",
+      "source": "Three runs of 100 epochs from before this study, trained with jepalib 0.1.0 on all 9469 training images of imagenette2-320, the same images as the confirmation. Their config.json files say so. That version had beta2 0.95 and no stochastic depth built in",
+      "flags": [
+        "--img_size",
+        "128",
+        "--patch_size",
+        "8",
+        "--encoder_embed_dim",
+        "384",
+        "--encoder_num_heads",
+        "6",
+        "--drop_path",
+        "0",
+        "--num_large_crops",
+        "2",
+        "--num_small_crops",
+        "8",
+        "--small_crop_size",
+        "48",
+        "--sigreg_weight",
+        "0.05",
+        "--warmup_epochs",
+        "15",
+        "--start_lr",
+        "1e-4",
+        "--learning_rate",
+        "5e-4",
+        "--final_lr",
+        "5e-7",
+        "--adam_beta2",
+        "0.95",
+        "--max_grad_norm",
+        "1.0",
+        "--per_gpu_batch_size",
+        "256"
+      ],
+      "models": {
+        "0": "3c6f852bcb1641b9f2fe826cbc26a12cbf7e09ddb2c311d45148738f9c4dd2c8",
+        "1": "f90cac944533dc519018d39d622e6c6b3a19e6c5129ff38011d5bd359ae607f3",
+        "2": "102ad44fc612159bc145cb37eb093333eeb10c6c10d05a60d9a38cc68fb381b7"
+      }
+    }
+  ],
+  "sources": {
+    "paper": "https://arxiv.org/abs/2511.08544",
+    "official_code": "https://github.com/rbalestr-lab/lejepa/tree/c293d291ca87cd4fddee9d3fffe4e914c7272052",
+    "independent_code": "https://github.com/rbalestr-lab/stable-pretraining/tree/eed06e8b5d1a4e834439112b39cfa7a92e1ff3c5/stable_pretraining/methods/lejepa"
+  },
+  "tolerances": {
+    "loss": 0.0001,
+    "gradients": 0.001,
+    "inputs": 0.05,
+    "schedule": 0.001
+  },
+  "trials": 12,
+  "sweep_epochs": 30,
+  "sweep_seeds": [
+    0
+  ],
+  "short_epochs": 3,
+  "confirm_epochs": 100,
+  "confirm_seeds": [
+    10,
+    11,
+    12
+  ],
+  "tuning_images": {
+    "train": 7969,
+    "dev": 1500
+  },
+  "confirm_images": {
+    "train": 9469,
+    "val": 3925
+  },
+  "scored_per_class": {
+    "train": 2000,
+    "dev": 150,
+    "val": 1000
+  },
+  "max_rescore_gap": 0.003,
+  "min_embedding_std": 0.05,
+  "min_effective_rank": 5,
+  "script": "scripts/study_imagenette.sh",
+  "max_cost": {
+    "short": 0.27,
+    "sweep": 1.65,
+    "confirm": 1.45,
+    "rescore": 0.4
+  },
+  "max_hours": {
+    "short": 0.5,
+    "sweep": 3.8,
+    "confirm": 3.3,
+    "rescore": 0.6
+  },
+  "data_licence": "Imagenette is a subset of ImageNet, which is for non-commercial research. No images or trained weights are published",
+  "data_bias": "Ten easy classes of web photos, mostly from North America and Europe. A gain here says little about other images",
+  "misuse": "Low. Small image encoders without labels for people. The scores must not be quoted as ImageNet results",
+  "known_limits": [
+    "The sweep ranks its trials by k-NN accuracy on dev, while the linear probe on val decides the study",
+    "The val images were scored many times while the earlier settings were compared",
+    "Trials of 30 epochs favour settings that start fast, which may not hold at 100",
+    "The sweep has only 12 trials for four settings, to stay below $3.80",
+    "Every trial has one seed, so the sweep can pick a lucky one. The new seeds are there for that",
+    "The old models were trained with an earlier version of the package and on another machine, so a small gap may come from that"
+  ]
+}

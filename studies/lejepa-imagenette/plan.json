@@ -133,14 +133,14 @@
   "script": "scripts/study_imagenette.sh",
   "max_cost": {
     "short": 0.27,
-    "sweep": 1.65,
-    "confirm": 1.45,
+    "sweep": 1.6,
+    "confirm": 1.5,
     "rescore": 0.4
   },
   "max_hours": {
     "short": 0.5,
-    "sweep": 3.8,
-    "confirm": 3.3,
+    "sweep": 3.7,
+    "confirm": 3.5,
     "rescore": 0.6
   },
   "data_licence": "Imagenette is a subset of ImageNet, which is for non-commercial research. No images or trained weights are published",
@@ -150,6 +150,7 @@
     "The sweep ranks its trials by k-NN accuracy on dev, while the linear probe on val decides the study",
     "The val images were scored many times while the earlier settings were compared",
     "Trials of 30 epochs favour settings that start fast, which may not hold at 100",
+    "Warmup is searched in epochs, so 15 epochs are half of a trial but 15% of the confirmation",
     "The sweep has only 12 trials for four settings, to stay below $3.80",
     "Every trial has one seed, so the sweep can pick a lucky one. The new seeds are there for that",
     "The old models were trained with an earlier version of the package and on another machine, so a small gap may come from that"
