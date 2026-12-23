@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -176,6 +177,43 @@ def test_prepare_reads_parquet_like_folders(source: Path, tmp_path: Path) -> Non
     assert from_parquet.num_images == from_folders.num_images
     for split in ("train", "dev", "val"):
         assert names(tmp_path / "a", split) == names(tmp_path / "b", split)
+
+
+def test_prepare_cuts_classes_out_of_official_imagenet_files(source: Path, tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    data = tmp_path / "hub" / "data"
+    data.mkdir(parents=True)
+    synsets = ["n01440764", "n01443537"]
+    for split, file in (("train", "train"), ("val", "validation"), ("val", "test")):
+        rows = [
+            {
+                "image": {
+                    "bytes": path.read_bytes(),
+                    "path": f"{path.stem}_{synsets[label]}.JPEG" if file != "test" else "t_1.JPEG",
+                },
+                "label": label if file != "test" else -1,
+            }
+            for label in range(2)
+            for path in sorted((source / split / f"class_{label}").iterdir())
+        ]
+        pq.write_table(pa.Table.from_pylist(rows), data / f"{file}-00000-of-00001.parquet")
+
+    everything = prepare_images(tmp_path / "hub", tmp_path / "all", dev_images_per_class=3)
+    assert everything.num_images == {"train": 18, "dev": 6, "val": 8}
+
+    classes = tmp_path / "classes.txt"
+    classes.write_text("n01443537\n")
+    command = ["prepare", str(tmp_path / "hub"), "--output", str(tmp_path / "one")]
+    main([*command, "--classes", str(classes), "--dev_images_per_class", "3"])
+    logging.getLogger("jepalib").handlers.clear()
+    assert identify_images(tmp_path / "one").num_classes == 1
+    assert names(tmp_path / "one", "val") == {
+        path.name for path in (tmp_path / "all" / "val" / "n01443537").iterdir()
+    }
+
+    with pytest.raises(ValueError, match="requested classes have no val images, such as n09999999"):
+        prepare_images(tmp_path / "hub", tmp_path / "none", classes=["n01443537", "n09999999"])
 
 
 TINY = Protocol(
