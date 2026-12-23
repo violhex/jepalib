@@ -14,6 +14,14 @@ data=data/imagenette_dev
 name=lejepa_sweep
 mkdir -p data work_dir "$results"
 
+# Two sweeps here would mix their trials, and an earlier export would pass for a new one.
+exec 9>"work_dir/$name.lock"
+if ! flock --nonblock 9; then
+    echo "another sweep is running in $PWD" >&2
+    exit 1
+fi
+rm -f "$results/sweep.json" "$results/finished_trials.jsonl"
+
 uv sync --frozen --no-dev --extra tune --no-progress
 bash "$(dirname "$0")/fetch_imagenette.sh" 320
 if [[ ! -f $data/dataset.json ]]; then
@@ -37,7 +45,7 @@ flags=("${fixed[@]}" --img_size 128 --patch_size 8 --small_crop_size 48
 uv run --no-sync python scripts/check_flags.py $((${#fixed[@]} / 2)) sweep lejepa "${flags[@]}"
 
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv --loop=10 \
-    >"$results/gpu.csv" &
+    >"$results/gpu.csv" 9>&- &
 gpu_log=$!
 
 # Collect the trials that finished since this sweep started.
@@ -47,7 +55,7 @@ collect() {
     find "work_dir/$name/ray" -name result.json -size +0 -newer "$started" -exec cat {} + \
         >"$results/finished_trials.jsonl" 2>/dev/null || true
 }
-while sleep 60; do collect; done &
+while sleep 60; do collect; done 9>&- &
 collector=$!
 finish() {
     kill "$gpu_log" "$collector" || true
@@ -57,9 +65,7 @@ finish() {
 trap finish EXIT
 
 ACCELERATE_MIXED_PRECISION=${PRECISION:-bf16} uv run --no-sync jepalib sweep lejepa "${flags[@]}" \
-    2>&1 | tr '\r' '\n' | tee "$results/$name.log"
+    2>&1 9>&- | tr '\r' '\n' | tee "$results/$name.log"
 
-cp "work_dir/$name/sweep.json" "$results/"
-if [[ -f work_dir/$name/sweep_trials.json ]]; then
-    cp "work_dir/$name/sweep_trials.json" "$results/"
-fi
+cp "work_dir/$name/sweep.json" "$results/sweep.json.part"
+mv "$results/sweep.json.part" "$results/sweep.json"
