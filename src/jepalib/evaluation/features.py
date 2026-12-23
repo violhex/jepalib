@@ -1,15 +1,18 @@
 """Frozen features of labelled samples."""
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Sequence, Sized
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader, Subset
 
 from jepalib.base import JEPAModel, Recipe
+
+HOLDOUT_STRIDE = 5
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -43,15 +46,20 @@ class LabelledFeatures:
         train_labels: Classes of the training samples with shape (N,).
         val_features: One feature vector per validation sample with shape (M, D).
         val_labels: Classes of the validation samples with shape (M,).
+        train_tokens: Half-precision tokens of the training samples with shape (N, T, D), or None
+            if they were not kept.
+        val_tokens: Half-precision tokens of the validation samples with shape (M, T, D), or None
+            if they were not kept.
     """
 
     train_features: Tensor
     train_labels: Tensor
     val_features: Tensor
     val_labels: Tensor
+    train_tokens: Tensor | None = None
+    val_tokens: Tensor | None = None
 
 
-@torch.no_grad()
 def extract_features(
     model: JEPAModel, loader: DataLoader[tuple[Tensor, Tensor]], num_layers: int = 1
 ) -> Tensor:
@@ -65,14 +73,7 @@ def extract_features(
     Returns:
         One feature vector per sample with shape (N, num_layers * D), on the CPU.
     """
-    device = next(model.parameters()).device
-    was_training = model.training
-    model.eval()
-    features = [
-        model.encode(images.to(device), num_layers).float().mean(1).cpu() for images, _ in loader
-    ]
-    model.train(was_training)
-    return torch.cat(features)
+    return _encode(model, loader, num_layers, keep_tokens=False)[0]
 
 
 def collect_features[ConfigT](
@@ -82,6 +83,7 @@ def collect_features[ConfigT](
     path_to_data: Path,
     config: FeatureConfig | None = None,
     num_workers: int = 0,
+    keep_tokens: bool = False,
 ) -> LabelledFeatures:
     """Encode the first samples of every class.
 
@@ -92,6 +94,8 @@ def collect_features[ConfigT](
         path_to_data: Data root with a training and a validation split.
         config: Samples to encode, or None for the defaults.
         num_workers: Number of data loading processes.
+        keep_tokens: Whether to also keep every token, which an attentive probe needs. This takes
+            2 * T * D bytes of memory per sample.
 
     Returns:
         The features of both splits.
@@ -107,6 +111,7 @@ def collect_features[ConfigT](
 
     features: list[Tensor] = []
     labels: list[Tensor] = []
+    tokens: list[Tensor | None] = []
     for dataset, limit in (
         (train_set, config.train_images_per_class),
         (val_set, config.val_images_per_class),
@@ -117,7 +122,11 @@ def collect_features[ConfigT](
             batch_size=config.eval_batch_size,
             num_workers=num_workers,
         )
-        features.append(extract_features(model, loader, config.feature_layers))
+        split_features, split_tokens = _encode(
+            model, loader, config.feature_layers, keep_tokens=keep_tokens
+        )
+        features.append(split_features)
+        tokens.append(split_tokens)
         labels.append(torch.tensor(dataset.targets)[indices])
 
     return LabelledFeatures(
@@ -125,7 +134,73 @@ def collect_features[ConfigT](
         train_labels=labels[0],
         val_features=features[1],
         val_labels=labels[1],
+        train_tokens=tokens[0],
+        val_tokens=tokens[1],
     )
+
+
+def hold_out(labels: Tensor) -> Tensor:
+    """Mark every fifth sample of each class, for choosing the settings of a probe.
+
+    Args:
+        labels: Classes of the training samples with shape (N,).
+
+    Returns:
+        A mask with shape (N,) that is true for the held-out samples.
+
+    Raises:
+        ValueError: If no class has enough samples to hold any out.
+    """
+    seen: Counter[int] = Counter()
+    held_out = torch.zeros(len(labels), dtype=torch.bool)
+    for index, label in enumerate(labels.tolist()):
+        seen[label] += 1
+        held_out[index] = seen[label] % HOLDOUT_STRIDE == 0
+    if not held_out.any():
+        raise ValueError(
+            f"choosing probe settings needs a class with at least {HOLDOUT_STRIDE} training "
+            "samples, set them instead"
+        )
+    return held_out
+
+
+@torch.no_grad()
+def _encode(
+    model: JEPAModel,
+    loader: DataLoader[tuple[Tensor, Tensor]],
+    num_layers: int,
+    *,
+    keep_tokens: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Encode images or clips with a frozen model.
+
+    Args:
+        model: Model to evaluate.
+        loader: Loader of input and label batches.
+        num_layers: Number of encoder layers at the end whose outputs are concatenated.
+        keep_tokens: Whether to also return every token.
+
+    Returns:
+        The mean token of every sample with shape (N, num_layers * D), and the half-precision tokens
+        with shape (N, T, num_layers * D) or None, on the CPU.
+    """
+    device = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    features: list[Tensor] = []
+    tokens: Tensor | None = None
+    start = 0
+    for images, _ in loader:
+        encoded = model.encode(images.to(device), num_layers).float()
+        features.append(encoded.mean(1).cpu())
+        if keep_tokens:
+            if tokens is None:
+                num_samples = len(cast(Sized, loader.dataset))
+                tokens = torch.empty(num_samples, *encoded.shape[1:], dtype=torch.float16)
+            tokens[start : start + len(encoded)] = encoded.cpu()
+            start += len(encoded)
+    model.train(was_training)
+    return torch.cat(features), tokens
 
 
 def _first_per_class(targets: Sequence[int], limit: int) -> list[int]:

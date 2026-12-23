@@ -1,5 +1,10 @@
 """Evaluation of frozen representations."""
 
+from jepalib.evaluation.attentive import (
+    AttentiveProbeConfig,
+    AttentiveProbeResult,
+    score_attentive,
+)
 from jepalib.evaluation.collapse import collapse_metrics, effective_rank
 from jepalib.evaluation.features import (
     FeatureConfig,
@@ -16,6 +21,8 @@ from jepalib.evaluation.linear import (
 )
 
 __all__ = [
+    "AttentiveProbeConfig",
+    "AttentiveProbeResult",
     "FeatureConfig",
     "KNNConfig",
     "KNNResult",
@@ -28,6 +35,7 @@ __all__ = [
     "evaluate_knn",
     "evaluate_linear",
     "extract_features",
+    "score_attentive",
     "score_knn",
     "score_linear",
 ]

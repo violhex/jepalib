@@ -20,7 +20,9 @@ v0.1.0. Tested on CPU only, no GPU or full ImageNet run yet, so there are no res
 - [x] LeJEPA
 - [x] V-JEPA
 - [x] Pick a variant by name
-- [x] k-NN and linear probe evaluation
+- [x] k-NN, linear and attentive probe evaluation
+- [x] One benchmark for all image variants
+- [ ] The same for video
 - [x] Collapse metrics for every variant
 - [x] Loading the official I-JEPA weights
 - [x] Sweeps with Ray Tune + Optuna
@@ -100,7 +102,7 @@ Still different:
 - **V-JEPA learning rate and batch size.** See below, the official ones need 3,072 clips per step.
 - **LeJEPA extras.** The authors' ablation scripts also average the weights of the encoder that makes the targets (SWA), hide 30% of the patches and put a 512-dimensional layer before the projector. The paper calls the first one optional, with a small gain for ViTs. The README of the official code lists none of them.
 - **LeJEPA on several GPUs.** The projector's BatchNorm uses the statistics of each GPU on its own.
-- **Probes.** Papers train them on random crops, and V-JEPA uses an attention probe. See [Evaluating](#evaluating).
+- **Probes.** Papers train them on random crops, and V-JEPA uses an attentive one (`--attentive`). See [Evaluating](#evaluating).
 
 The official I-JEPA, V-JEPA and LeJEPA code is non-commercial, so none of it is copied here. For V-JEPA's masks I read [V-JEPA 2](https://github.com/facebookresearch/vjepa2), which is MIT.
 
@@ -178,7 +180,54 @@ uv run jepalib evaluate work_dir/ijepa_vitb/checkpoint_299 --path_to_data "/path
 - The probe is a logistic regression. It holds out a fifth of the training images to pick the L2 penalty, so the validation labels only see the final probe. `--penalty` sets it by hand.
 - No augmentation: every image is encoded once. Papers usually train the probe on random crops, so expect to land a bit below them.
 
-For V-JEPA add something like `--eval_batch_size 32`, since a clip is 16 images. k-NN averages all tokens, and the paper shows that V-JEPA does a lot better with a small trained attention probe on top (73.7% against 56.7% on Kinetics-400). That one is not in here yet, so k-NN and the linear probe will make it look worse than it is.
+For V-JEPA add something like `--eval_batch_size 32`, since a clip is 16 images. k-NN averages all tokens, and the paper shows that V-JEPA does a lot better with a small trained attention probe on top (73.7% against 56.7% on Kinetics-400). Add `--attentive` to train one. It keeps every token in memory (2 bytes per number, so about 2.4 MB for a ViT-B clip at 224x224).
+
+## Benchmark
+
+`train` and `evaluate` let you change everything, so two numbers from them rarely mean the same thing. The benchmark fixes what has to be equal and leaves the rest to the variant:
+
+| Same for everyone | Up to the variant |
+| --- | --- |
+| images and splits | crops or masks |
+| encoder size, input and patch size | predictor, projector, target encoder |
+| compute: floating point operations of training | how many epochs that buys |
+| seeds, probes, collapse metrics | loss, optimizer settings |
+
+**Data.** `prepare` copies a labelled dataset into three splits. `val` is only for the final numbers. `dev` is taken out of the training images, 50 per class, for choosing hyperparameters. Files are named after their content, so the splits are the same everywhere, duplicates are dropped, and one fingerprint in `dataset.json` says whether two results used the same images.
+
+For [ImageNet-100](https://huggingface.co/datasets/clane9/imagenet-100) read the ImageNet terms on that page first, then:
+
+```bash
+uv sync --extra parquet
+uvx --from huggingface_hub hf download clane9/imagenet-100 --repo-type dataset --local-dir data/imagenet100-hub
+uv run jepalib prepare data/imagenet100-hub --output data/imagenet100
+```
+
+It also takes a folder with `train/` and `val/`, like Imagenette.
+
+**Run.** One command per variant, three seeds each:
+
+```bash
+uv run accelerate launch --mixed_precision bf16 -m jepalib benchmark imagenet100 ijepa \
+    --experiment_name       "ijepa" \
+    --path_to_data          "data/imagenet100" \
+    --working_directory     "work_dir"
+
+uv run jepalib compare work_dir
+```
+
+- The encoder is a ViT-S/14 at 140x140. The images are 160 pixels on the short side, so nothing gets upsampled.
+- The budget is 1e17 operations per seed, counted on real batches before training. That is about 80 epochs of I-JEPA and 18 of LeJEPA, because LeJEPA encodes 10 crops of every image. Equal epochs would hand it more than four times the compute.
+- Stopping is fine. The same command continues from the last checkpoint and skips finished seeds.
+- `compare` refuses to mix results from different protocols or images.
+- Lower `--per_gpu_batch_size` if it does not fit. The learning rate is not adjusted for you.
+- One GPU only, and image variants only. V-JEPA needs a video version of this.
+
+**Tuning.** Give every variant the same number of trials and rank them on `dev`: `jepalib sweep ... --val_split dev`, with `--img_size 140 --patch_size 14 --encoder_embed_dim 384 --encoder_num_heads 6`. Then run the benchmark once with the winner.
+
+**Read the gain, not the accuracy.** An untrained encoder with a good probe already scores far above chance, so every table has its row too. A run only counts as learned if it beats its own untrained start with every probe and every seed.
+
+**Checks before training.** Most mistakes in a JEPA do not crash. Before spending hours, the benchmark trains a copy for two steps and stops if attention has no effect, a parameter gets no gradient, the loss is not finite, or training never reaches the encoder that gets evaluated.
 
 ## Official I-JEPA weights
 
@@ -232,8 +281,9 @@ The ranking uses the validation labels, so report final numbers on images the sw
 | `nn/` | image and video Transformers and their parts, predictor, EMA target, SIGReg |
 | `data/` | image and video transforms, video reading |
 | `training/` | config, schedules, training loop, checkpoints |
-| `evaluation/` | k-NN, linear probe, collapse metrics |
+| `evaluation/` | k-NN, linear and attentive probe, collapse metrics |
 | `tuning/` | sweeps |
+| `benchmark/` | protocols, checks before training, runner, comparison |
 | `variants/ijepa/` | config, masking, model, recipe, reader for the official weights |
 | `variants/lejepa/` | config, crops, model, recipe |
 | `variants/vjepa/` | config, masking, model, recipe |
