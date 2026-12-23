@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -202,6 +204,21 @@ def test_finished_trials_are_added_to_a_file(tmp_path: Path) -> None:
         _record_trial(path, trial["params"], trial["metrics"])
     assert [json.loads(line) for line in path.read_text().splitlines()] == trials
     _record_trial(tmp_path / "missing" / "file", {}, {})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a limit on the size of files")
+def test_trial_that_does_not_fit_leaves_no_partial_line(tmp_path: Path) -> None:
+    path = tmp_path / "finished_trials.jsonl"
+    path.write_text('{"params": {}}\n')
+    code = (
+        "import resource, signal, sys; from pathlib import Path;"
+        "from jepalib.tuning.sweep import _record_trial;"
+        "signal.signal(signal.SIGXFSZ, signal.SIG_IGN);"
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (25, 25));"
+        "_record_trial(Path(sys.argv[1]), {'training': {}}, {'knn_top1': 0.5})"
+    )
+    subprocess.run([sys.executable, "-c", code, path], check=True, timeout=60)
+    assert path.read_text() == '{"params": {}}\n'
 
 
 def test_swept_fields_reach_nested_configurations() -> None:

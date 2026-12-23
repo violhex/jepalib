@@ -16,14 +16,22 @@ uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/datas
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
 
-mapfile -d '' -t models < <(find -L "$UPLOAD_DIR" -name model.safetensors -print0 | sort -z)
+shopt -s extglob
+uploaded=${UPLOAD_DIR%%+(/)}
+listing=$(mktemp)
+trap 'rm -f "$listing"' EXIT
+if ! find -L "$uploaded" -name model.safetensors -print0 | sort -z >"$listing"; then
+    echo "could not list every checkpoint in $uploaded" >&2
+    exit 1
+fi
+mapfile -d '' -t models <"$listing"
 if ((${#models[@]} == 0)); then
-    echo "no checkpoints in $UPLOAD_DIR" >&2
+    echo "no checkpoints in $uploaded" >&2
     exit 1
 fi
 refused=0
 for weights in "${models[@]}"; do
-    name=${weights#"$UPLOAD_DIR"/}
+    name=${weights#"$uploaded"/}
     if [[ ! $name =~ ^[^/]+/[^/]+/[^/]+$ ]]; then
         echo "not in RUN/CHECKPOINT, so it would not be scored: $name" >&2
         refused=1

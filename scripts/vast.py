@@ -31,12 +31,12 @@ import os
 import re
 import secrets
 import shlex
-import shutil
 import subprocess
 import tarfile
 import time
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from fnmatch import fnmatchcase
 from importlib import import_module
@@ -271,8 +271,8 @@ class Rental:
         hourly: Price per hour in dollars.
         host_secret: Secret of the startup script, with which the machine proves its host key.
         dataset: Archive that the job waits for, if any.
-        upload: What pack_folder returned for the archive in the run folder that the job waits
-            for, if any.
+        packed_upload: What pack_folder returned for the archive in the run folder that the job
+            waits for, if any.
     """
 
     instance_id: int
@@ -280,11 +280,14 @@ class Rental:
     hourly: float
     host_secret: str = ""
     dataset: Dataset | None = None
-    upload: str | None = None
+    packed_upload: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> Self:
         """Read a saved rental.
+
+        Earlier versions sent the folder itself instead of an archive. Their rentals load without
+        the secret if they wait for a folder, so they can be destroyed but not watched.
 
         Args:
             path: File to read.
@@ -293,6 +296,9 @@ class Rental:
             The rental.
         """
         record = json.loads(path.read_text(encoding="utf-8"))
+        record.pop("upload_state", None)
+        if record.pop("upload", None):
+            record["host_secret"] = ""
         dataset = record.pop("dataset", None)
         return cls(**record, dataset=Dataset(**dataset) if dataset else None)
 
@@ -624,7 +630,7 @@ def rent(
     hours: float,
     host_secret: str,
     dataset: Dataset | None = None,
-    upload: str | None = None,
+    packed_upload: str | None = None,
 ) -> Rental:
     """Rent a machine and start the job on it.
 
@@ -638,7 +644,7 @@ def rent(
         hours: Hours after which the machine is destroyed.
         host_secret: Secret in the startup script.
         dataset: Archive that the job waits for, if any.
-        upload: What pack_folder returned for the archive that the job waits for, if any.
+        packed_upload: What pack_folder returned for the archive that the job waits for, if any.
 
     Returns:
         The rental.
@@ -668,7 +674,7 @@ def rent(
         hourly=offer.hourly,
         host_secret=host_secret,
         dataset=dataset,
-        upload=upload,
+        packed_upload=packed_upload,
     )
     try:
         client.attach_ssh(rental.instance_id, public_key)
@@ -774,9 +780,9 @@ def send_inputs(machine: Machine, rental: Rental) -> bool:
     try:
         if rental.dataset:
             machine.send_link(rental.dataset)
-        if rental.upload:
+        if rental.packed_upload:
             archive = machine.run_dir / ARCHIVE_NAME
-            if not machine.upload(archive, rental.upload, rental.ends_at - time.time()):
+            if not machine.upload(archive, rental.packed_upload, rental.ends_at - time.time()):
                 return False
             archive.unlink(missing_ok=True)
     except subprocess.TimeoutExpired as error:
@@ -828,7 +834,8 @@ def _watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: f
 
     Every check also asks Vast.ai about the machine. That notices when it is gone, and keeps a
     two-factor session from expiring. A lost connection does not end the run. An interruption with
-    Ctrl+C leaves the machine running, so that watch can be called again.
+    Ctrl+C leaves the machine running, so that watch can be called again. The packed upload is
+    deleted with the machine, unless it did not start, since the next machine needs it then.
 
     Args:
         client: Vast.ai client.
@@ -878,10 +885,15 @@ def _watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: f
             time.sleep(wait)
         else:
             raise TimeoutError("the job ran out of time")
-    except Exception:
+    except StartError:
         destroy(client, rental.instance_id)
         raise
+    except Exception:
+        destroy(client, rental.instance_id)
+        (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
+        raise
     destroy(client, rental.instance_id)
+    (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
     return code
 
 
@@ -979,7 +991,7 @@ def pack_folder(folder: Path, archive: Path) -> str:
     """Copy a folder into an archive, so that later changes to the folder have no effect on a run.
 
     Files named like FAILED_STEP_FILES are left out, because they hold training images and no run
-    needs them.
+    needs them. So is the archive itself, if it is inside the folder.
 
     Args:
         folder: Folder to pack.
@@ -987,14 +999,44 @@ def pack_folder(folder: Path, archive: Path) -> str:
 
     Returns:
         The name of an empty file at the end of the archive, which shows that it is complete.
+
+    Raises:
+        RuntimeError: If a file changed in the meantime, so the copy may mix old and new files.
     """
+
+    def is_kept(path: Path) -> bool:
+        """Tell whether a file or folder belongs into the archive."""
+        if path.is_dir():
+            return True
+        return not fnmatchcase(path.name, FAILED_STEP_FILES) and path.resolve() != target
+
+    def keep(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        """Leave out what does not belong, and store hard links as files of their own."""
+        path = folder / member.name
+        if not is_kept(path):
+            return None
+        if member.islnk():
+            member.type = tarfile.REGTYPE
+            member.linkname = ""
+            member.size = path.lstat().st_size
+        return member
+
+    def states() -> dict[Path, tuple[int, int]]:
+        """Describe every file by its size and the time of its last change."""
+        files = [path for path in folder.rglob("*") if path.is_file() and is_kept(path)]
+        return {path: (path.stat().st_size, path.stat().st_mtime_ns) for path in files}
+
+    target = archive.resolve()
+    before = states()
     marker = f".complete-{uuid4().hex}"
     handle = os.open(
         archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600
     )
     with open(handle, "wb") as file, tarfile.open(fileobj=file, mode="w") as tar:
-        tar.add(folder, ".", filter=_keep_member)
+        tar.add(folder, ".", filter=keep)
         tar.addfile(tarfile.TarInfo(marker))
+    if states() != before:
+        raise RuntimeError(f"{folder} changed while it was packed, start again")
     return marker
 
 
@@ -1041,35 +1083,6 @@ def find_commit(ref: str, path: str) -> str:
         except subprocess.CalledProcessError as error:
             raise LookupError(f"{ref} has no {path}") from error
     return commit
-
-
-def _keep_member(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
-    """Leave files named like FAILED_STEP_FILES out of an archive.
-
-    Args:
-        member: File or folder about to be added.
-
-    Returns:
-        The member, or None to leave it out.
-    """
-    if not member.isdir() and fnmatchcase(PurePosixPath(member.name).name, FAILED_STEP_FILES):
-        return None
-    return member
-
-
-def _packed_gigabytes(folder: Path) -> float:
-    """Find out how large pack_folder may make the archive of a folder.
-
-    Args:
-        folder: Folder to measure.
-
-    Returns:
-        An upper limit in GB. An archive rounds files up to blocks and adds up to three blocks for
-        the name and the times of each, and it ends with empty blocks.
-    """
-    sizes = [path.lstat().st_size if path.is_file() else 0 for path in folder.rglob("*")]
-    blocks = sum(math.ceil(size / tarfile.BLOCKSIZE) + 4 for size in sizes)
-    return (blocks * tarfile.BLOCKSIZE + 2 * tarfile.RECORDSIZE) / 1e9
 
 
 def _parse_args(argv: Sequence[str] | None) -> Namespace:
@@ -1139,17 +1152,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         rental = Rental.load(run_dir / RECORD_NAME)
         if args.action == "destroy":
             destroy(client, rental.instance_id)
+            (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
             return 0
-        return watch(client, rental, args.key, run_dir)
+        try:
+            return watch(client, rental, args.key, run_dir)
+        except StartError:
+            (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
+            raise
 
+    with ExitStack() as cleanup:
+        archive = marker = None
+        if upload := getattr(args, "upload", None):
+            args.output.mkdir(parents=True, exist_ok=True)
+            staging = TemporaryDirectory(prefix=".upload-", dir=args.output)
+            archive = Path(cleanup.enter_context(staging)) / ARCHIVE_NAME
+            marker = pack_folder(upload, archive)
+        return _search(client, args, archive, marker)
+
+
+def _search(client: VastClient, args: Namespace, archive: Path | None, marker: str | None) -> int:
+    """Look for machines that fit, and for the run command also rent one and watch it.
+
+    Args:
+        client: Vast.ai client.
+        args: Parsed flags.
+        archive: Packed folder to send to the machine, if any. It moves into the run folder.
+        marker: What pack_folder returned for it.
+
+    Returns:
+        The exit code.
+    """
     dataset, dataset_gb = None, 0.0
     if args.dataset:
         dataset = Dataset(uri=args.dataset, sha256=args.dataset_sha256, profile=args.aws_profile)
         dataset, dataset_gb = dataset.pinned()
         logger.info("dataset: %.1f GB", dataset_gb)
-    upload = getattr(args, "upload", None)
-    upload_gb = _packed_gigabytes(upload) if upload else 0.0
-    if upload:
+    upload_gb = archive.stat().st_size / 1e9 if archive else 0.0
+    if archive:
         logger.info("upload: %.1f GB", upload_gb)
     limits = Limits(
         max_price=args.max_price,
@@ -1194,14 +1233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
-    marker = None
-    if upload:
-        archive = run_dir / ARCHIVE_NAME
-        marker = pack_folder(upload, archive)
-        if archive.stat().st_size > upload_gb * 1e9:
-            logger.error("%s grew after it was measured, start again", upload)
-            shutil.rmtree(run_dir)
-            return 1
+    if archive:
+        archive.replace(run_dir / ARCHIVE_NAME)
     public_key = ensure_key(args.key)
     tries = 0
     for offer in offers:
@@ -1234,6 +1267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return watch(client, rental, args.key, run_dir)
         except StartError as error:
             logger.warning("%s", error)
+    (run_dir / ARCHIVE_NAME).unlink(missing_ok=True)
     logger.error("no machine started")
     return 1
 

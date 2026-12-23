@@ -25,16 +25,8 @@ if ! flock --nonblock 8; then
     echo "another sweep is writing to $results" >&2
     exit 1
 fi
-rm -f "$results"/{sweep.json,sweep_dataset.json,finished_trials.jsonl,"$name.log",gpu.csv}
 
 uv sync --frozen --no-dev --extra tune --no-progress
-bash "$(dirname "$0")/fetch_imagenette.sh" 320
-if [[ ! -f $data/dataset.json ]]; then
-    rm -rf "$data" "$data.part"
-    uv run --no-sync jepalib prepare "$source" --output "$data.part" --dev_images_per_class 150
-    mv "$data.part" "$data"
-fi
-uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/sweep_dataset.json"
 
 workers=$(nproc)
 if ((workers > 24)); then workers=24; fi
@@ -49,6 +41,17 @@ flags=("${fixed[@]}" --img_size 128 --patch_size 8 --small_crop_size 48
     --train_images_per_class 2000 --val_images_per_class 150 "$@")
 uv run --no-sync python scripts/check_flags.py $((${#fixed[@]} / 2)) sweep lejepa "${flags[@]}"
 
+# From here on this sweep replaces the earlier one.
+rm -f "$results"/{sweep.json,sweep_dataset.json,finished_trials.jsonl,"$name.log",gpu.csv}
+
+bash "$(dirname "$0")/fetch_imagenette.sh" 320
+if [[ ! -f $data/dataset.json ]]; then
+    rm -rf "$data" "$data.part"
+    uv run --no-sync jepalib prepare "$source" --output "$data.part" --dev_images_per_class 150
+    mv "$data.part" "$data"
+fi
+uv run --no-sync python scripts/describe_images.py "$data" | tee "$results/sweep_dataset.json"
+
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv --loop=10 \
     >"$results/gpu.csv" 8<&- 9>&- &
 gpu_log=$!
@@ -57,10 +60,16 @@ trap 'kill "$gpu_log" || true' EXIT
 # The sweep writes down every trial as it finishes. The link puts that straight into the results,
 # so nothing is lost if this script is killed.
 mkdir -p "work_dir/$name"
-ln -sfn "$(realpath "$results")/finished_trials.jsonl" "work_dir/$name/finished_trials.jsonl"
+if [[ ! $results -ef work_dir/$name ]]; then
+    ln -sfn "$(realpath "$results")/finished_trials.jsonl" "work_dir/$name/finished_trials.jsonl"
+fi
 
 ACCELERATE_MIXED_PRECISION=${PRECISION:-bf16} uv run --no-sync jepalib sweep lejepa "${flags[@]}" \
     2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
-cp "work_dir/$name/sweep.json" "$results/sweep.json.part"
-mv "$results/sweep.json.part" "$results/sweep.json"
+if ! { cp "work_dir/$name/sweep.json" "$results/sweep.json.part" &&
+    mv "$results/sweep.json.part" "$results/sweep.json"; }; then
+    echo "could not write $results/sweep.json, its content is:" >&2
+    cat "work_dir/$name/sweep.json" >&2
+    exit 1
+fi
