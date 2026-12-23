@@ -163,6 +163,9 @@ def _add_benchmark_commands(commands: Any, logging_options: ArgumentParser) -> N
         type=int,
         help="Training images per class set aside for choosing hyperparameters",
     )
+    prepare.add_argument(
+        "--classes", type=Path, help="Text file with one class to keep per line, all by default"
+    )
 
     compare_runs = commands.add_parser("compare", help="Compare finished benchmark runs")
     compare_runs.add_argument("runs", nargs="+", type=Path, help="Folders with benchmark runs")
@@ -224,7 +227,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         _evaluate(args)
         return
     if args.command == "prepare":
-        prepare_images(args.source, args.output, args.dev_images_per_class)
+        classes = None if args.classes is None else args.classes.read_text("utf-8").split()
+        prepare_images(args.source, args.output, args.dev_images_per_class, classes)
         return
     if args.command == "convert":
         model = load_official_checkpoint(args.source)
