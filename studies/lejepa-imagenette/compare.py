@@ -65,7 +65,15 @@ DIFFERENCES = [
     "The README names neither gradient clipping nor beta2. The arm has 1.0 and 0.95 from before, "
     "and the reference takes both from the arm",
     "The README does not give the start or the length of the warmup, both come from the arm",
-    "The README does not give the SIGReg weight. The arm starts from 0.05",
+    "The SIGReg weight of the arm is 0.05, as in section 6.1 of the paper. The README gives none",
+    "MINIMAL.md, the authors' example for a ViT-S/8 on Imagenette at 128 px, is another recipe: "
+    "SIGReg weight 0.02, learning rate 2e-3 after 1 epoch of warmup, 4 crops of the same size with "
+    "the center over all of them, a class token, output size 16, stronger color jitter, no "
+    "clipping and 800 epochs. Run once for 100 epochs with one seed, it scored below the arm",
+    "SIGReg integrates over 17 points from -5 to 5, as in Algorithm 1 of the paper. The authors' "
+    "package defaults to 17 points from 0 to 3, and the reference gets the paper's range",
+    "The paper's optional average of the encoder weights is left out, and so are the masking of "
+    "patches and the 512 wide layer of the authors' launch scripts",
     "The sweep changes the learning rate, warmup, SIGReg weight and stochastic depth on purpose",
     "Our encoder has fixed sine and cosine positions, the ones of timm are learned. The reference "
     "takes ours",
@@ -78,7 +86,9 @@ DIFFERENCES = [
     "all views into one batch for it, so its terms are compared one by one",
 ]
 NOT_CHECKED = [
-    "bfloat16 on a GPU",
+    "bfloat16 on a GPU, and single precision. Everything runs in double precision here",
+    "The training loop in trainer.py. The comparison takes its optimizer steps itself, with the "
+    "same optimizer settings and clipping",
     "Stochastic depth, which is switched off here because its random draws differ",
     "More than 4 optimizer steps",
     "The relative gap of gradients below a millionth of the total, which are rounding noise",

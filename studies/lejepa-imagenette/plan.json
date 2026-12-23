@@ -49,7 +49,7 @@
       "name": "old_recipe",
       "variant": "lejepa",
       "untuned_because": "these are the hand-picked settings we used before",
-      "source": "Three runs of 100 epochs from before this study, trained with jepalib 0.1.0. That version had beta2 0.95 and no stochastic depth built in",
+      "source": "Three runs of 100 epochs from before this study, trained with jepalib 0.1.0 on all 9469 training images of imagenette2-320, the same images as the confirmation. Their config.json files say so. That version had beta2 0.95 and no stochastic depth built in",
       "flags": [
         "--img_size",
         "128",
@@ -132,21 +132,22 @@
   "min_effective_rank": 5,
   "script": "scripts/study_imagenette.sh",
   "max_cost": {
-    "short": 0.3,
-    "sweep": 2.1,
-    "confirm": 1.5,
-    "rescore": 0.45
+    "short": 0.25,
+    "sweep": 1.85,
+    "confirm": 1.3,
+    "rescore": 0.38
   },
   "max_hours": {
-    "short": 0.6,
-    "sweep": 4.6,
-    "confirm": 3.3,
-    "rescore": 0.7
+    "short": 0.5,
+    "sweep": 4.3,
+    "confirm": 3.1,
+    "rescore": 0.6
   },
   "data_licence": "Imagenette is a subset of ImageNet, which is for non-commercial research. No images or trained weights are published",
   "data_bias": "Ten easy classes of web photos, mostly from North America and Europe. A gain here says little about other images",
   "misuse": "Low. Small image encoders without labels for people. The scores must not be quoted as ImageNet results",
   "known_limits": [
+    "The sweep ranks its trials by k-NN accuracy on dev, while the linear probe on val decides the study",
     "The val images were scored many times while the earlier settings were compared",
     "Trials of 30 epochs favour settings that start fast, which may not hold at 100",
     "Every trial has one seed, so the sweep can pick a lucky one. The new seeds are there for that",
