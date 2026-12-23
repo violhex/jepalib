@@ -117,7 +117,10 @@ def save_model(model: JEPAModel, variant: str, model_config: Any, run_dir: Path,
 
     Raises:
         FileExistsError: If run_dir already holds weights, or if another program is using it.
+        ValueError: If the name ends like a folder that is still being written.
     """
+    if name.endswith(PART_SUFFIX):
+        raise ValueError(f"the name of a checkpoint must not end in {PART_SUFFIX}, got {name}")
     record = {
         "variant": variant,
         "model": asdict(model_config),

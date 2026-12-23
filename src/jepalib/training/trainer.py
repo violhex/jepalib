@@ -3,7 +3,7 @@
 import logging
 import math
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from functools import partial
 from statistics import fmean
@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import torch
 from accelerate import Accelerator
-from accelerate.utils import set_seed
+from accelerate.utils import broadcast_object_list, set_seed
 from torch import Tensor
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -125,8 +125,16 @@ class Trainer[ConfigT]:
             FileExistsError: If the run folder got weights of a model with other settings in the
                 meantime, or if another program is using it.
         """
-        is_writer = self.accelerator.is_main_process
-        with claim_folder(self.config.run_dir) if is_writer else nullcontext():
+        with ExitStack() as claims:
+            refusal: OSError | None = None
+            if self.accelerator.is_main_process:
+                try:
+                    claims.enter_context(claim_folder(self.config.run_dir))
+                except OSError as error:
+                    refusal = error
+            [refusal] = broadcast_object_list([refusal])
+            if refusal is not None:
+                raise refusal
             return self._fit()
 
     def _fit(self) -> JEPAModel:

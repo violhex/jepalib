@@ -1,7 +1,11 @@
+import os
+import pickle
+import socket
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from threading import Timer
 from unittest.mock import Mock
 
 import pytest
@@ -12,6 +16,7 @@ from PIL import Image
 
 import jepalib
 from jepalib.evaluation.features import FeatureConfig, collect_features
+from jepalib.files import claim_folder
 from jepalib.nn import DropPath, TransformerConfig, build_blocks
 from jepalib.training import Trainer, TrainingConfig, checkpoints, load_model, save_model
 from jepalib.training.checkpoints import check_run_folder, save_run_config
@@ -196,6 +201,60 @@ def test_only_one_program_uses_a_run_folder(
     trainer.fit()
     with pytest.raises(FileExistsError, match="already holds a run"):
         save_model(model, "lejepa", tiny_lejepa_config, run_dir, "initial")
+
+
+def test_every_process_learns_that_the_folder_is_in_use(
+    tiny_lejepa_config: LeJEPAConfig, image_folder: Path, tmp_path: Path
+) -> None:
+    training_config = TrainingConfig(
+        experiment_name="run",
+        path_to_data=image_folder,
+        working_directory=tmp_path,
+        epochs=1,
+        warmup_epochs=0,
+        per_gpu_batch_size=2,
+        num_workers=0,
+    )
+    configs = tmp_path / "configs"
+    configs.write_bytes(pickle.dumps((tiny_lejepa_config, training_config)))
+    train = "import pathlib, pickle, sys, jepalib, jepalib.training as t\n"
+    train += "configs = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes())\n"
+    train += "trainer = t.Trainer(jepalib.get_recipe('lejepa'), *configs)\n"
+    train += "try: trainer.fit()\n"
+    train += "except FileExistsError as error: print('refused', error, flush=True); input()"
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = str(server.getsockname()[1])
+    shared = {"MASTER_ADDR": "127.0.0.1", "MASTER_PORT": port, "ACCELERATE_USE_CPU": "true"}
+    with claim_folder(tmp_path / "run"):
+        ranks = [
+            subprocess.Popen(
+                [sys.executable, "-c", train, str(configs)],
+                env=os.environ | shared | {"WORLD_SIZE": "2", "RANK": rank, "LOCAL_RANK": rank},
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            for rank in ("0", "1")
+        ]
+        watchdog = Timer(90, lambda: [rank.kill() for rank in ranks])
+        watchdog.start()
+        try:
+            answers = [rank.stdout.readline() for rank in ranks if rank.stdout is not None]
+        finally:
+            watchdog.cancel()
+            for rank in ranks:
+                rank.kill()
+                rank.communicate()
+    assert [answer.split()[:1] for answer in answers] == [["refused"], ["refused"]]
+
+
+def test_name_of_unfinished_exports_is_refused(
+    tiny_lejepa_config: LeJEPAConfig, tmp_path: Path
+) -> None:
+    model = LeJEPA(tiny_lejepa_config)
+    with pytest.raises(ValueError, match=r"must not end in \.part"):
+        save_model(model, "lejepa", tiny_lejepa_config, tmp_path / "run", "initial.part")
+    assert not (tmp_path / "run").exists()
 
 
 def test_interrupted_export_can_be_repeated(
