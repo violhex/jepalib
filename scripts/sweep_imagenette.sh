@@ -39,14 +39,27 @@ uv run --no-sync python scripts/check_flags.py $((${#fixed[@]} / 2)) sweep lejep
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv --loop=10 \
     >"$results/gpu.csv" &
 gpu_log=$!
-while sleep 60; do
-    find "work_dir/$name/ray" -name result.json -size +0 -exec cat {} + \
+
+# Collect the trials that finished since this sweep started.
+started=work_dir/$name.started
+touch "$started"
+collect() {
+    find "work_dir/$name/ray" -name result.json -size +0 -newer "$started" -exec cat {} + \
         >"$results/finished_trials.jsonl" 2>/dev/null || true
-done &
-trap 'kill "$gpu_log" $!' EXIT
+}
+while sleep 60; do collect; done &
+collector=$!
+finish() {
+    kill "$gpu_log" "$collector" || true
+    wait "$collector" 2>/dev/null || true
+    collect
+}
+trap finish EXIT
 
 ACCELERATE_MIXED_PRECISION=${PRECISION:-bf16} uv run --no-sync jepalib sweep lejepa "${flags[@]}" \
     2>&1 | tr '\r' '\n' | tee "$results/$name.log"
 
 cp "work_dir/$name/sweep.json" "$results/"
-cp "work_dir/$name/sweep_trials.json" "$results/"
+if [[ -f work_dir/$name/sweep_trials.json ]]; then
+    cp "work_dir/$name/sweep_trials.json" "$results/"
+fi

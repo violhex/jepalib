@@ -3,7 +3,9 @@
 import json
 import logging
 import os
+import sys
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -141,6 +143,11 @@ def sweep[ConfigT](
         ImportError: If the tune extra is not installed.
         RuntimeError: If no trial finished.
     """
+    if "ray" in sys.modules and "RAY_ENABLE_UV_RUN_RUNTIME_ENV" not in os.environ:
+        logger.warning(
+            "Ray was imported before the sweep; under uv run, set RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 "
+            "first, or it copies the working directory for every worker"
+        )
     os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
     try:
         from ray import tune
@@ -171,9 +178,6 @@ def sweep[ConfigT](
             return whole(round(search_range.low), round(search_range.high) + 1)
         sampler = tune.loguniform if search_range.log else tune.uniform
         return sampler(search_range.low, search_range.high)
-
-    for name in (BEST_NAME, TRIALS_NAME):
-        (base.run_dir / name).unlink(missing_ok=True)
 
     warmup = space.get("training", {}).get("warmup_epochs")
     if warmup is not None and warmup.high >= base.epochs:
@@ -249,21 +253,36 @@ def replace_fields[ConfigT](config: ConfigT, changes: Mapping[str, float]) -> Co
 
 
 def _write_results(run_dir: Path, result: SweepResult, trials: Sequence[Mapping[str, Any]]) -> None:
-    """Save the best setting, then all trials.
+    """Replace the best setting of an earlier sweep, then the list of all trials.
 
     The best setting does not depend on the longer list: if only that cannot be written, the
-    error is logged.
+    error is logged and no list is left, because an earlier one belongs to other trials.
 
     Args:
         run_dir: Folder of the sweep.
         result: Best setting.
         trials: Settings and metrics of every finished trial.
     """
-    (run_dir / BEST_NAME).write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
+    _replace_text(run_dir / BEST_NAME, json.dumps(asdict(result), indent=2))
+    path = run_dir / TRIALS_NAME
     try:
-        (run_dir / TRIALS_NAME).write_text(json.dumps(trials, indent=2), encoding="utf-8")
+        _replace_text(path, json.dumps(trials, indent=2))
     except OSError:
-        logger.exception("could not write %s", run_dir / TRIALS_NAME)
+        logger.exception("could not write %s", path)
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
+def _replace_text(path: Path, text: str) -> None:
+    """Write a file that only appears under its name once it is complete.
+
+    Args:
+        path: File to write or replace.
+        text: New content.
+    """
+    part = path.with_name(f"{path.name}.part")
+    part.write_text(text, encoding="utf-8")
+    part.replace(path)
 
 
 def _record_loss(losses: list[float], result: EpochResult) -> None:
