@@ -94,6 +94,42 @@ def test_failed_key_destroys_the_machine(vast: ModuleType) -> None:
     assert not client.rented
 
 
+@pytest.mark.parametrize("status", [404, 410])
+def test_gone_offer_is_told_apart(
+    vast: ModuleType, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    def create_instance(id: int, **options: Any) -> dict[str, Any]:
+        error = ConnectionError("refused")
+        error.__dict__["response"] = SimpleNamespace(status_code=status)
+        raise error
+
+    client = FakeVast()
+    limits = vast.Limits(max_price=1, max_hours=1, max_cost=9)
+    offer = vast.find_offers(client, "RTX_4090", 40, limits)[0]
+    monkeypatch.setattr(client, "create_instance", create_instance)
+    with pytest.raises(vast.OfferGoneError):
+        vast.rent(client, offer, "", "key", 40, "run", 1.0)
+
+
+def test_gone_offers_do_not_count_as_tries(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def rent(client: Any, offer: Any, *args: Any) -> Any:
+        if offer.id == 2:
+            raise vast.OfferGoneError("gone")
+        return rental(vast, 60)
+
+    client = FakeVast()
+    monkeypatch.setattr(client, "show_user", lambda: {"credit": 5.0}, raising=False)
+    monkeypatch.setattr(vast, "MAX_TRIES", 1)
+    monkeypatch.setattr(vast, "connect_to_vast", lambda: client)
+    monkeypatch.setattr(vast, "ensure_key", lambda path: "key")
+    monkeypatch.setattr(vast, "rent", rent)
+    monkeypatch.setattr(vast, "watch", lambda *args: 0)
+    argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
+    assert vast.main(argv) == 0
+
+
 def test_undestroyed_machine_is_reported(vast: ModuleType) -> None:
     client = FakeVast(failed_destroys=100)
     with pytest.raises(RuntimeError, match="may still be running"):
