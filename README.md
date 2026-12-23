@@ -193,6 +193,15 @@ uv run --no-project scripts/vast.py run --name timing --max_hours 1 --max_cost 1
 - After an interruption, `watch <name>` continues and `destroy <name>` ends it.
 - The commit has to be on GitHub, that is where the machine gets it.
 
+A dataset that is too big to fetch from its source every time can come from your own S3 bucket, as one tar archive:
+
+```bash
+uv run --no-project scripts/vast.py run --name my_run --max_hours 4 --max_cost 3 \
+    --dataset s3://my-bucket/images.tar --dataset_sha256 "<hash>" --aws_profile r2 -- scripts/my_script.sh
+```
+
+Your storage key stays on your computer. It only signs a link that works for six hours, and the machine gets that over SSH. The archive is unpacked while it downloads, and the script only starts if the hash is right. It finds the files in `$DATASET_DIR`. Needs the [AWS CLI](https://aws.amazon.com/cli/), which also works with Cloudflare R2 if the profile has its `endpoint_url`.
+
 `scripts/imagenette.sh EPOCHS SEED...` trains and scores the LeJEPA from [First results](#first-results), with the current defaults.
 
 ## Evaluating

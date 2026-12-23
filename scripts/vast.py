@@ -14,11 +14,15 @@ also run `uvx vastai tfa login`. Then:
 The machine is destroyed when the script ends, fails, or runs out of time. It also destroys itself
 at the time limit, in case this computer is off by then. If `run` is interrupted, `watch` picks it
 up again. Needs ssh, scp, and ssh-keygen.
+
+With `--dataset` the machine first unpacks a tar archive from an S3 bucket. This computer signs a
+link that expires, so no storage key ever reaches the machine. Needs the AWS command line.
 """
 
 import hashlib
 import json
 import logging
+import math
 import shlex
 import subprocess
 import time
@@ -27,7 +31,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from importlib import import_module
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol
+from typing import Any, Protocol, Self
 
 logger = logging.getLogger("vast")
 
@@ -36,6 +40,9 @@ IMAGE = "ghcr.io/astral-sh/uv:python3.14-bookworm"
 WORKSPACE = "/workspace"
 DOWNLOAD_GB = 12.0
 START_TIMEOUT = 12 * 60
+LINK_SECONDS = 6 * 3600
+LINK_FILE = f"{WORKSPACE}/dataset_link"
+DATASET_DIR = f"{WORKSPACE}/dataset"
 MAX_TRIES = 3
 RECORD_NAME = "rental.json"
 GONE_STATUSES = frozenset({404, 410})
@@ -58,7 +65,7 @@ cd jepalib
 git fetch -q --depth 1 {repository} {commit}
 git checkout -q FETCH_HEAD
 uv sync --frozen --no-dev --no-progress
-RESULTS_DIR={workspace}/results bash {command}
+{fetch}RESULTS_DIR={workspace}/results bash {command}
 JOB
 setsid nohup bash guard.sh > guard.log 2>&1 &
 if [ ! -f started ]; then
@@ -106,11 +113,66 @@ class Limits:
         max_price: Highest hourly price in dollars.
         max_hours: Hours after which the machine is destroyed.
         max_cost: Highest total in dollars, for the full time and the expected downloads.
+        download_gb: Expected downloads in GB.
     """
 
     max_price: float
     max_hours: float
     max_cost: float
+    download_gb: float = DOWNLOAD_GB
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Dataset:
+    """A tar archive in an S3 bucket.
+
+    Attributes:
+        uri: Location, such as s3://bucket/folder/images.tar.
+        sha256: Digest of the archive in hexadecimal.
+        profile: Profile of the AWS command line that can read it.
+    """
+
+    uri: str
+    sha256: str
+    profile: str
+
+    def gigabytes(self) -> float:
+        """Look up the size of the archive.
+
+        Returns:
+            The size in GB.
+        """
+        bucket, _, key = self.uri.removeprefix("s3://").partition("/")
+        size = self._aws(
+            "s3api", "head-object", "--bucket", bucket, "--key", key, "--query", "ContentLength"
+        )
+        return int(size) / 1e9
+
+    def link(self) -> str:
+        """Sign a link that anyone can download the archive with until it expires.
+
+        Returns:
+            The link, which must stay out of logs and files on this computer.
+        """
+        return self._aws("s3", "presign", self.uri, "--expires-in", str(LINK_SECONDS))
+
+    def _aws(self, *args: str) -> str:
+        """Run the AWS command line.
+
+        Args:
+            *args: Command and its arguments.
+
+        Returns:
+            What it printed.
+        """
+        return subprocess.run(
+            ["aws", *args, "--profile", self.profile, "--output", "text"],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        ).stdout.strip()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -135,16 +197,16 @@ class Offer:
     hourly: float
     download_price: float
 
-    def cost(self, hours: float) -> float:
-        """Estimate the total price of a rental.
+    def cost(self, limits: Limits) -> float:
+        """Estimate the highest total price of a rental.
 
         Args:
-            hours: Length of the rental.
+            limits: Length and downloads of the rental.
 
         Returns:
             The price in dollars.
         """
-        return self.hourly * hours + self.download_price * DOWNLOAD_GB
+        return self.hourly * limits.max_hours + self.download_price * limits.download_gb
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -155,11 +217,35 @@ class Rental:
         instance_id: Identifier of the machine.
         ends_at: Unix time after which this computer destroys the machine.
         hourly: Price per hour in dollars.
+        dataset: Archive that the job waits for, if any.
     """
 
     instance_id: int
     ends_at: float
     hourly: float
+    dataset: Dataset | None = None
+
+    @classmethod
+    def load(cls, path: Path) -> Self:
+        """Read a saved rental.
+
+        Args:
+            path: File to read.
+
+        Returns:
+            The rental.
+        """
+        record = json.loads(path.read_text(encoding="utf-8"))
+        dataset = record.pop("dataset", None)
+        return cls(**record, dataset=Dataset(**dataset) if dataset else None)
+
+    def save(self, path: Path) -> None:
+        """Write the rental to a file.
+
+        Args:
+            path: File to write.
+        """
+        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
 
 
 def ssh_addresses(row: dict[str, Any]) -> list[tuple[str, int]]:
@@ -212,11 +298,12 @@ class Machine:
             "UserKnownHostsFile=known_hosts",
         ]
 
-    def run(self, command: str) -> str:
+    def run(self, command: str, text: str = "") -> str:
         """Run a shell command.
 
         Args:
             command: Command to run.
+            text: What the command reads from its standard input.
 
         Returns:
             What it printed.
@@ -224,7 +311,7 @@ class Machine:
         return subprocess.run(
             ["ssh", *self.options, "-p", str(self.port), f"root@{self.host}", command],
             check=True,
-            stdin=subprocess.DEVNULL,
+            input=text,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -256,6 +343,20 @@ class Machine:
             timeout=1800,
             cwd=self.run_dir,
         )
+
+    def send_link(self, dataset: Dataset) -> None:
+        """Give the job a link to its dataset, unless it has unpacked it already.
+
+        Args:
+            dataset: Archive to link to.
+        """
+        if self.run(f"test -d {DATASET_DIR} && echo ready || true").strip():
+            return
+        self.run(
+            f"umask 077 && cat > {LINK_FILE}.part && mv {LINK_FILE}.part {LINK_FILE}",
+            text=f'url = "{dataset.link()}"',
+        )
+        logger.info("sent the link to %s", dataset.uri)
 
     def exit_code(self) -> int | None:
         """Read how the job ended.
@@ -343,8 +444,8 @@ def find_offers(client: VastClient, gpu: str, disk: int, limits: Limits) -> list
         for row in client.search_offers(query=query, order="dph_total", storage=float(disk))
     ]
     best: dict[int, Offer] = {}
-    for offer in sorted(offers, key=lambda offer: offer.cost(limits.max_hours)):
-        if offer.cost(limits.max_hours) <= limits.max_cost:
+    for offer in sorted(offers, key=lambda offer: offer.cost(limits)):
+        if offer.cost(limits) <= limits.max_cost:
             best.setdefault(offer.machine_id, offer)
     return list(best.values())
 
@@ -372,6 +473,7 @@ def rent(
     disk: int,
     name: str,
     hours: float,
+    dataset: Dataset | None = None,
 ) -> Rental:
     """Rent a machine and start the job on it.
 
@@ -383,6 +485,7 @@ def rent(
         disk: Disk space in GB.
         name: Name of the run.
         hours: Hours after which the machine is destroyed.
+        dataset: Archive that the job waits for, if any.
 
     Returns:
         The rental.
@@ -410,6 +513,7 @@ def rent(
         instance_id=int(created["new_contract"]),
         ends_at=time.time() + hours * 3600,
         hourly=offer.hourly,
+        dataset=dataset,
     )
     try:
         client.attach_ssh(rental.instance_id, public_key)
@@ -522,6 +626,8 @@ def watch(client: VastClient, rental: Rental, key: Path, run_dir: Path, wait: fl
     try:
         machine = connect(client, rental, key, run_dir, wait)
         logger.info("the job is running")
+        if rental.dataset:
+            machine.send_link(rental.dataset)
         while time.time() < rental.ends_at:
             try:
                 if find_instance(client, rental.instance_id) is None:
@@ -566,22 +672,31 @@ def ensure_key(path: Path) -> str:
     return path.with_name(f"{path.name}.pub").read_text(encoding="utf-8").strip()
 
 
-def startup_script(commit: str, command: Sequence[str], hours: float) -> str:
+def startup_script(
+    commit: str, command: Sequence[str], hours: float, dataset: Dataset | None = None
+) -> str:
     """Build the script that a machine runs when it starts.
 
     Args:
         commit: Commit to check out, which must be on GitHub.
         command: Script of the repository and its arguments.
         hours: Hours after which the machine destroys itself.
+        dataset: Archive to unpack before the command, which finds it in DATASET_DIR.
 
     Returns:
         The script.
     """
+    fetch = ""
+    if dataset:
+        digest = shlex.quote(dataset.sha256)
+        fetch = f"bash scripts/fetch_dataset.sh {LINK_FILE} {digest} {DATASET_DIR}\n"
+        fetch += f"export DATASET_DIR={DATASET_DIR}\n"
     return ONSTART.format(
         workspace=WORKSPACE,
         repository=REPOSITORY,
         commit=shlex.quote(commit),
         command=shlex.join(command),
+        fetch=fetch,
         seconds=round(hours * 3600),
     )
 
@@ -615,10 +730,13 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
 
     search = ArgumentParser(add_help=False)
     search.add_argument("--gpu", default="RTX_4090", help="GPU name, with underscores")
-    search.add_argument("--disk", type=int, default=40, help="Disk space in GB")
+    search.add_argument("--disk", type=int, default=40, help="Disk space in GB, without --dataset")
     search.add_argument("--max_price", type=float, default=0.7, help="Dollars per hour")
     search.add_argument("--max_hours", type=float, default=1.0, help="Hours until destruction")
     search.add_argument("--max_cost", type=float, default=2.0, help="Dollars for the whole run")
+    search.add_argument("--dataset", help="Tar archive to unpack first, as s3://bucket/key")
+    search.add_argument("--dataset_sha256", help="SHA-256 of that archive")
+    search.add_argument("--aws_profile", default="r2", help="AWS profile that can read it")
     commands.add_parser("offers", parents=[search], help="List machines that fit")
 
     run = commands.add_parser("run", parents=[search], help="Rent a machine and run a script")
@@ -628,7 +746,10 @@ def _parse_args(argv: Sequence[str] | None) -> Namespace:
 
     for name, text in (("watch", "Pick up a run again"), ("destroy", "End a run now")):
         commands.add_parser(name, help=text).add_argument("name")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if getattr(args, "dataset", None) and not args.dataset_sha256:
+        parser.error("--dataset needs --dataset_sha256")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -646,14 +767,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.action in ("watch", "destroy"):
         run_dir = args.output / args.name
-        rental = Rental(**json.loads((run_dir / RECORD_NAME).read_text(encoding="utf-8")))
+        rental = Rental.load(run_dir / RECORD_NAME)
         if args.action == "destroy":
             destroy(client, rental.instance_id)
             return 0
         return watch(client, rental, args.key, run_dir)
 
-    limits = Limits(max_price=args.max_price, max_hours=args.max_hours, max_cost=args.max_cost)
-    offers = find_offers(client, args.gpu, args.disk, limits)
+    dataset, dataset_gb = None, 0.0
+    if args.dataset:
+        dataset = Dataset(uri=args.dataset, sha256=args.dataset_sha256, profile=args.aws_profile)
+        dataset_gb = dataset.gigabytes()
+        logger.info("dataset: %.1f GB", dataset_gb)
+    limits = Limits(
+        max_price=args.max_price,
+        max_hours=args.max_hours,
+        max_cost=args.max_cost,
+        download_gb=DOWNLOAD_GB + dataset_gb,
+    )
+    disk = args.disk + math.ceil(dataset_gb * 1.1)
+    offers = find_offers(client, args.gpu, disk, limits)
     for offer in offers[:10]:
         logger.info(
             "offer %d: %s, %.0f cores, %s, $%.3f/h, at most $%.2f",
@@ -662,7 +794,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             offer.cores,
             offer.country,
             offer.hourly,
-            offer.cost(limits.max_hours),
+            offer.cost(limits),
         )
     if not offers:
         logger.error("no machine fits the limits")
@@ -672,7 +804,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     credit = float(client.show_user()["credit"])
     logger.info("credit: $%.2f", credit)
-    if credit < offers[0].cost(limits.max_hours):
+    if credit < offers[0].cost(limits):
         logger.error("not enough credit for the full time")
         return 1
 
@@ -682,18 +814,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_dir = args.output / args.name
     run_dir.mkdir(parents=True)
     public_key = ensure_key(args.key)
-    script = startup_script(commit.strip(), args.command, limits.max_hours)
+    script = startup_script(commit.strip(), args.command, limits.max_hours, dataset)
     tries = 0
     for offer in offers:
         if tries == MAX_TRIES:
             break
         try:
-            rental = rent(client, offer, script, public_key, args.disk, args.name, limits.max_hours)
+            rental = rent(
+                client, offer, script, public_key, disk, args.name, limits.max_hours, dataset
+            )
         except OfferGoneError as error:
             logger.warning("%s", error)
             continue
         tries += 1
-        (run_dir / RECORD_NAME).write_text(json.dumps(asdict(rental), indent=2), encoding="utf-8")
+        rental.save(run_dir / RECORD_NAME)
         logger.info("rented machine %d with offer %d", rental.instance_id, offer.id)
         try:
             return watch(client, rental, args.key, run_dir)

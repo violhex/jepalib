@@ -1,5 +1,8 @@
+import hashlib
 import importlib.util
+import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -173,3 +176,64 @@ def test_next_machine_is_tried_after_a_failed_start(
     argv = ["--output", str(tmp_path), "run", "--name", "a", "--commit", "abc", "--", "job.sh"]
     assert vast.main(argv) == 0
     assert tried == [2, 1]
+
+
+def dataset(vast: ModuleType) -> Any:
+    return vast.Dataset(uri="s3://bucket/folder/images.tar", sha256="abc", profile="r2")
+
+
+def test_rental_survives_a_restart(vast: ModuleType, tmp_path: Path) -> None:
+    for archive in (None, dataset(vast)):
+        saved = vast.Rental(instance_id=7, ends_at=1.0, hourly=0.4, dataset=archive)
+        saved.save(tmp_path / "rental.json")
+        assert vast.Rental.load(tmp_path / "rental.json") == saved
+
+
+def test_dataset_link_is_only_sent_over_ssh(
+    vast: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: Any
+) -> None:
+    sent: list[tuple[str, str]] = []
+
+    def run(self: Any, command: str, text: str = "") -> str:
+        sent.append((command, text))
+        return ""
+
+    monkeypatch.setattr(vast.Dataset, "link", lambda self: "https://secret")
+    monkeypatch.setattr(vast.Machine, "run", run)
+    caplog.set_level("INFO")
+    vast.Machine("host", 22, tmp_path / "key", tmp_path).send_link(dataset(vast))
+    assert sent[-1][1] == 'url = "https://secret"'
+    assert all("secret" not in command for command, _ in sent)
+    assert "secret" not in caplog.text
+    assert "secret" not in vast.startup_script("abc", ["job.sh"], 1.0, dataset(vast))
+
+
+def test_dataset_counts_towards_cost(vast: ModuleType) -> None:
+    limits = vast.Limits(max_price=0.5, max_hours=1.0, max_cost=1.0, download_gb=20.0)
+    offers = vast.find_offers(FakeVast(), "RTX_4090", 40, limits)
+    assert [offer.id for offer in offers] == [2]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs on the rented Linux machine")
+@pytest.mark.parametrize("intact", [True, False])
+def test_dataset_is_only_unpacked_with_the_right_hash(tmp_path: Path, intact: bool) -> None:
+    (tmp_path / "image.txt").write_text("cat")
+    archive = tmp_path / "images.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.add(tmp_path / "image.txt", "train/image.txt")
+    archive.write_bytes(archive.read_bytes() + bytes(1_000_000))
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest() if intact else "wrong"
+    link = tmp_path / "link"
+    link.write_text(f'url = "{archive.as_uri()}"')
+    target = tmp_path / "dataset"
+    result = subprocess.run(
+        ["bash", SCRIPT.with_name("fetch_dataset.sh"), link, digest, target],
+        env={"PATH": "/usr/bin:/bin", "RETRY_WAIT": "0"},
+        capture_output=True,
+        timeout=60,
+    )
+    assert (result.returncode == 0) == intact
+    assert target.is_dir() == intact
+    assert not link.exists()
+    if intact:
+        assert (target / "train" / "image.txt").read_text() == "cat"
