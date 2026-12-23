@@ -448,6 +448,7 @@ def test_benchmark_seed_selection(
     monkeypatch.setattr("jepalib.cli.run_benchmark", record)
     command = ["benchmark", "imagenet100", "ijepa", "--experiment_name", "run"]
     command += ["--path_to_data", str(tmp_path), "--working_directory", str(tmp_path)]
+    (tmp_path / "run" / "seed_0" / "checkpoint_20").mkdir(parents=True)
     main([*command, "--seeds", "1"])
     assert "| a (trained) | ijepa | 1 |" in capsys.readouterr().out
     nested = tmp_path / "run" / "other" / "seed_0"

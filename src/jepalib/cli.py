@@ -12,6 +12,7 @@ from typing import Any, get_args, get_type_hints
 import torch
 
 from jepalib.benchmark import PROTOCOLS, Protocol, compare, find_results, run_benchmark
+from jepalib.benchmark.runner import RESULT_NAME, read_result
 from jepalib.data.prepare import prepare_images
 from jepalib.evaluation import (
     AttentiveProbeConfig,
@@ -255,7 +256,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     elif args.command == "benchmark":
         protocol = PROTOCOLS[args.protocol]
         run_benchmark(recipe, model_config, training_config, protocol, args.seeds)
-        print(compare(find_results(sorted(training_config.run_dir.glob("seed_*")))))
+        finished = sorted(training_config.run_dir.glob(f"seed_*/{RESULT_NAME}"))
+        print(compare([read_result(path) for path in finished]))
     else:
         sweep(
             recipe,
