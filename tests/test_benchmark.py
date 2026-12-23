@@ -266,6 +266,9 @@ def test_benchmark_spends_the_budget_and_continues(
 
     path = benchmark_config.run_dir / "seed_1" / "result.json"
     path.unlink()
+    partial = path.parent / "checkpoint_999"
+    partial.mkdir()
+    (partial / "random_states_0.pkl").touch()
     monkeypatch.undo()
     repeated = run_benchmark(recipe, tiny_config, benchmark_config, TINY)
     assert repeated[1].trained == results[1].trained

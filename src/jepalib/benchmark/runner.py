@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 PLAN_NAME = "plan.json"
 RESULT_NAME = "result.json"
-LAST_CHECKPOINT_FILE = "random_states_0.pkl"
+CHECKPOINT_FILES = ("model.safetensors", "optimizer.bin", "random_states_0.pkl")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -492,5 +492,9 @@ def _last_checkpoint(run_dir: Path) -> str | None:
     Returns:
         The checkpoint name, or None if there is no complete one.
     """
-    names = [path.parent.name for path in run_dir.glob(f"checkpoint_*/{LAST_CHECKPOINT_FILE}")]
+    names = [
+        path.name
+        for path in run_dir.glob("checkpoint_*")
+        if all((path / name).exists() for name in CHECKPOINT_FILES)
+    ]
     return max(names, key=checkpoint_epoch, default=None)

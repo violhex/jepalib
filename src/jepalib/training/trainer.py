@@ -302,7 +302,8 @@ class Trainer[ConfigT]:
         """Find out where a step that is not finite broke, save it if asked to, and stop.
 
         The forward pass is repeated with the same weights and batches. If it is finite this time,
-        the inputs and weights are not enough to explain the failure.
+        the inputs and weights are not enough to explain the failure. Every process repeats all of
+        its batches, because the processes wait for each other in LeJEPA's loss.
 
         Args:
             epoch: Index of the epoch.
@@ -318,12 +319,15 @@ class Trainer[ConfigT]:
             torch.save({"model": self.model.state_dict(), "batches": batches}, path)
             logger.error("saved the weights and batches of the failed step to %s", path)
 
-        origin = "nothing when the forward pass is repeated"
-        for index, batch in enumerate(batches):
-            module = self._first_non_finite_module(batch)
-            if module is not None:
-                origin = f"the output of {module} in batch {index} of the step"
-                break
+        modules = [self._first_non_finite_module(batch) for batch in batches]
+        origin = next(
+            (
+                f"the output of {module} in batch {index} of the step"
+                for index, module in enumerate(modules)
+                if module is not None
+            ),
+            "nothing when the forward pass is repeated",
+        )
         broken = [
             name
             for name, param in self.model.named_parameters()
