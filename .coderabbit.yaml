@@ -2,10 +2,11 @@
 language: en-US
 reviews:
   profile: chill
+  auto_approvals:
+    enabled: true
+    allow_author_approval: false
   auto_review:
-    drafts: true
-    base_branches: [".*"]
-    auto_pause_after_reviewed_commits: 0
+    enabled: false
   path_filters:
     - "!uv.lock"
   path_instructions:
@@ -20,6 +21,13 @@ reviews:
     - path: "tests/**/*.py"
       instructions: |
         Check that a test would fail if the behavior it names were broken.
+    - path: "{.coderabbit.yaml,.github/**,scripts/{break_changes.py,check.sh}}"
+      instructions: |
+        These files decide what may be merged. Treat a change that checks less than before as major.
+    - path: "tests/accepted_breaks.toml"
+      instructions: |
+        Every entry excuses a mistake that no test notices. Treat one as major when a test could
+        notice it, or when the reason does not say why none can.
     - path: "pyproject.toml"
       instructions: |
         The version stays in 0.x and moves in small steps, for example 0.1.0 to 0.1.1.

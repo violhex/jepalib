@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,14 @@ from jepalib.nn import SIGReg, TransformerConfig
 from jepalib.variants.ijepa import IJEPAConfig, MaskConfig
 from jepalib.variants.lejepa import LeJEPAConfig, ProjectorConfig, ViewConfig
 from jepalib.variants.vjepa import VJEPAConfig
+
+
+@pytest.fixture(autouse=True)
+def no_outside_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 @pytest.fixture

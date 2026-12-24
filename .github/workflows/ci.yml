@@ -1,28 +1,19 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v4
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install --yes ffmpeg
-      - name: Install deps
-        run: uv sync --dev --extra video
-      - name: Lint
-        run: uv run ruff check .
-      - name: Format
-        run: uv run ruff format --check .
-      - name: Type check
-        run: uv run mypy src
-      - name: Test
-        run: uv run pytest
-      - name: Build
-        run: uv build
-      - name: Papers
-        run: |
-          uv run --no-project scripts/paper.py papers/first-results
-          uv run --no-project scripts/paper.py papers/first-results --template jmlr
+      - name: Check
+        run: bash scripts/check.sh

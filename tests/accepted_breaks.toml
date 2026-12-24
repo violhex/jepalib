@@ -1,0 +1,9 @@
+[[accepted]]
+file = "scripts/break_changes.py"
+break = "resource.setrlimit(resource.RLIMIT_DATA, (MEMORY, MEMORY)) -> pass"
+reason = "Tests of a broken copy already run under this limit. Without a break, a test checks it."
+
+[[accepted]]
+file = "scripts/break_changes.py"
+break = "60 -> 121"
+reason = "How long to wait for an endless run is a choice. A test of it would take that long."
