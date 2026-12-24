@@ -6,8 +6,9 @@ Every changed statement, decorator and context manager is removed, every changed
 comparison and calculation is turned around, every changed loop gets nothing to loop over, every
 changed match and default value gets None, and every changed number, True and False gets another
 value, one at a time. Left alone are the tests, deleted code, imports, base classes, type
-annotations, `final`, `overload`, `override`, `with ... as name`, calls of the logger, `%` and
-assert statements, because an assert only states what is always true, and `%` also formats texts.
+annotations, `frozen=True`, `slots=True`, `kw_only=True`, `final`, `overload`, `override`,
+`with ... as name`, calls of the logger, `%` and assert statements, because an assert only states
+what is always true, and `%` also formats texts.
 
 Each broken copy has to make a test fail. A test run that does not finish or dies proves nothing,
 and neither does a break that leaves no valid Python.
@@ -15,7 +16,7 @@ Breaks that no test can notice are listed in tests/accepted_breaks.toml, with th
 only counts in the change that adds it. A line such as `size: int` is a statement like any other,
 because a dataclass makes a field of it. Where it only informs the type checker, it needs an entry.
 
-Runs on Linux and macOS.
+Written for Linux and macOS, so far only tried on Linux.
 """
 
 import ast
@@ -142,9 +143,11 @@ def changed_lines(repo: Path, base: str, head: str) -> dict[str, set[int]]:
 
 
 def breakable(node: ast.AST) -> Iterator[ast.AST]:
-    """Yield a node of the syntax tree and all below it, but nothing in logs, asserts and types."""
+    """Yield a node of the syntax tree and all below it, but nothing that is left alone."""
     match node:
         case ast.Assert() | ast.TypeAlias() | ast.TypeVar():
+            return
+        case ast.keyword("frozen" | "slots" | "kw_only", ast.Constant(True)):
             return
         case ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id="logger")))):
             return

@@ -361,6 +361,14 @@ def test_a_run_cannot_eat_all_memory(repo: Path) -> None:
         ("@a.b\ndef f():\n    'text'", ["a.b -> (lambda made: made)"]),
         ("@a\nasync def f():\n    'text'", ["a -> (lambda made: made)"]),
         ("@a\nclass C:\n    'text'", ["a -> (lambda made: made)"]),
+        (
+            "@d(frozen=True, slots=True, kw_only=True, order=True)\nclass C:\n    'text'",
+            [
+                "d(frozen=True, slots=True, kw_only=True, order=True) -> (lambda made: made)",
+                "True -> False",
+            ],
+        ),
+        ("[d(frozen=x < y, slots=False)]", ["x < y -> (x >= y)", "False -> True"]),
         ("@typing.override\ndef f():\n    'text'", []),
         ("if x < y:\n    'text'", ["x < y -> (x >= y)"]),
         (

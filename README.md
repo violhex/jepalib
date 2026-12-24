@@ -467,7 +467,7 @@ uv run mypy src
 uv run pytest
 ```
 
-**Checks.** `bash scripts/check.sh` runs everything that CI runs: the four above, mypy and the tests once more without Ray Tune, the package build and the papers. It runs on Linux and macOS. The last step is `scripts/break_changes.py`: it breaks the Python code you changed, one statement, condition, loop, calculation or number at a time, and fails when no test notices. If no test can notice a break, put it in `tests/accepted_breaks.toml` with the reason.
+**Checks.** `bash scripts/check.sh` runs everything that CI runs: the four above, mypy and the tests once more without Ray Tune, the package build and the papers. It is written for Linux and macOS, so far only tried on Linux. The last step is `scripts/break_changes.py`: it breaks the Python code you changed, one statement, condition, loop, calculation or number at a time, and fails when no test notices. If no test can notice a break, put it in `tests/accepted_breaks.toml` with the reason.
 
 **Reviews.** CodeRabbit only reviews when asked: comment `@coderabbitai review` on the pull request once it is finished, and again if you change it after that. What it looks for is in `.coderabbit.yaml`.
 
