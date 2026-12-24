@@ -227,14 +227,13 @@ def test_files_left_by_one_break_do_not_reach_the_next(repo: Path) -> None:
     commit(repo, lib=lock, **{".gitignore": "lock\n"})
     git(repo, "branch", "-f", "main", "change")
     test = "import lib\n\n\ndef test_leave():\n    lib.leave()\n    lib.leave()\n"
-    commit(
-        repo, lib=lock.replace("'lock'", '"lock"') + "\n\ndef cost():\n    return 0\n", test=test
-    )
+    lib = lock.replace("rmdir('lock')", 'rmdir("lock")') + "\n\ndef cost():\n    return 0\n"
+    commit(repo, lib=lib, test=test)
     result = run(repo, jobs=1)
     assert result.stdout.splitlines() == [
         "src/lib.py:10 return 0 -> pass (not noticed)",
         "src/lib.py:10 0 -> 1 (not noticed)",
-        "4 breaks, 2 not noticed, 0 accepted",
+        "3 breaks, 2 not noticed, 0 accepted",
     ]
 
 
